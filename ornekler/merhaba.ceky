@@ -1,0 +1,30 @@
+; MMIO ile konsola metin basar.
+;
+; Metin veri bolumunde sozcuk basina bir bayt olarak durur ve 0x00 ile biter.
+; Her karakter, 0xFE00 (KONSOL_YAZ / UART_TX) yazmacina yazilarak basilir.
+;
+; Yigin duzeni (dongu boyunca):
+;   Y0 = 0xFE00 (TX adresi)   Y1 = metin isaretcisi   Y2 = okunan karakter
+
+.veri
+    .adres 0x200
+METIN:
+    .metin "CEKY 31-BIT CALISIYOR!\n"
+
+.kod
+    .giris 0x40000000
+BASLA:
+    YUKLE 0             ; Y2 olacak yuvayi ac (karakter icin)
+    YUKLE METIN         ; Y0 = metin baslangici (0x200)
+    YUKLE 0xFE00        ; Y0 = MMIO UART_TX adresi, Y1 = metin adresi
+
+DONGU:
+    AL [Y1 + 0] -> Y2   ; Y2 = bellekteki karakter
+    SIFSA Y2, BITIR     ; karakter 0x00 ise donguden cik
+
+    YAZ Y2 -> [Y0 + 0]  ; karakteri 0xFE00 (UART_TX)'e yaz
+    TOPLA_S Y1, 1       ; sonraki karaktere gec
+    ATLA DONGU
+
+BITIR:
+    DUR

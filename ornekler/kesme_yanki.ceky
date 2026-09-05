@@ -1,0 +1,52 @@
+; Kesme gudumlu konsol yankisi: ana dongu hicbir yoklama (polling) yapmaz.
+;
+; Klavyeden bayt geldigi anda donanim IRQ1 uretir, islemci 17 numarali
+; vektordeki UART_ISR yordamina dallanir, yordam karakteri ekrana basar ve
+; KDON ile ana dongunun kesildigi yere doner.
+;
+; ISR yigini dengeler: girerken kac eleman ittiyse cikarken hepsini atar.
+; Aksi halde her kesme yigini biraz daha buyutur ve sonunda tasirdi.
+;
+; Enter (0x0A) gelince program CIKIS yazmacina yazarak sonlanir.
+
+.veri
+    .adres 0x200
+SAYAC:
+    .kelime 0
+
+.kod
+    .vektor 0, BASLA            ; sifirlama vektoru: SK buradan yuklenir
+    .vektor 17, UART_ISR        ; IRQ1 (konsol girisi)
+
+BASLA:
+    KES_AC                      ; kesmeleri etkinlestir
+BEKLE:
+    ; Ana program burada baska isler yapabilir; girdi yoklamasi yoktur.
+    ATLA BEKLE
+
+UART_ISR:
+    YUKLE 0xFE01                ; Y0 = RX adresi
+    AL [Y0 +0] -> PUSH          ; Y0 = gelen bayt, Y1 = RX adresi
+    YUKLE 0xFE00                ; Y0 = TX adresi, Y1 = bayt, Y2 = RX
+    YAZ Y1 -> [Y0 +0]           ; bayti ekrana bas
+
+    YUKLE SAYAC                 ; Y0 = SAYAC adresi, Y1 = TX, Y2 = bayt, Y3 = RX
+    AL [Y0 +0] -> PUSH          ; Y0 = sayac degeri, Y1 = SAYAC adresi
+    TOPLA_S Y0, 1
+    YAZ Y0 -> [Y1 +0]           ; sayac++ geri yaz
+
+    AT                          ; sayac degerini at
+    AT                          ; SAYAC adresini at
+    AT                          ; TX adresini at   -> Y0 = bayt, Y1 = RX
+
+    TOPLA_S Y0, -10             ; bayt Enter (0x0A) mi?
+    SIFSA Y0, BITIR
+    AT                          ; bayti at
+    AT                          ; RX adresini at   -> yigin bosaldi
+    KDON                        ; kesildigi yere don
+
+BITIR:
+    YUKLE 0xFE04                ; CIKIS yazmaci
+    YUKLE 0
+    YAZ Y0 -> [Y1 +0]           ; cikis kodu 0 ile sonlan
+    DUR                         ; buraya ulasilmaz

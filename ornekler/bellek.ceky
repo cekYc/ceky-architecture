@@ -1,0 +1,33 @@
+; Veri bolumundeki bes elemanli diziyi toplar (75) ve sonucu geri yazar.
+;
+; AL / YAZ / DEGSA komutlarini ve .veri, .adres, .kelime yonergelerini gosterir.
+
+.veri
+.adres 0x200
+dizi:
+        .kelime 5, 10, 15, 20, 25
+toplam_yeri:
+        .kelime 0
+
+.kod
+.giris basla
+
+basla:
+        YUKLE 0                 ; Y0 = toplam
+        YUKLE dizi              ; Y0 = isaretci, Y1 = toplam
+        YUKLE 5                 ; Y0 = kalan,    Y1 = isaretci, Y2 = toplam
+
+dongu:
+        AL [Y1] -> PUSH         ; Y0 = *isaretci
+        TOP Y3, Y0 -> Y3        ; toplam += eleman
+        AT                      ; elemani at
+        TOPLA_S Y1, +1          ; isaretci++
+        TOPLA_S Y0, -1          ; kalan--
+        DEGSA Y0, dongu
+
+        AT                      ; kalani at
+        AT                      ; isaretciyi at  -> Y0 = toplam
+        YUKLE toplam_yeri       ; Y0 = adres, Y1 = toplam
+        YAZ Y1 -> [Y0]          ; bellek[toplam_yeri] = toplam
+        AT                      ; adresi at      -> Y0 = toplam
+        DUR

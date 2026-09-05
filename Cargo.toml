@@ -1,0 +1,12 @@
+[package]
+name = "yigin31"
+version = "0.1.0"
+edition = "2021"
+default-run = "yigin31"
+description = "31-bit pencereli yigin (stack windowing) islemci emulator cekirdegi"
+
+# Harici bagimlilik yok: yalnizca cekirdek kutuphane (std) kullanilir.
+[dependencies]
+
+[profile.release]
+overflow-checks = true

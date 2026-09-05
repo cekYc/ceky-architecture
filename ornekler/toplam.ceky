@@ -1,0 +1,25 @@
+; 1'den 10'a kadar olan sayilarin toplami (55).
+;
+; Yigin duzeni: Y0 = sayac, Y1 = toplam.
+; Sayac 11 olunca dongu biter; gecici deger ve sayac atilinca Y0 = 55 kalir.
+
+.kod
+.giris basla
+
+basla:
+        YUKLE 0                 ; toplam = 0
+        YUKLE 1                 ; sayac  = 1
+
+dongu:
+        TOP Y1, Y0 -> Y1        ; toplam += sayac
+        TOPLA_S Y0, +1          ; sayac++
+        KOP Y0                  ; gecici = sayac  (yigina it)
+        TOPLA_S Y0, -11         ; gecici = sayac - 11
+        SIFSA Y0, cikis         ; sayac == 11 ise cik
+        AT                      ; geciciyi at
+        ATLA dongu
+
+cikis:
+        AT                      ; geciciyi at
+        AT                      ; sayaci at   -> Y0 = toplam
+        DUR
