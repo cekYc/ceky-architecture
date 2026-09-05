@@ -20,7 +20,7 @@ ceky - 31-bit pencereli yigin islemcisi montaj araci
 
 Kullanim:
   ceky derle        <kaynak.ceky|.asm> [-o <cikti.bin>]
-  ceky derle-flow   <kaynak.flow> [-o <cikti>] [--asm]
+  ceky derle-flow   <kaynak.flow> [-o <cikti>] [--asm] [--no-opt] [--istatistik]
   ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
   ceky sok          <dosya>
   ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
@@ -32,7 +32,8 @@ Komutlar:
   derle-flow     .flow kaynagini sozcukler, ayristirir, anlamsal denetimden
                  gecirir ve .ceky montaji uretir. --asm verilirse montaj metni
                  yazilir (-o yoksa ekrana); yoksa montaj dogrudan ikiliye
-                 cevrilir.
+                 cevrilir. Eniyileme varsayilan olarak aciktir; --no-opt kapatir,
+                 --istatistik kazanci stderr'e ozetler.
   kos            Programi yukleyip calistirir ve bitis durumunu yazar.
                  --disk verilirse sanal blok depolama aygiti baglanir.
   sok            Programin komutlarini okunabilir montaj metnine cevirir.
@@ -141,6 +142,8 @@ fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut kaynak_yolu: Option<PathBuf> = None;
     let mut cikti_yolu: Option<PathBuf> = None;
     let mut yalnizca_asm = false;
+    let mut eniyile = true;
+    let mut istatistik_yaz = false;
     let mut i = 0;
     while i < argumanlar.len() {
         match argumanlar[i].as_str() {
@@ -153,6 +156,14 @@ fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
             }
             "--asm" => {
                 yalnizca_asm = true;
+                i += 1;
+            }
+            "--no-opt" => {
+                eniyile = false;
+                i += 1;
+            }
+            "--istatistik" => {
+                istatistik_yaz = true;
                 i += 1;
             }
             baska if kaynak_yolu.is_none() => {
@@ -169,8 +180,17 @@ fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         .and_then(|a| a.to_str())
         .unwrap_or("kaynak.flow");
 
-    // Sozcukleme -> ayristirma -> anlamsal cozumleme -> kod uretimi.
-    let montaj = dil::derle_metne(&metin, dosya_adi).map_err(|h| h.to_string())?;
+    // Sozcukleme -> ayristirma -> anlamsal cozumleme -> kod uretimi -> eniyileme.
+    let (montaj, istatistik) = dil::derle_metne_secenekli(&metin, dosya_adi, eniyile)
+        .map_err(|h| h.to_string())?;
+    if istatistik_yaz {
+        eprintln!(
+            "Eniyileme: {} komut -> {} komut (%{:.1} kazanc)",
+            istatistik.once,
+            istatistik.sonra,
+            istatistik.kazanc_yuzdesi()
+        );
+    }
 
     if yalnizca_asm {
         match &cikti_yolu {

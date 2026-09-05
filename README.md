@@ -11,7 +11,7 @@ bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 229 birim testi + 1 doküman testi
+cargo test                            # 247 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -38,6 +38,7 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `src/dil/parser.rs` | Özyinelemeli inişli ayrıştırıcı ve mimari kısıt denetimleri |
 | `src/dil/anlamsal.rs` | Sembol tablosu, tip denetimi ve donanım kısıtları |
 | `src/dil/kod_uretec.rs` | AST'den `.ceky` montaj metni üreten arka yüz |
+| `src/dil/eniyileme.rs` | Komut düzeyinde peephole eniyileme geçişi |
 | `ornekler/mini_os.ceky` | Zaman dilimli iki görevli mini çekirdek |
 | `ornekler/yukleyici_os.ceky` | Diskten program yükleyen çekirdek |
 | `ornekler/kullanici_prog.ceky` | Diskten yüklenen bağımsız kullanıcı programı |
@@ -50,7 +51,7 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 
 ```
 ceky derle        <kaynak.ceky|.asm> [-o <cikti.bin>]
-ceky derle-flow   <kaynak.flow> [-o <cikti>] [--asm]
+ceky derle-flow   <kaynak.flow> [-o <cikti>] [--asm] [--no-opt] [--istatistik]
 ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
 ceky sok          <dosya>
 ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
@@ -405,8 +406,54 @@ ceky kos tam_akis.bin
 
 ```
 OK
-Bitis: CIKIS kodu 0 (55 komut yurutuldu)
+Bitis: CIKIS kodu 0 (34 komut yurutuldu)
 ```
+
+### Eniyileme
+
+Kod üreteci komutları önce ara temsil (`KomutTaslagi`) olarak biriktirir;
+`dil/eniyileme.rs` bu liste üzerinde sabit noktaya kadar (en çok 10 geçiş)
+peephole kuralları işletir. Eniyileme varsayılan olarak açıktır; `--no-opt`
+kapatır, `--istatistik` kazancı `stderr`'e yazar.
+
+```
+$ ceky derle-flow ornekler/tam_akis.flow --istatistik
+Eniyileme: 59 komut -> 40 komut (%32.2 kazanc)
+```
+
+**Koşul füzyonu (kod üreteci).** `guard` ve `loop` koşulları ara `0/1`
+değerine dönüştürülmez. `KARS a, b` sonucu (`a<b` → -1, `a==b` → 0, `a>b` → 1)
+doğrudan sınanır; koşul **yanlışken** aksi dala gidilir:
+
+| Koşul | Üretilen dallanma(lar) |
+| --- | --- |
+| `a == b` | `DEGSA` |
+| `a != b` | `SIFSA` |
+| `a < b` | `POZSA` + `SIFSA` |
+| `a > b` | `NEGSA` + `SIFSA` |
+| `a <= b` | `POZSA` |
+| `a >= b` | `NEGSA` |
+
+Koşul bir karşılaştırma değilse (`guard bayrak else`) değer hesaplanır ve
+`SIFSA` ile sınanır. Değer konumundaki karşılaştırmalar (`(a < b) as glyph`)
+`0/1` üretmeye devam eder.
+
+**Peephole kuralları.**
+
+| Kalıp | Sonuç |
+| --- | --- |
+| `YUKLE v` + `AT`, `KOP Yk` + `AT` | silinir |
+| `TOPLA_S Ya, 0` | silinir |
+| `TOPLA_S Ya, c1` + `TOPLA_S Ya, c2` | `TOPLA_S Ya, c1+c2` (22-bit sınırıyla) |
+| `DEGIL Ya -> Ya` iki kez | silinir |
+| `YUKLE x` + `YUKLE y` + `ALU Y1, Y0 -> Y1` + `AT` | `YUKLE f(x,y)` |
+| `YUKLE v` + `YUKLE adr` + `YAZ Y1 -> [Y0 +0]` + `AT` + `AT` | `YUKLE v` + `YAZ Y0 -> [Y0 +adr-v]` + `AT` |
+| `ATLA`/`DON`/`DUR` sonrası etikete kadar | budanır |
+| Hemen altındaki etikete `ATLA` | silinir |
+| Hedefinde yalnızca `DON`/`DUR` olan `ATLA` | o komutla değişir |
+
+Yorumlar kalıp eşlemede saydamdır; etiketler değildir (başka bir yoldan
+gelinen nokta kalıbı böler).
 
 ## Canlı hata ayıklayıcı (`ceky izle`)
 
@@ -721,6 +768,24 @@ Bitis: CIKIS kodu 42 (699 komut yurutuldu)
 49. **`panic` mesajı basıp 1 ile çıkar.** Metin `.veri` bölümüne `.metin` olarak
     konur, satır içi bir döngüyle konsola basılır, ardından `CIKIS` yazmacına 1
     yazılır.
+
+50. **İki eniyileme kuralı şartname listesine eklendi.** Yalnızca listedeki
+    kurallarla `tam_akis` hedefine (≤ 45 sözcük) ulaşılamıyordu; ikisi de
+    "sabit katlama" ailesindendir. (a) İki sabit üzerindeki ALU işlemi derleme
+    zamanında hesaplanır — sıfıra bölme katlanmaz, çalışma zamanı tuzağı
+    korunur. (b) Sabit değerin sabit adrese yazılması `YAZ`'ın 18-bit ofset
+    alanına katlanır: `YAZ Y0 -> [Y0 + (adr - v)]` aynı yazmacı hem taban hem
+    veri olarak kullanır ve iki komut kazandırır.
+
+51. **`yield` temizliği `m + n` komuta indi.** Eskiden her artık yuva sonuçların
+    tepesine kabartılıyordu (`n × (m+1)` komut). Sonuçları yüksekten alçağa
+    takas etmek (`for i in (0..m).rev(): DEG Yi, Y(i+n)`) aynı işi `m + n`
+    komutta yapar; ters sıra, hedef yuvaların daima artık veri tutmasını
+    garanti eder.
+
+52. **Kuyruk atlaması `DUR` için de uygulanır.** Şartname yalnızca `DON`
+    diyordu; hedefinde `DUR` bulunan `ATLA` da aynı gerekçeyle doğrudan `DUR`
+    ile değiştirilebilir.
 
 ## Yığın penceresi
 

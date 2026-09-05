@@ -8,6 +8,7 @@
 //! * [`parser`] — dilbilgisini uygulayan `Parser` ve mimari kısıt denetimleri.
 //! * [`anlamsal`] — sembol tablosu, tip denetimi ve donanım kısıtları.
 //! * [`kod_uretec`] — AST'den `.ceky` montaj metni üreten arka yüz.
+//! * [`eniyileme`] — komut düzeyinde peephole sadeleştirme geçişi.
 //!
 //! Bu modülün genel arayüzü (tip ve metot adları) şartnamede İngilizce
 //! verildiği için öyle korunmuştur; belgeler ve hata iletileri Türkçedir.
@@ -15,6 +16,7 @@
 
 pub mod anlamsal;
 pub mod ast;
+pub mod eniyileme;
 pub mod kod_uretec;
 pub mod lexer;
 pub mod parser;
@@ -73,11 +75,20 @@ pub fn parse(kaynak: &str, dosya: &str) -> Result<ast::Program, ParseError> {
     parser::Parser::new(jetonlar, dosya).parse_program()
 }
 
-/// `.flow` kaynağını uçtan uca `.ceky` montaj metnine derler.
+/// `.flow` kaynağını uçtan uca `.ceky` montaj metnine derler (eniyileme açık).
 ///
-/// Sözcükleme → ayrıştırma → anlamsal çözümleme → kod üretimi.
+/// Sözcükleme → ayrıştırma → anlamsal çözümleme → kod üretimi → eniyileme.
 pub fn derle_metne(kaynak: &str, dosya: &str) -> Result<String, ParseError> {
+    Ok(derle_metne_secenekli(kaynak, dosya, true)?.0)
+}
+
+/// Montaj metnini ve eniyileme istatistiğini üretir.
+pub fn derle_metne_secenekli(
+    kaynak: &str,
+    dosya: &str,
+    eniyile: bool,
+) -> Result<(String, kod_uretec::Istatistik), ParseError> {
     let program = parse(kaynak, dosya)?;
     let bilgi = anlamsal::cozumle(&program, dosya)?;
-    kod_uretec::uret(&program, &bilgi, dosya)
+    kod_uretec::uret_secenekli(&program, &bilgi, dosya, eniyile)
 }

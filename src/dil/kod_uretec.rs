@@ -1,5 +1,8 @@
 //! AST'den `.ceky` montaj metni üreten arka yüz.
 //!
+//! Üreteç önce komutları ara temsil olarak ([`KomutTaslagi`]) biriktirir,
+//! ardından [`super::eniyileme`] geçişinden geçirip metne dönüştürür.
+//!
 //! ## Yığın disiplini
 //!
 //! Yazmaç tahsisi yoktur; her şey aktif pencere üzerinden yürür. Üreteç
@@ -19,6 +22,13 @@
 //! `yield` ile `m` değeri tepede bırakır ve kendi parametre/yerellerini
 //! aradan çeker. Böylece çağıran, `k` argümanın yerinde `m` sonuç bulur.
 //!
+//! ## Koşul füzyonu
+//!
+//! `guard` ve `loop` koşulları ara `0/1` değerine dönüştürülmez. `KARS`
+//! komutunun ürettiği `-1/0/1` doğrudan `SIFSA`/`DEGSA`/`POZSA`/`NEGSA` ile
+//! sınanır; bkz. [`Uretec::kosul_uret`]. Koşul bir karşılaştırma değilse
+//! (`guard bayrak else`) değer hesaplanır ve `SIFSA` ile sınanır.
+//!
 //! ## Donanım sınırı
 //!
 //! `Yk` alanı 3 bittir ve pencere 8 elemanlıdır: yalnızca en üstteki 8 yuva
@@ -26,8 +36,9 @@
 
 use super::anlamsal::Bilgi;
 use super::ast::*;
+use super::eniyileme;
 use super::ParseError;
-use crate::{KELIME_MASKESI, PENCERE_BOYU};
+use crate::{isaretli, kelime, KELIME_MASKESI, PENCERE_BOYU};
 
 /// Dinamik tahsis arenasının başlangıç adresi (veri bölgesi).
 pub const ARENA_BASLANGICI: u32 = 0x4000;
@@ -37,23 +48,176 @@ pub const VERI_TABANI: u32 = 0x0300;
 const MMIO_TX: u32 = 0xFE00;
 /// Çıkış yazmacı.
 const MMIO_CIKIS: u32 = 0xFE04;
+/// `YUKLE` alanına doğrudan sığan en büyük sabit (22-bit işaretli).
+pub const YUKLE_SINIRI: u32 = 0x1F_FFFF;
 
-/// Çerçevedeki bir yuva.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Yuva {
-    Degisken(String),
-    Gecici,
+/// Bir komutun sonuç hedefi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hedef {
+    Yazmac(usize),
+    Push,
 }
 
-/// Programın tamamı için `.ceky` montaj metni üretir.
+impl Hedef {
+    fn metin(&self) -> String {
+        match self {
+            Hedef::Yazmac(k) => format!("Y{k}"),
+            Hedef::Push => "PUSH".to_string(),
+        }
+    }
+}
+
+/// Kod üretecinin ara temsili; eniyileme bu liste üzerinde çalışır.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KomutTaslagi {
+    Etiket(String),
+    Yorum(String),
+    /// `YUKLE <sabit>`; değer daima `YUKLE` alanına sığar.
+    Yukle(u32),
+    /// `YUKLE <etiket>`
+    YukleEtiket(String),
+    Kop(usize),
+    At,
+    Deg(usize, usize),
+    /// İki işlenenli ALU komutu.
+    Alu {
+        mnemonik: &'static str,
+        a: usize,
+        b: usize,
+        hedef: Hedef,
+    },
+    Degil {
+        a: usize,
+        hedef: Hedef,
+    },
+    Al {
+        taban: usize,
+        ofset: i64,
+        hedef: Hedef,
+    },
+    Yaz {
+        veri: usize,
+        taban: usize,
+        ofset: i64,
+    },
+    ToplaS {
+        hedef: usize,
+        sabit: i64,
+    },
+    /// Koşullu dallanma (`SIFSA`, `DEGSA`, `POZSA`, `NEGSA`).
+    Dal {
+        mnemonik: &'static str,
+        kosul: usize,
+        etiket: String,
+    },
+    Atla(String),
+    Cagir(String),
+    Don,
+    Dur,
+}
+
+impl KomutTaslagi {
+    /// Montaj metnindeki karşılığı.
+    pub fn metin(&self) -> String {
+        match self {
+            KomutTaslagi::Etiket(ad) => format!("{ad}:"),
+            KomutTaslagi::Yorum(m) => format!("    ; {m}"),
+            KomutTaslagi::Yukle(n) => format!("    YUKLE {n}"),
+            KomutTaslagi::YukleEtiket(e) => format!("    YUKLE {e}"),
+            KomutTaslagi::Kop(y) => format!("    KOP Y{y}"),
+            KomutTaslagi::At => "    AT".to_string(),
+            KomutTaslagi::Deg(a, b) => format!("    DEG Y{a}, Y{b}"),
+            KomutTaslagi::Alu {
+                mnemonik,
+                a,
+                b,
+                hedef,
+            } => format!("    {mnemonik} Y{a}, Y{b} -> {}", hedef.metin()),
+            KomutTaslagi::Degil { a, hedef } => {
+                format!("    DEGIL Y{a} -> {}", hedef.metin())
+            }
+            KomutTaslagi::Al {
+                taban,
+                ofset,
+                hedef,
+            } => format!("    AL [Y{taban} {ofset:+}] -> {}", hedef.metin()),
+            KomutTaslagi::Yaz { veri, taban, ofset } => {
+                format!("    YAZ Y{veri} -> [Y{taban} {ofset:+}]")
+            }
+            KomutTaslagi::ToplaS { hedef, sabit } => {
+                format!("    TOPLA_S Y{hedef}, {sabit:+}")
+            }
+            KomutTaslagi::Dal {
+                mnemonik,
+                kosul,
+                etiket,
+            } => format!("    {mnemonik} Y{kosul}, {etiket}"),
+            KomutTaslagi::Atla(e) => format!("    ATLA {e}"),
+            KomutTaslagi::Cagir(e) => format!("    CAGIR {e}"),
+            KomutTaslagi::Don => "    DON".to_string(),
+            KomutTaslagi::Dur => "    DUR".to_string(),
+        }
+    }
+
+    /// Yorum ve etiketler komut sayılmaz.
+    pub fn komut_mu(&self) -> bool {
+        !matches!(self, KomutTaslagi::Yorum(_) | KomutTaslagi::Etiket(_))
+    }
+
+    /// Ardından gelen kod bir etiket olmadıkça erişilemez mi?
+    pub fn sonlandirici_mi(&self) -> bool {
+        matches!(
+            self,
+            KomutTaslagi::Atla(_) | KomutTaslagi::Don | KomutTaslagi::Dur
+        )
+    }
+}
+
+/// Eniyilemenin kazanımı.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Istatistik {
+    /// Eniyilemeden önceki komut sayısı.
+    pub once: usize,
+    /// Eniyilemeden sonraki komut sayısı.
+    pub sonra: usize,
+}
+
+impl Istatistik {
+    /// Yüzde olarak kazanç; başlangıç sıfırsa 0.
+    pub fn kazanc_yuzdesi(&self) -> f64 {
+        if self.once == 0 {
+            return 0.0;
+        }
+        (self.once - self.sonra) as f64 * 100.0 / self.once as f64
+    }
+}
+
+/// Programın tamamı için `.ceky` montaj metni üretir (eniyileme açık).
 pub fn uret(program: &Program, bilgi: &Bilgi, dosya: &str) -> Result<String, ParseError> {
-    Uretec::yeni(bilgi, dosya).calistir(program)
+    Ok(uret_secenekli(program, bilgi, dosya, true)?.0)
+}
+
+/// Montaj metnini ve eniyileme istatistiğini üretir.
+pub fn uret_secenekli(
+    program: &Program,
+    bilgi: &Bilgi,
+    dosya: &str,
+    eniyile: bool,
+) -> Result<(String, Istatistik), ParseError> {
+    let mut uretec = Uretec::yeni(bilgi, dosya);
+    uretec.programi_uret(program)?;
+    let once = uretec.kod.iter().filter(|k| k.komut_mu()).count();
+    if eniyile {
+        uretec.kod = eniyileme::eniyile(std::mem::take(&mut uretec.kod));
+    }
+    let sonra = uretec.kod.iter().filter(|k| k.komut_mu()).count();
+    Ok((uretec.metne_cevir(), Istatistik { once, sonra }))
 }
 
 struct Uretec<'a> {
     bilgi: &'a Bilgi,
     dosya: &'a str,
-    kod: Vec<String>,
+    kod: Vec<KomutTaslagi>,
     veri: Vec<String>,
     cerceve: Vec<Yuva>,
     etiket_sayaci: usize,
@@ -61,6 +225,13 @@ struct Uretec<'a> {
     baglam: String,
     /// Bir `flow` gövdesindeyiz (aksi hâlde `entry`).
     akis_icinde: bool,
+}
+
+/// Çerçevedeki bir yuva.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Yuva {
+    Degisken(String),
+    Gecici,
 }
 
 impl<'a> Uretec<'a> {
@@ -89,16 +260,16 @@ impl<'a> Uretec<'a> {
 
     // --- Çıktı yardımcıları ---------------------------------------------------
 
-    fn yaz(&mut self, satir: impl Into<String>) {
-        self.kod.push(format!("    {}", satir.into()));
+    fn komut(&mut self, taslak: KomutTaslagi) {
+        self.kod.push(taslak);
     }
 
     fn etiket(&mut self, ad: &str) {
-        self.kod.push(format!("{ad}:"));
+        self.kod.push(KomutTaslagi::Etiket(ad.to_string()));
     }
 
     fn yorum(&mut self, metin: impl Into<String>) {
-        self.kod.push(format!("    ; {}", metin.into()));
+        self.kod.push(KomutTaslagi::Yorum(metin.into()));
     }
 
     fn yeni_etiket(&mut self, onek: &str) -> String {
@@ -128,17 +299,17 @@ impl<'a> Uretec<'a> {
             .map(|indeks| self.derinlik() - 1 - indeks)
     }
 
-    /// Ofseti `Yk` metnine çevirir; pencereye sığmıyorsa hata verir.
-    fn yazmac(&self, ofset: usize) -> Result<String, ParseError> {
+    /// Ofsetin pencereye sığdığını doğrular.
+    fn yazmac(&self, ofset: usize) -> Result<usize, ParseError> {
         if ofset >= PENCERE_BOYU {
             return Err(self.hata(format!(
                 "Value lives {ofset} slots deep; the hardware window addresses only {PENCERE_BOYU}"
             )));
         }
-        Ok(format!("Y{ofset}"))
+        Ok(ofset)
     }
 
-    fn degisken_yazmaci(&self, ad: &str) -> Result<String, ParseError> {
+    fn degisken_yazmaci(&self, ad: &str) -> Result<usize, ParseError> {
         let Some(ofset) = self.ofset(ad) else {
             return Err(self.hata(format!("Undeclared identifier: '{ad}'")));
         };
@@ -147,7 +318,7 @@ impl<'a> Uretec<'a> {
 
     // --- Program --------------------------------------------------------------
 
-    fn calistir(mut self, program: &Program) -> Result<String, ParseError> {
+    fn programi_uret(&mut self, program: &Program) -> Result<(), ParseError> {
         for decl in &program.declarations {
             if let Decl::Entry(giris) = decl {
                 self.giris_uret(giris)?;
@@ -158,7 +329,10 @@ impl<'a> Uretec<'a> {
                 self.akis_uret(akis)?;
             }
         }
+        Ok(())
+    }
 
+    fn metne_cevir(&self) -> String {
         let mut cikti = String::new();
         cikti.push_str("; Bu dosya .flow kaynagindan uretildi.\n\n");
         cikti.push_str(".veri\n");
@@ -171,23 +345,22 @@ impl<'a> Uretec<'a> {
         }
         cikti.push_str("\n.kod\n");
         cikti.push_str(&format!("    .giris giris_{}\n", self.bilgi.giris));
-        for satir in &self.kod {
-            cikti.push_str(satir);
+        for taslak in &self.kod {
+            cikti.push_str(&taslak.metin());
             cikti.push('\n');
         }
-        Ok(cikti)
+        cikti
     }
 
     fn giris_uret(&mut self, giris: &EntryDef) -> Result<(), ParseError> {
         self.baglam = format!("giris '{}'", giris.name);
         self.akis_icinde = false;
         self.cerceve.clear();
-        self.kod.push(String::new());
         self.etiket(&format!("giris_{}", giris.name));
         let devam = self.govde_uret(&giris.body)?;
         if devam {
             // Govde dusup gelirse programi durdur.
-            self.yaz("DUR");
+            self.komut(KomutTaslagi::Dur);
         }
         Ok(())
     }
@@ -200,13 +373,12 @@ impl<'a> Uretec<'a> {
         for param in &akis.params {
             self.it(Yuva::Degisken(param.name.clone()));
         }
-        self.kod.push(String::new());
         self.etiket(&format!("akis_{}", akis.name));
         let devam = self.govde_uret(&akis.body)?;
         if devam {
             // Donus bildirmeyen akis: tum cerceveyi temizleyip don.
-            self.cerceve_bosalt(0)?;
-            self.yaz("DON");
+            self.cerceve_bosalt(0);
+            self.komut(KomutTaslagi::Don);
         }
         Ok(())
     }
@@ -226,7 +398,7 @@ impl<'a> Uretec<'a> {
         let taban = self.derinlik();
         let devam = self.govde_uret(govde)?;
         if devam {
-            self.cerceve_bosalt(taban)?;
+            self.cerceve_bosalt(taban);
         } else {
             // Akis sonlandi; kod uretmeden modeli geri al.
             self.cerceve.truncate(taban);
@@ -235,12 +407,11 @@ impl<'a> Uretec<'a> {
     }
 
     /// Çerçeveyi verilen derinliğe kadar `AT` ile boşaltır.
-    fn cerceve_bosalt(&mut self, taban: usize) -> Result<(), ParseError> {
+    fn cerceve_bosalt(&mut self, taban: usize) {
         while self.derinlik() > taban {
-            self.yaz("AT");
+            self.komut(KomutTaslagi::At);
             self.at_yuva();
         }
-        Ok(())
     }
 
     // --- Deyimler --------------------------------------------------------------
@@ -255,10 +426,14 @@ impl<'a> Uretec<'a> {
                 self.yorum("@io[...] <~ ...");
                 self.ifade(value)?;
                 self.ifade(reg)?;
-                self.yaz("YAZ Y1 -> [Y0 +0]");
-                self.yaz("AT");
+                self.komut(KomutTaslagi::Yaz {
+                    veri: 1,
+                    taban: 0,
+                    ofset: 0,
+                });
+                self.komut(KomutTaslagi::At);
                 self.at_yuva();
-                self.yaz("AT");
+                self.komut(KomutTaslagi::At);
                 self.at_yuva();
                 Ok(true)
             }
@@ -284,7 +459,7 @@ impl<'a> Uretec<'a> {
             Stmt::Expression(expr) => {
                 let adet = self.ifade_esnek(expr)?;
                 for _ in 0..adet {
-                    self.yaz("AT");
+                    self.komut(KomutTaslagi::At);
                     self.at_yuva();
                 }
                 Ok(true)
@@ -310,8 +485,8 @@ impl<'a> Uretec<'a> {
                 self.yorum(format!("... ~> {ad}  (atama)"));
                 self.ifade(expr)?;
                 let yazmac = self.degisken_yazmaci(ad)?;
-                self.yaz(format!("DEG Y0, {yazmac}"));
-                self.yaz("AT");
+                self.komut(KomutTaslagi::Deg(0, yazmac));
+                self.komut(KomutTaslagi::At);
                 self.at_yuva();
                 Ok(())
             }
@@ -319,10 +494,14 @@ impl<'a> Uretec<'a> {
                 self.yorum(format!("... ~> {target}[...]"));
                 self.ifade(expr)?;
                 self.adres_hesapla(target, index)?;
-                self.yaz("YAZ Y1 -> [Y0 +0]");
-                self.yaz("AT");
+                self.komut(KomutTaslagi::Yaz {
+                    veri: 1,
+                    taban: 0,
+                    ofset: 0,
+                });
+                self.komut(KomutTaslagi::At);
                 self.at_yuva();
-                self.yaz("AT");
+                self.komut(KomutTaslagi::At);
                 self.at_yuva();
                 Ok(())
             }
@@ -349,17 +528,30 @@ impl<'a> Uretec<'a> {
     fn alloc_uret(&mut self, ad: &str, boyut: &Expr) -> Result<(), ParseError> {
         self.yorum(format!("alloc {ad}[...] in @data"));
         self.sabit_yukle(VERI_TABANI);
-        self.yaz("AL [Y0 +0] -> PUSH");
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Push,
+        });
         self.it(Yuva::Gecici);
         self.ifade(boyut)?;
-        self.yaz("TOP Y1, Y0 -> Y0");
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "TOP",
+            a: 1,
+            b: 0,
+            hedef: Hedef::Yazmac(0),
+        });
         let ptr = self.yazmac(2)?;
-        self.yaz(format!("YAZ Y0 -> [{ptr} +0]"));
-        self.yaz("AT");
+        self.komut(KomutTaslagi::Yaz {
+            veri: 0,
+            taban: ptr,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
         // Y0 = arena tabani, Y1 = isaretci adresi; tabani asagi indir.
-        self.yaz("DEG Y0, Y1");
-        self.yaz("AT");
+        self.komut(KomutTaslagi::Deg(0, 1));
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
         // Kalan yuva degiskenin kendisidir.
         self.cerceve.pop();
@@ -371,15 +563,14 @@ impl<'a> Uretec<'a> {
         let bas = self.yeni_etiket("dongu_bas");
         let son = self.yeni_etiket("dongu_son");
         self.etiket(&bas);
-        self.ifade(kosul)?;
-        self.yaz(format!("SIFSA Y0, {son}"));
-        self.yaz("AT");
+        self.kosul_uret(kosul, &son)?;
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
         self.blok_uret(govde)?;
-        self.yaz(format!("ATLA {bas}"));
+        self.komut(KomutTaslagi::Atla(bas));
         self.etiket(&son);
         // Cikis yolundaki `AT` ayni geciciyi atar; model zaten dusurulmustu.
-        self.yaz("AT");
+        self.komut(KomutTaslagi::At);
         Ok(())
     }
 
@@ -387,16 +578,53 @@ impl<'a> Uretec<'a> {
         let aksi = self.yeni_etiket("koruma_aksi");
         let son = self.yeni_etiket("koruma_son");
         self.yorum("guard ... else");
-        self.ifade(kosul)?;
-        self.yaz(format!("SIFSA Y0, {aksi}"));
-        self.yaz("AT");
+        self.kosul_uret(kosul, &aksi)?;
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
-        self.yaz(format!("ATLA {son}"));
+        self.komut(KomutTaslagi::Atla(son.clone()));
         self.etiket(&aksi);
         // Aksi yol ayni geciciyi atar; model bu noktada zaten dusurulmustur.
-        self.yaz("AT");
+        self.komut(KomutTaslagi::At);
         self.blok_uret(else_govdesi)?;
         self.etiket(&son);
+        Ok(())
+    }
+
+    /// Koşulu hesaplar ve **yanlış** olduğunda `yanlis_etiketi`'ne dallanır.
+    ///
+    /// Sınanan değer yığında kalır; hem devam hem dallanma yolunda `AT` ile
+    /// atılmalıdır. Karşılaştırmalarda `KARS` sonucu ara `0/1` değerine
+    /// çevrilmeden doğrudan sınanır (dallanma füzyonu).
+    fn kosul_uret(&mut self, kosul: &Expr, yanlis_etiketi: &str) -> Result<(), ParseError> {
+        if let Expr::Binary { op, left, right } = kosul {
+            if let Some(dallar) = yanlis_dallari(op) {
+                self.ifade(left)?;
+                self.ifade(right)?;
+                self.komut(KomutTaslagi::Alu {
+                    mnemonik: "KARS",
+                    a: 1,
+                    b: 0,
+                    hedef: Hedef::Yazmac(1),
+                });
+                self.komut(KomutTaslagi::At);
+                self.at_yuva();
+                for dal in dallar {
+                    self.komut(KomutTaslagi::Dal {
+                        mnemonik: dal,
+                        kosul: 0,
+                        etiket: yanlis_etiketi.to_string(),
+                    });
+                }
+                return Ok(());
+            }
+        }
+        // Karsilastirma disi kosul: deger sifirsa yanlistir.
+        self.ifade(kosul)?;
+        self.komut(KomutTaslagi::Dal {
+            mnemonik: "SIFSA",
+            kosul: 0,
+            etiket: yanlis_etiketi.to_string(),
+        });
         Ok(())
     }
 
@@ -412,19 +640,20 @@ impl<'a> Uretec<'a> {
                 "Return needs {m} result(s) over {temizlenecek} frame slot(s); the hardware window holds only {PENCERE_BOYU}"
             )));
         }
-        // Sonuclarin altindaki her yuvayi tepeye tasiyip at.
+        // Sonuclari cercevenin altina indir: yuksekten alcaga takas, sonra at.
+        // Ters sirada gidildigi icin hedef yuvalar daima artik veri tutar.
+        for i in (0..m).rev() {
+            self.komut(KomutTaslagi::Deg(i, i + temizlenecek));
+        }
         for _ in 0..temizlenecek {
-            for j in (1..=m).rev() {
-                self.yaz(format!("DEG Y{j}, Y{}", j - 1));
-            }
-            self.yaz("AT");
+            self.komut(KomutTaslagi::At);
         }
         self.cerceve.drain(0..temizlenecek);
         if self.akis_icinde {
-            self.yaz("DON");
+            self.komut(KomutTaslagi::Don);
         } else {
             // `entry` icinde yield programi sonlandirir.
-            self.yaz("DUR");
+            self.komut(KomutTaslagi::Dur);
         }
         Ok(())
     }
@@ -439,36 +668,51 @@ impl<'a> Uretec<'a> {
         let bas = self.yeni_etiket("panik_bas");
         let son = self.yeni_etiket("panik_son");
         self.yorum(format!("panic(\"{mesaj}\")"));
-        // Metin isaretcisi: etiket adresi 22-bit YUKLE alanina sigar.
-        self.yaz(format!("YUKLE {etiket}"));
+        self.komut(KomutTaslagi::YukleEtiket(etiket));
         self.it(Yuva::Gecici);
 
         self.etiket(&bas);
-        self.yaz("AL [Y0 +0] -> PUSH");
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Push,
+        });
         self.it(Yuva::Gecici);
-        self.yaz(format!("SIFSA Y0, {son}"));
+        self.komut(KomutTaslagi::Dal {
+            mnemonik: "SIFSA",
+            kosul: 0,
+            etiket: son.clone(),
+        });
         self.sabit_yukle(MMIO_TX);
-        self.yaz("YAZ Y1 -> [Y0 +0]");
-        self.yaz("AT");
+        self.komut(KomutTaslagi::Yaz {
+            veri: 1,
+            taban: 0,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
-        self.yaz("AT");
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
-        self.yaz("TOPLA_S Y0, 1");
-        self.yaz(format!("ATLA {bas}"));
+        self.komut(KomutTaslagi::ToplaS { hedef: 0, sabit: 1 });
+        self.komut(KomutTaslagi::Atla(bas));
 
         self.etiket(&son);
         // Buraya sonlandiriciyla birlikte gelinir; model bir yuva geride.
         self.it(Yuva::Gecici);
-        self.yaz("AT");
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
-        self.yaz("AT");
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
 
         // Cikis kodu 1 ile sonlan.
         self.sabit_yukle(1);
         self.sabit_yukle(MMIO_CIKIS);
-        self.yaz("YAZ Y1 -> [Y0 +0]");
-        self.yaz("DUR");
+        self.komut(KomutTaslagi::Yaz {
+            veri: 1,
+            taban: 0,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::Dur);
         self.at_yuva();
         self.at_yuva();
         Ok(())
@@ -507,7 +751,7 @@ impl<'a> Uretec<'a> {
             }
             Expr::Identifier(ad) => {
                 let yazmac = self.degisken_yazmaci(ad)?;
-                self.yaz(format!("KOP {yazmac}"));
+                self.komut(KomutTaslagi::Kop(yazmac));
                 self.it(Yuva::Gecici);
                 Ok(())
             }
@@ -515,11 +759,19 @@ impl<'a> Uretec<'a> {
             Expr::Unary { op, expr } => {
                 self.ifade(expr)?;
                 match op {
-                    UnaryOp::Not => self.yaz("DEGIL Y0 -> Y0"),
+                    UnaryOp::Not => self.komut(KomutTaslagi::Degil {
+                        a: 0,
+                        hedef: Hedef::Yazmac(0),
+                    }),
                     UnaryOp::Neg => {
                         self.sabit_yukle(0);
-                        self.yaz("CIK Y0, Y1 -> Y1");
-                        self.yaz("AT");
+                        self.komut(KomutTaslagi::Alu {
+                            mnemonik: "CIK",
+                            a: 0,
+                            b: 1,
+                            hedef: Hedef::Yazmac(1),
+                        });
+                        self.komut(KomutTaslagi::At);
                         self.at_yuva();
                     }
                 }
@@ -529,8 +781,13 @@ impl<'a> Uretec<'a> {
                 self.ifade(expr)?;
                 if let Some(maske) = daraltma_maskesi(target_type) {
                     self.sabit_yukle(maske);
-                    self.yaz("VE Y1, Y0 -> Y1");
-                    self.yaz("AT");
+                    self.komut(KomutTaslagi::Alu {
+                        mnemonik: "VE",
+                        a: 1,
+                        b: 0,
+                        hedef: Hedef::Yazmac(1),
+                    });
+                    self.komut(KomutTaslagi::At);
                     self.at_yuva();
                 }
                 Ok(())
@@ -546,18 +803,31 @@ impl<'a> Uretec<'a> {
             }
             Expr::Index { target, index } => {
                 self.adres_hesapla(target, index)?;
-                self.yaz("AL [Y0 +0] -> Y0");
+                self.komut(KomutTaslagi::Al {
+                    taban: 0,
+                    ofset: 0,
+                    hedef: Hedef::Yazmac(0),
+                });
                 Ok(())
             }
             Expr::RealmAccess { realm, offset } => {
                 self.ifade(offset)?;
                 if *realm == Realm::Code {
                     self.kod_biti_yukle();
-                    self.yaz("VEY Y1, Y0 -> Y1");
-                    self.yaz("AT");
+                    self.komut(KomutTaslagi::Alu {
+                        mnemonik: "VEY",
+                        a: 1,
+                        b: 0,
+                        hedef: Hedef::Yazmac(1),
+                    });
+                    self.komut(KomutTaslagi::At);
                     self.at_yuva();
                 }
-                self.yaz("AL [Y0 +0] -> Y0");
+                self.komut(KomutTaslagi::Al {
+                    taban: 0,
+                    ofset: 0,
+                    hedef: Hedef::Yazmac(0),
+                });
                 Ok(())
             }
         }
@@ -566,11 +836,16 @@ impl<'a> Uretec<'a> {
     /// `target[index]` etkin adresini `Y0`'a koyar (derinlik +1).
     fn adres_hesapla(&mut self, target: &str, index: &Expr) -> Result<(), ParseError> {
         let yazmac = self.degisken_yazmaci(target)?;
-        self.yaz(format!("KOP {yazmac}"));
+        self.komut(KomutTaslagi::Kop(yazmac));
         self.it(Yuva::Gecici);
         self.ifade(index)?;
-        self.yaz("TOP Y1, Y0 -> Y1");
-        self.yaz("AT");
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "TOP",
+            a: 1,
+            b: 0,
+            hedef: Hedef::Yazmac(1),
+        });
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
         Ok(())
     }
@@ -582,7 +857,7 @@ impl<'a> Uretec<'a> {
         for arg in args {
             self.ifade(arg)?;
         }
-        self.yaz(format!("CAGIR akis_{callee}"));
+        self.komut(KomutTaslagi::Cagir(format!("akis_{callee}")));
         for _ in args {
             self.at_yuva();
         }
@@ -596,26 +871,40 @@ impl<'a> Uretec<'a> {
         self.ifade(sol)?;
         self.ifade(sag)?;
         if let Some(mnemonik) = aritmetik_mnemonik(op) {
-            self.yaz(format!("{mnemonik} Y1, Y0 -> Y1"));
-            self.yaz("AT");
+            self.komut(KomutTaslagi::Alu {
+                mnemonik,
+                a: 1,
+                b: 0,
+                hedef: Hedef::Yazmac(1),
+            });
+            self.komut(KomutTaslagi::At);
             self.at_yuva();
             return Ok(());
         }
-        // Karsilastirma: KARS -1/0/1 uretir, dallanmayla 0/1'e cevrilir.
-        self.yaz("KARS Y1, Y0 -> Y1");
-        self.yaz("AT");
+        // Deger konumundaki karsilastirma 0/1'e cevrilmelidir.
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "KARS",
+            a: 1,
+            b: 0,
+            hedef: Hedef::Yazmac(1),
+        });
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
         let dogru = self.yeni_etiket("kars_dogru");
         let son = self.yeni_etiket("kars_son");
         for dal in dogru_dallari(op) {
-            self.yaz(format!("{dal} Y0, {dogru}"));
+            self.komut(KomutTaslagi::Dal {
+                mnemonik: dal,
+                kosul: 0,
+                etiket: dogru.clone(),
+            });
         }
-        self.yaz("AT");
-        self.yaz("YUKLE 0");
-        self.yaz(format!("ATLA {son}"));
+        self.komut(KomutTaslagi::At);
+        self.komut(KomutTaslagi::Yukle(0));
+        self.komut(KomutTaslagi::Atla(son.clone()));
         self.etiket(&dogru);
-        self.yaz("AT");
-        self.yaz("YUKLE 1");
+        self.komut(KomutTaslagi::At);
+        self.komut(KomutTaslagi::Yukle(1));
         self.etiket(&son);
         Ok(())
     }
@@ -628,35 +917,50 @@ impl<'a> Uretec<'a> {
     /// kurulur.
     fn sabit_yukle(&mut self, deger: u32) {
         let deger = deger & KELIME_MASKESI;
-        if deger <= 0x1F_FFFF {
-            self.yaz(format!("YUKLE {deger}"));
+        if deger <= YUKLE_SINIRI {
+            self.komut(KomutTaslagi::Yukle(deger));
             self.it(Yuva::Gecici);
             return;
         }
         let ust = deger >> 16;
         let alt = deger & 0xFFFF;
-        self.yaz(format!("YUKLE {ust}"));
+        self.komut(KomutTaslagi::Yukle(ust));
         self.it(Yuva::Gecici);
-        self.yaz("YUKLE 16");
+        self.komut(KomutTaslagi::Yukle(16));
         self.it(Yuva::Gecici);
-        self.yaz("SOL Y1, Y0 -> Y1");
-        self.yaz("AT");
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "SOL",
+            a: 1,
+            b: 0,
+            hedef: Hedef::Yazmac(1),
+        });
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
-        self.yaz(format!("YUKLE {alt}"));
+        self.komut(KomutTaslagi::Yukle(alt));
         self.it(Yuva::Gecici);
-        self.yaz("VEY Y1, Y0 -> Y1");
-        self.yaz("AT");
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "VEY",
+            a: 1,
+            b: 0,
+            hedef: Hedef::Yazmac(1),
+        });
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
     }
 
     /// `1 << 30` (kod bölgesi biti) değerini iter.
     fn kod_biti_yukle(&mut self) {
-        self.yaz("YUKLE 1");
+        self.komut(KomutTaslagi::Yukle(1));
         self.it(Yuva::Gecici);
-        self.yaz("YUKLE 30");
+        self.komut(KomutTaslagi::Yukle(30));
         self.it(Yuva::Gecici);
-        self.yaz("SOL Y1, Y0 -> Y1");
-        self.yaz("AT");
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "SOL",
+            a: 1,
+            b: 0,
+            hedef: Hedef::Yazmac(1),
+        });
+        self.komut(KomutTaslagi::At);
         self.at_yuva();
     }
 }
@@ -678,6 +982,43 @@ fn aritmetik_mnemonik(op: &BinaryOp) -> Option<&'static str> {
     })
 }
 
+/// İki sabit üzerinde ALU işlemini derleme zamanında hesaplar.
+///
+/// Sıfıra bölme katlanmaz: çalışma zamanı tuzağı korunur.
+pub fn sabit_islem(mnemonik: &str, sol: u32, sag: u32) -> Option<u32> {
+    let (a, b) = (isaretli(sol) as i64, isaretli(sag) as i64);
+    let sonuc = match mnemonik {
+        "TOP" => a + b,
+        "CIK" => a - b,
+        "CRP" => a * b,
+        "BOL" => {
+            if b == 0 {
+                return None;
+            }
+            a / b
+        }
+        "KAL" => {
+            if b == 0 {
+                return None;
+            }
+            a % b
+        }
+        "VE" => (sol & sag) as i64,
+        "VEY" => (sol | sag) as i64,
+        "OZV" => (sol ^ sag) as i64,
+        "SOL" => ((sol << sag.min(31)) & KELIME_MASKESI) as i64,
+        "SAG" => (sol >> sag.min(31)) as i64,
+        "ASAG" => (isaretli(sol) >> sag.min(31)) as i64,
+        "KARS" => match a.cmp(&b) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        },
+        _ => return None,
+    };
+    Some(kelime(sonuc))
+}
+
 /// Karşılaştırma doğruyken atlanacak dallanma komutları (`KARS` sonucuna göre).
 fn dogru_dallari(op: &BinaryOp) -> Vec<&'static str> {
     match op {
@@ -689,6 +1030,27 @@ fn dogru_dallari(op: &BinaryOp) -> Vec<&'static str> {
         BinaryOp::Gte => vec!["POZSA", "SIFSA"],
         _ => Vec::new(),
     }
+}
+
+/// Karşılaştırma **yanlışken** atlanacak dallanmalar; füzyonun çekirdeği.
+///
+/// `KARS a, b` sonucu `a < b` için -1, `a == b` için 0, `a > b` için 1'dir.
+fn yanlis_dallari(op: &BinaryOp) -> Option<Vec<&'static str>> {
+    Some(match op {
+        // a == b yanlis: sonuc sifir degil.
+        BinaryOp::Eq => vec!["DEGSA"],
+        // a != b yanlis: sonuc sifir.
+        BinaryOp::Neq => vec!["SIFSA"],
+        // a < b yanlis: sonuc pozitif veya sifir.
+        BinaryOp::Lt => vec!["POZSA", "SIFSA"],
+        // a > b yanlis: sonuc negatif veya sifir.
+        BinaryOp::Gt => vec!["NEGSA", "SIFSA"],
+        // a <= b yanlis: sonuc pozitif.
+        BinaryOp::Lte => vec!["POZSA"],
+        // a >= b yanlis: sonuc negatif.
+        BinaryOp::Gte => vec!["NEGSA"],
+        _ => return None,
+    })
 }
 
 /// `as` dönüşümünün uygulayacağı daraltma maskesi; genişletme için `None`.
@@ -741,9 +1103,16 @@ mod testler {
     use crate::cevre::MMIO_KONSOL_YAZ;
     use crate::{CalismaDurumu, Cpu, TamponIo};
 
-    /// `.flow` kaynağını montaj metnine derler.
+    /// `.flow` kaynağını montaj metnine derler (eniyileme açık).
     fn montaj(kaynak: &str) -> String {
         crate::dil::derle_metne(kaynak, "test.flow").expect("uretim basarili")
+    }
+
+    /// Eniyileme kapalıyken ham montaj metni.
+    fn montaj_ham(kaynak: &str) -> String {
+        crate::dil::derle_metne_secenekli(kaynak, "test.flow", false)
+            .expect("uretim basarili")
+            .0
     }
 
     fn uretim_hatasi(kaynak: &str) -> String {
@@ -789,6 +1158,143 @@ mod testler {
             "konsola OK basilmali"
         );
         assert_eq!(kod, Some(0), "cikis kodu 0 olmali");
+    }
+
+    // --- Eniyileme -------------------------------------------------------------
+
+    /// Kaynağı verilen eniyileme ayarıyla derleyip çalıştırır.
+    fn kos_secenekli(kaynak: &str, eniyile: bool) -> (Vec<u8>, Option<u32>, usize) {
+        let (asm, _) = crate::dil::derle_metne_secenekli(kaynak, "test.flow", eniyile)
+            .expect("uretim basarili");
+        let ikili = crate::derleyici::derle(&asm)
+            .unwrap_or_else(|h| panic!("montaj derlenmeli: {h}\n{asm}"));
+        let sozcuk = ikili.kod.len();
+        let mut cpu = Cpu::yeni();
+        let io = TamponIo::yeni();
+        let cikti = io.cikti_tutamaci();
+        cpu.io_ayarla(Box::new(io));
+        cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+        cpu.calistir(200_000)
+            .unwrap_or_else(|t| panic!("tuzak: {t}\n{asm}"));
+        let baytlar = cikti.lock().unwrap().clone();
+        (baytlar, cpu.cikis_kodu(), sozcuk)
+    }
+
+    #[test]
+    fn eniyileme_komut_sayisini_dusurur() {
+        let kaynak = include_str!("../../ornekler/tam_akis.flow");
+        let (_, _, ham) = kos_secenekli(kaynak, false);
+        let (_, _, eniyi) = kos_secenekli(kaynak, true);
+        assert!(
+            eniyi <= 45,
+            "eniyilenmis kod {eniyi} sozcuk; hedef en fazla 45"
+        );
+        assert!(eniyi < ham, "eniyileme kazanc saglamali: {ham} -> {eniyi}");
+    }
+
+    #[test]
+    fn eniyileme_anlami_korur() {
+        // Her iki ayarda da ayni cikti ve ayni cikis kodu.
+        for kaynak in [
+            include_str!("../../ornekler/tam_akis.flow"),
+            include_str!("../../ornekler/divmod.flow"),
+        ] {
+            let (ham_cikti, ham_kod, _) = kos_secenekli(kaynak, false);
+            let (opt_cikti, opt_kod, _) = kos_secenekli(kaynak, true);
+            assert_eq!(ham_cikti, opt_cikti, "konsol ciktisi degismemeli");
+            assert_eq!(ham_kod, opt_kod, "cikis kodu degismemeli");
+        }
+    }
+
+    #[test]
+    fn istatistik_kazanci_bildirir() {
+        let (_, istatistik) = crate::dil::derle_metne_secenekli(
+            include_str!("../../ornekler/tam_akis.flow"),
+            "test.flow",
+            true,
+        )
+        .unwrap();
+        assert!(istatistik.sonra < istatistik.once);
+        assert!(istatistik.kazanc_yuzdesi() > 20.0);
+        // Eniyileme kapaliyken kazanc sifirdir.
+        let (_, kapali) = crate::dil::derle_metne_secenekli(
+            include_str!("../../ornekler/tam_akis.flow"),
+            "test.flow",
+            false,
+        )
+        .unwrap();
+        assert_eq!(kapali.once, kapali.sonra);
+        assert_eq!(kapali.kazanc_yuzdesi(), 0.0);
+    }
+
+    #[test]
+    fn kosul_fuzyonu_ara_deger_uretmez() {
+        // Karsilastirma kosulu dogrudan dallanmaya baglanir: 0/1 uretilmez.
+        let asm = montaj_ham("entry m =>\n  guard 1 < 2 else =>\n    panic(\"x\")\n  [: end :]\n[: end :]");
+        assert!(asm.contains("KARS"), "{asm}");
+        assert!(
+            asm.contains("POZSA Y0, L1_koruma_aksi") && asm.contains("SIFSA Y0, L1_koruma_aksi"),
+            "a < b yanlisken POZSA+SIFSA ile aksi dala gidilmeli:\n{asm}"
+        );
+        assert!(
+            !asm.contains("kars_dogru"),
+            "kosul konumunda 0/1 materyalizasyonu olmamali:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn fuzyon_dallanma_tablosu() {
+        // Sartnamedeki tabloyu birebir dogrula: kosul -> yanlis dallari.
+        let durumlar = [
+            ("==", vec!["DEGSA"]),
+            ("!=", vec!["SIFSA"]),
+            ("<", vec!["POZSA", "SIFSA"]),
+            (">", vec!["NEGSA", "SIFSA"]),
+            ("<=", vec!["POZSA"]),
+            (">=", vec!["NEGSA"]),
+        ];
+        for (islec, dallar) in durumlar {
+            let asm = montaj_ham(&format!(
+                "entry m =>\n  guard 1 {islec} 2 else =>\n    panic(\"x\")\n  [: end :]\n[: end :]"
+            ));
+            for dal in &dallar {
+                assert!(
+                    asm.contains(&format!("{dal} Y0, L1_koruma_aksi")),
+                    "'{islec}' icin {dal} bekleniyordu:\n{asm}"
+                );
+            }
+            // Tabloda olmayan dallanma uretilmemeli.
+            for baska in ["SIFSA", "DEGSA", "POZSA", "NEGSA"] {
+                if !dallar.contains(&baska) {
+                    assert!(
+                        !asm.contains(&format!("{baska} Y0, L1_koruma_aksi")),
+                        "'{islec}' icin {baska} uretilmemeliydi:\n{asm}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deger_konumundaki_karsilastirma_hala_materyallesir() {
+        // Kosul disinda kullanildiginda 0/1 uretimi korunur.
+        let asm = montaj_ham(&tek_deger("    @io[0xFE00] <~ (3 < 4) as glyph"));
+        assert!(asm.contains("kars_dogru"), "{asm}");
+        let (cikti, _) = kos(&tek_deger("    @io[0xFE00] <~ (3 < 4) as glyph"));
+        assert_eq!(cikti, vec![1]);
+    }
+
+    #[test]
+    fn dongu_kosulu_da_fuzyonlanir() {
+        let asm = montaj_ham(
+            "entry m =>\n  0 ~> cell i\n  loop i < 3 =>\n    i + 1 ~> i\n  [: end :]\n[: end :]",
+        );
+        assert!(!asm.contains("kars_dogru"), "{asm}");
+        // Dongu hala dogru sayida donuyor.
+        let (cikti, _) = kos(&tek_deger(
+            "    0 ~> cell i\n    loop i < 3 =>\n        @io[0xFE00] <~ 65\n        i + 1 ~> i\n    [: end :]",
+        ));
+        assert_eq!(String::from_utf8_lossy(&cikti), "AAA");
     }
 
     #[test]
@@ -1002,8 +1508,15 @@ mod testler {
 
     #[test]
     fn mmio_yazmac_sabiti_dogru() {
-        // Uretilen kod gercekten UART_TX adresini kullaniyor.
+        // Ham uretimde adres dogrudan yuklenir.
+        let ham = montaj_ham(&tek_deger("    @io[0xFE00] <~ 65"));
+        assert!(ham.contains(&format!("YUKLE {MMIO_KONSOL_YAZ}")), "{ham}");
+        // Eniyileme sonrasi adres, YAZ'in ofset alanina katlanir.
         let asm = montaj(&tek_deger("    @io[0xFE00] <~ 65"));
-        assert!(asm.contains(&format!("YUKLE {MMIO_KONSOL_YAZ}")), "{asm}");
+        let kaydirma = MMIO_KONSOL_YAZ - 65;
+        assert!(
+            asm.contains(&format!("YAZ Y0 -> [Y0 +{kaydirma}]")),
+            "{asm}"
+        );
     }
 }
