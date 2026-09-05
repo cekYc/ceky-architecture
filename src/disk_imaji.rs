@@ -130,6 +130,21 @@ impl DiskImaji {
 /// hedefleri mutlak kod ofseti taşıdığı için görüntü başka bir adrese
 /// yüklenemez. Bu ofset dizin girdisinin `+7` alanına yazılır.
 pub fn imaj_olustur(programlar: &[(String, Ikili)]) -> Result<DiskImaji, ImajHatasi> {
+    imaj_olustur_secenekli(programlar, false)
+}
+
+/// `veriyi_atla` açıkken veri bölümü taşıyan programlar reddedilmez; yalnızca
+/// kod görüntüsü imaja girer.
+///
+/// `.flow` programlarının kod üreteci her zaman bir arena işaretçisi sözcüğü
+/// yayar. Diskten yüklenen bir program kabuğun altında çalıştığı için bu
+/// sözcüğü yeniden yüklemek kabuğun arenasını sıfırlardı; doğru davranış onu
+/// kabuktan devralmaktır. Veri bölümü bundan fazlasını taşıyorsa program
+/// diskten çalışmaz, bu yüzden atlama sessiz değil açık bir seçimdir.
+pub fn imaj_olustur_secenekli(
+    programlar: &[(String, Ikili)],
+    veriyi_atla: bool,
+) -> Result<DiskImaji, ImajHatasi> {
     if programlar.len() > DIZIN_GIRDI_SAYISI {
         return Err(ImajHatasi::CokFazlaProgram {
             istenen: programlar.len(),
@@ -149,7 +164,7 @@ pub fn imaj_olustur(programlar: &[(String, Ikili)]) -> Result<DiskImaji, ImajHat
         if ikili.kod.is_empty() {
             return Err(ImajHatasi::BosProgram(ad.clone()));
         }
-        if !ikili.veri.is_empty() {
+        if !ikili.veri.is_empty() && !veriyi_atla {
             return Err(ImajHatasi::VeriBolumu {
                 ad: ad.clone(),
                 sozcuk: ikili.veri.len(),

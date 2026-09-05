@@ -1,0 +1,49 @@
+; selam.ceky -- kabugun (sh.flow) alt yordam olarak cagirabilecegi program.
+;
+; sh.flow'un "kos" komutu programi DMA ile kod bolgesine yukleyip CAGIR ile
+; cagirir; bu yuzden program DUR/CIKIS yerine DON ile bitmelidir.
+;
+; Disk imaji yalnizca kod tasir, bu yuzden metin de .kod bolumundedir ve
+; program tek parca halinde yuklenir.
+;
+; METIN'in adresi calisma aninda kurulur: YUKLE alani 22-bit isaretlidir ve
+; kod adresi (0x4000....) oraya sigmaz. Bu yuzden once 1 << 30 ile kod biti
+; uretilir, sonra TOPLA_S ile ofset eklenir. Ofset sabittir cunku METIN,
+; kod tabaninin hemen ikinci sozcugudur (ilk sozcuk giristeki ATLA).
+;
+;   ceky derle ornekler/selam.ceky -o SELAM.bin
+;   ceky disk-olustur --cikis disk.img SELAM.bin ...
+;
+; Pencere disiplini: girildigi derinlikte birakilir, boylece cagiran kabugun
+; yerelleri bozulmaz.
+
+.kod
+    .adres 0x2000
+    .giris GIRIS
+
+GIRIS:                          ; 0x2000
+    ATLA BASLA
+METIN:                          ; 0x2001
+    .metin "[SELAM: diskten yuklendim, kabuga donuyorum]\n"
+
+BASLA:
+    YUKLE 1                     ; d=1
+    YUKLE 30                    ; d=2
+    SOL Y1, Y0 -> Y1            ; Y1 = 1 << 30 = KOD_BITI
+    AT                          ; d=1: Y0 = KOD_BITI
+    TOPLA_S Y0, 0x2001          ; Y0 = METIN tam adresi
+
+YAZ_DONGU:
+    AL [Y0 +0] -> PUSH          ; d=2: Y0 = karakter
+    SIFSA Y0, BITTI
+    YUKLE 0xFE00                ; d=3
+    YAZ Y1 -> [Y0 +0]           ; KONSOL_YAZ
+    AT
+    AT                          ; d=1
+    TOPLA_S Y0, 1               ; sonraki karakter
+    ATLA YAZ_DONGU
+
+BITTI:
+    AT                          ; d=1: sonlandirici sifiri at
+    AT                          ; d=0: pencere girildigi gibi
+    DON

@@ -37,6 +37,26 @@ pub struct AkisImzasi {
     pub returns: Vec<Type>,
 }
 
+/// Derleyicinin kendi ürettiği, kaynakta tanımlanmayan akışlar.
+///
+/// `.flow` dilinde çalışma zamanında hesaplanan bir adrese dallanma yoktur:
+/// `CAGIR`/`ATLA` hedefi komuta gömülü sabittir ve komut kümesinde yazmaç
+/// dolaylı dal yoktur. Diskten yüklenen bir programı çağırabilmek için gereken
+/// tek ilkel budur; kod üreteci bunu kendini yamalayan bir trambolinle
+/// gerçekler (bkz. [`crate::dil::kod_uretec`]).
+pub const GOMULU_KOD_CAGIR: &str = "kod_cagir";
+
+/// Gömülü akışların adı ve imzası.
+pub fn gomulu_akislar() -> Vec<(&'static str, AkisImzasi)> {
+    vec![(
+        GOMULU_KOD_CAGIR,
+        AkisImzasi {
+            params: vec![Type::Cell],
+            returns: Vec::new(),
+        },
+    )]
+}
+
 /// Çözümleme sonucu; kod üreteci bunu girdi olarak alır.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bilgi {
@@ -141,6 +161,11 @@ impl<'a> Cozumleyici<'a> {
 
     fn calistir(mut self, program: &Program) -> Result<Bilgi, ParseError> {
         // 1) Imzalari topla: akislar birbirini ileriye dogru cagirabilsin.
+        // Gomulu akislar once girer; ayni adi kaynakta tanimlamak asagidaki
+        // yinelenen tanim denetimine takilir.
+        for (ad, imza) in gomulu_akislar() {
+            self.akislar.insert(ad.to_string(), imza);
+        }
         let mut girisler = Vec::new();
         for decl in &program.declarations {
             match decl {

@@ -1,0 +1,147 @@
+-- stdlib.flow -- CEKY 31-bit mimarisi icin standart kutuphane.
+--
+-- Tasarim kisitlari:
+--   * Donanim penceresi 8 yuvadir. Her `flow` icindeki parametre + yerel
+--     degisken toplami bu siniri asamaz; ara diziler `@data` arenasindan
+--     `alloc` ile alinir.
+--   * `pack` bir sozcukte 4 adet 7-bit glif tasir. Glif i, `7*i` bitinden
+--     baslar: `(p >> (7*i)) & 0x7F`. Deger 0 dizgi sonunu belirtir.
+--   * MMIO: UART_TX 0xFE00, UART_RX 0xFE01, UART_DURUM 0xFE02, CIKIS 0xFE04.
+--
+-- Not: arena tahsisi geri birakilmaz; `print_int` her cagrida 12 sozcuk alir.
+
+-- ===========================================================================
+-- A. Karakter ve dizgi ciktisi
+-- ===========================================================================
+
+-- Tek bir 7-bit glifi konsola basar.
+flow put_glyph(glyph c) =>
+    @io[0xFE00] <~ c
+[: end :]
+
+-- Satir sonu basar.
+flow print_nl() =>
+    put_glyph(10)
+[: end :]
+
+-- Bir sozcukteki 4 glifi sirayla basar; null glife rastlayinca durur.
+flow print_pack(pack p) =>
+    (p as cell) ~> cell w
+    0 ~> cell i
+    loop i < 4 =>
+        ((w >> (i * 7)) & 0x7F) as glyph ~> glyph g
+        guard g != 0 else =>
+            yield ()
+        [: end :]
+        put_glyph(g)
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Sozcukte null glif var mi? (print_str dizginin bittigini boyle anlar.)
+flow pack_null_var(pack p) -> (cell var) =>
+    (p as cell) ~> cell w
+    0 ~> cell i
+    loop i < 4 =>
+        guard ((w >> (i * 7)) & 0x7F) != 0 else =>
+            yield (1)
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    yield (0)
+[: end :]
+
+-- @data'da str_ptr'dan baslayan paketli dizgiyi basar; en fazla max_words
+-- sozcuk tarar, null glife rastlayinca durur.
+flow print_str(cell str_ptr, cell max_words) =>
+    0 ~> cell k
+    loop k < max_words =>
+        str_ptr[k] ~> cell w
+        print_pack(w as pack)
+        guard pack_null_var(w as pack) == 0 else =>
+            yield ()
+        [: end :]
+        k + 1 ~> k
+    [: end :]
+[: end :]
+
+-- ===========================================================================
+-- B. Sayisal bicimlendirme
+-- ===========================================================================
+
+-- 0..15 arasi degeri onaltilik haneye cevirir.
+flow hex_hane(cell n) -> (glyph h) =>
+    guard n < 10 else =>
+        yield ((n + 55) as glyph)
+    [: end :]
+    yield ((n + 48) as glyph)
+[: end :]
+
+-- 31-bit sayiyi 8 haneli onaltilik olarak basar.
+-- Ust 3 bit ilk hane, kalan 28 bit dorderli 7 hanedir.
+flow print_hex(cell val) =>
+    put_glyph(hex_hane((val >> 28) & 7))
+    24 ~> cell s
+    loop s >= 0 =>
+        put_glyph(hex_hane((val >> s) & 15))
+        s - 4 ~> s
+    [: end :]
+[: end :]
+
+-- 31-bit isaretli sayiyi onluk tabanda basar.
+--
+-- Haneleri diziye biriktirmek yerine once en yuksek onun kuvvetini bulur ve
+-- soldan saga boler; boylece hicbir tahsis yapmaz ve dongude sinirsiz kez
+-- cagrilabilir (alloc bir bump ayiricidir, serbest birakmaz).
+flow print_int(cell val) =>
+    guard val != 0 else =>
+        put_glyph(48)
+        yield ()
+    [: end :]
+    val ~> cell v
+    guard v >= 0 else =>
+        put_glyph(45)
+        0 - v ~> v
+    [: end :]
+    -- v'nin basamak sayisini veren bolen: v / bol < 10 olana dek buyut.
+    -- Kosul saglandiginda bol * 10 <= v oldugundan tasma olmaz.
+    1 ~> cell bol
+    loop v / bol >= 10 =>
+        bol * 10 ~> bol
+    [: end :]
+    loop bol != 0 =>
+        (((v / bol) % 10) + 48) as glyph ~> glyph h
+        put_glyph(h)
+        bol / 10 ~> bol
+    [: end :]
+[: end :]
+
+-- ===========================================================================
+-- C. Konsol girdisi
+-- ===========================================================================
+
+-- UART_DURUM bit 1 kalkana kadar bekler, sonra bir glif okur.
+flow get_glyph() -> (glyph c) =>
+    0 ~> cell hazir
+    loop hazir == 0 =>
+        (@io[0xFE02] & 2) ~> hazir
+    [: end :]
+    yield (@io[0xFE01] as glyph)
+[: end :]
+
+-- Enter'a kadar okur, yankilar ve buf_ptr'a yazar; sonuna 0 koyup adedi doner.
+flow read_line(cell buf_ptr, cell max_len) -> (cell count) =>
+    0 ~> cell n
+    loop n < max_len =>
+        get_glyph() ~> (cell c)
+        guard c != 10 else =>
+            0 ~> buf_ptr[n]
+            yield (n)
+        [: end :]
+        put_glyph(c as glyph)
+        c ~> buf_ptr[n]
+        n + 1 ~> n
+    [: end :]
+    0 ~> buf_ptr[n]
+    yield (n)
+[: end :]

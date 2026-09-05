@@ -1,0 +1,358 @@
+-- sh.flow -- CEKY icin etkilesimli isletim sistemi kabugu.
+--
+-- Standart kutuphaneyi kullanir, UART'tan komut satiri okur, sanal diskin
+-- sektor 0'indaki kok dizinini tarar ve diskteki programlari DMA ile kod
+-- bolgesine yukleyip alt yordam olarak calistirir.
+--
+--   ceky derle-flow ornekler/sh.flow -o sh.bin
+--   ceky kos sh.bin --disk disk.img
+--
+-- Kok dizin girdisi (8 sozcuk):
+--   0..3  paketli ad (4 glif/sozcuk, ILK glif en yuksek bitlerde)
+--   4     baslangic sektoru (LBA)
+--   5     sektor adedi
+--   6     giris noktasi ofseti
+--   7     yukleme ofseti (kod bolgesinde)
+--
+-- Donanim penceresi 8 yuvadir, bu yuzden akislar az sayida yerel tutar:
+-- tum tamponlar tek bir calisma alaninin (ws) sabit ofsetleridir.
+--   ws +   0 : kok dizin tamponu (64 sozcuk)
+--   ws +  64 : okunan komut satiri (80)
+--   ws + 144 : ayristirilmis komut (16)
+--   ws + 160 : ayristirilmis arguman (24)
+--   ws + 184 : ad cozme tamponu (20)
+
+include "kutuphane/stdlib.flow"
+
+-- ===========================================================================
+-- A. Dizgi yardimcilari
+-- ===========================================================================
+
+-- Null ile biten iki glif dizisini karsilastirir.
+flow str_eq(cell ptr1, cell ptr2) -> (cell esit) =>
+    0 ~> cell i
+    loop i < 64 =>
+        guard ptr1[i] == ptr2[i] else =>
+            yield (0)
+        [: end :]
+        guard ptr1[i] != 0 else =>
+            yield (1)
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    yield (0)
+[: end :]
+
+-- ptr[bas..bas+4) gliflerini bir paketle karsilastirir.
+-- 0 = uyusmuyor, 1 = uyustu ve dizgi bitti, 2 = dort glif uyustu, devam var.
+flow pack4_eq(cell ptr, cell bas, pack p) -> (cell durum) =>
+    0 ~> cell i
+    loop i < 4 =>
+        (((p as cell) >> (i * 7)) & 0x7F) ~> cell beklenen
+        guard ptr[bas + i] == beklenen else =>
+            yield (0)
+        [: end :]
+        guard beklenen != 0 else =>
+            yield (1)
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    yield (2)
+[: end :]
+
+-- Null ile biten diziyi iki pakete sigan (en fazla 8 glif) sabitle
+-- karsilastirir. Paketler stdlib duzenindedir: glif i, 7*i bitinden baslar.
+flow str_pack_eq(cell ptr, pack on, pack arka) -> (cell esit) =>
+    pack4_eq(ptr, 0, on) ~> (cell a)
+    guard a == 2 else =>
+        yield (a)
+    [: end :]
+    pack4_eq(ptr, 4, arka) ~> (cell b)
+    guard b == 2 else =>
+        yield (b)
+    [: end :]
+    guard ptr[8] == 0 else =>
+        yield (0)
+    [: end :]
+    yield (1)
+[: end :]
+
+-- Null ile biten glif dizisini basar.
+flow yaz_dizgi(cell ptr) =>
+    0 ~> cell i
+    loop i < 64 =>
+        guard ptr[i] != 0 else =>
+            yield ()
+        [: end :]
+        put_glyph(ptr[i] as glyph)
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- En fazla 16 karakterlik sabit metni basar; bos paketler bir sey basmaz.
+flow yaz4(pack a, pack b, pack c, pack d) =>
+    print_pack(a)
+    print_pack(b)
+    print_pack(c)
+    print_pack(d)
+[: end :]
+
+-- Bosluklari atlayip bir sozcugu hedefe kopyalar, kaldigi indisi doner.
+flow sozcuk_al(cell kaynak, cell bas, cell hedef, cell azami) -> (cell son) =>
+    bas ~> cell i
+    loop kaynak[i] == 32 =>
+        i + 1 ~> i
+    [: end :]
+    0 ~> cell n
+    loop n < azami =>
+        guard kaynak[i] != 0 else =>
+            0 ~> hedef[n]
+            yield (i)
+        [: end :]
+        guard kaynak[i] != 32 else =>
+            0 ~> hedef[n]
+            yield (i)
+        [: end :]
+        kaynak[i] ~> hedef[n]
+        n + 1 ~> n
+        i + 1 ~> i
+    [: end :]
+    0 ~> hedef[n]
+    yield (i)
+[: end :]
+
+-- Satiri komut ve arguman olarak ikiye ayirir.
+flow satiri_ayir(cell satir, cell kmt, cell arg) =>
+    sozcuk_al(satir, 0, kmt, 15) ~> (cell son)
+    sozcuk_al(satir, son, arg, 23) ~> (cell bitis)
+[: end :]
+
+-- ===========================================================================
+-- B. Disk ve kok dizin
+-- ===========================================================================
+
+-- Sektoru DMA ile hedef adrese okur. Kod bolgesi hedefleri icin cagiran
+-- KOD_YAZMA_IZNI'ni acmis olmalidir.
+flow sektor_oku(cell lba, cell hedef) =>
+    @io[0xFE10] <~ lba
+    @io[0xFE11] <~ hedef
+    @io[0xFE12] <~ 1
+[: end :]
+
+-- Dizin girdisindeki paketli adi glif dizisine acar; uzunlugu doner.
+-- Disk duzeninde ilk glif en yuksek bitlerdedir, bu yuzden 3'ten 0'a inilir.
+flow ad_coz(cell girdi, cell hedef) -> (cell uzunluk) =>
+    0 ~> cell n
+    0 ~> cell k
+    loop k < 4 =>
+        3 ~> cell b
+        loop b >= 0 =>
+            ((girdi[k] >> (b * 7)) & 0x7F) ~> cell g
+            guard g == 0 else =>
+                g ~> hedef[n]
+                n + 1 ~> n
+            [: end :]
+            b - 1 ~> b
+        [: end :]
+        k + 1 ~> k
+    [: end :]
+    0 ~> hedef[n]
+    yield (n)
+[: end :]
+
+-- Adi basar ve 8 karaktere kadar bosluklarla doldurur.
+flow ad_bas_dolgulu(cell girdi, cell tampon) =>
+    ad_coz(girdi, tampon) ~> (cell n)
+    0 ~> cell i
+    loop i < n =>
+        put_glyph(tampon[i] as glyph)
+        i + 1 ~> i
+    [: end :]
+    loop i < 8 =>
+        put_glyph(32)
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Adi arg olan girdinin dizin ofsetini doner; bulunamazsa -1.
+flow girdi_bul(cell ws, cell arg) -> (cell taban) =>
+    0 ~> cell e
+    loop e < 8 =>
+        (e * 8) ~> cell t
+        guard ws[t] == 0 else =>
+            ad_coz(ws + t, ws + 184) ~> (cell n)
+            guard str_eq(arg, ws + 184) == 0 else =>
+                yield (t)
+            [: end :]
+        [: end :]
+        e + 1 ~> e
+    [: end :]
+    yield (0 - 1)
+[: end :]
+
+-- ===========================================================================
+-- C. Dahili komutlar
+-- ===========================================================================
+
+flow komut_yardim() =>
+    yaz4("[KOM" as pack, "UTLA" as pack, "R]" as pack, "" as pack)
+    print_nl()
+    yaz4("  ya" as pack, "rdim" as pack, "    " as pack, "  - " as pack)
+    yaz4("bu " as pack, "list" as pack, "e" as pack, "" as pack)
+    print_nl()
+    yaz4("  ls" as pack, " / l" as pack, "iste" as pack, "  - " as pack)
+    yaz4("disk" as pack, "teki" as pack, " pro" as pack, "gram" as pack)
+    yaz4("lar" as pack, "" as pack, "" as pack, "" as pack)
+    print_nl()
+    yaz4("  ko" as pack, "s <a" as pack, "d>  " as pack, "  - " as pack)
+    yaz4("prog" as pack, "rami" as pack, " yuk" as pack, "le" as pack)
+    print_nl()
+    yaz4("  be" as pack, "llek" as pack, "    " as pack, "  - " as pack)
+    yaz4("aren" as pack, "a du" as pack, "rumu" as pack, "" as pack)
+    print_nl()
+    yaz4("  ci" as pack, "kis " as pack, "    " as pack, "  - " as pack)
+    yaz4("sist" as pack, "emi " as pack, "kapa" as pack, "t" as pack)
+    print_nl()
+[: end :]
+
+flow komut_ls(cell ws) =>
+    sektor_oku(0, ws)
+    yaz4("[PRO" as pack, "GRAM" as pack, "LAR]" as pack, "" as pack)
+    print_nl()
+    0 ~> cell sira
+    0 ~> cell e
+    loop e < 8 =>
+        (e * 8) ~> cell t
+        guard ws[t] == 0 else =>
+            sira + 1 ~> sira
+            put_glyph(32)
+            put_glyph(32)
+            print_int(sira)
+            put_glyph(46)
+            put_glyph(32)
+            ad_bas_dolgulu(ws + t, ws + 184)
+            put_glyph(32)
+            put_glyph(40)
+            print_int(ws[t + 5])
+            put_glyph(32)
+            yaz4("sekt" as pack, "or)" as pack, "" as pack, "" as pack)
+            print_nl()
+        [: end :]
+        e + 1 ~> e
+    [: end :]
+[: end :]
+
+-- Arena isaretcisi ve dokulme alaninin durumu.
+--
+-- Pencere derinligi ile tos_ptr donanim ici durumdur ve programa gorunmez;
+-- burada gosterilebilen, dokulmenin kullanacagi alanin sinirlaridir.
+flow komut_bellek() =>
+    @data[0x300] ~> cell arena
+    yaz4("[BEL" as pack, "LEK]" as pack, "" as pack, "" as pack)
+    print_nl()
+    yaz4("  ar" as pack, "ena " as pack, "    " as pack, ": 0x" as pack)
+    print_hex(arena)
+    print_nl()
+    yaz4("  ku" as pack, "llan" as pack, "ilan" as pack, ": " as pack)
+    print_int(arena - 0x4000)
+    print_nl()
+    yaz4("  bo" as pack, "s   " as pack, "    " as pack, ": " as pack)
+    print_int(0xF000 - arena)
+    print_nl()
+    yaz4("  yi" as pack, "gin " as pack, "dok " as pack, ": 0x" as pack)
+    print_hex(0xF000)
+    print_nl()
+[: end :]
+
+-- Diskteki programi kod bolgesine yukleyip alt yordam olarak cagirir.
+--
+-- Uretilen kod konum bagimlidir; program kabugun uzerine binmesin diye
+-- yukleme ofseti kod tabanindan uzakta olmalidir (bkz. --kod-adres).
+flow komut_kos(cell ws) =>
+    sektor_oku(0, ws)
+    girdi_bul(ws, ws + 160) ~> (cell t)
+    guard t >= 0 else =>
+        yaz4("[YOK" as pack, "] " as pack, "" as pack, "" as pack)
+        yaz_dizgi(ws + 160)
+        print_nl()
+        yield ()
+    [: end :]
+
+    ws[t + 7] ~> cell yukleme
+    guard yukleme >= 0x1000 else =>
+        yaz4("[YUK" as pack, "LEME" as pack, " OFS" as pack, "ETI " as pack)
+        yaz4("KABU" as pack, "GA C" as pack, "AKIS" as pack, "IR]" as pack)
+        print_nl()
+        yield ()
+    [: end :]
+
+    @io[0xFE15] <~ 1
+    0 ~> cell i
+    loop i < ws[t + 5] =>
+        sektor_oku(ws[t + 4] + i, 0x40000000 | (yukleme + (i * 64)))
+        i + 1 ~> i
+    [: end :]
+    @io[0xFE15] <~ 0
+
+    guard @io[0xFE13] == 0 else =>
+        yaz4("[DIS" as pack, "K HA" as pack, "TASI" as pack, "]" as pack)
+        print_nl()
+        yield ()
+    [: end :]
+
+    kod_cagir(yukleme + ws[t + 6])
+[: end :]
+
+-- ===========================================================================
+-- D. Kabuk dongusu (REPL)
+-- ===========================================================================
+
+entry main =>
+    alloc ws[204] in @data
+
+    yaz4("CEKY" as pack, "-OS " as pack, "hazi" as pack, "r." as pack)
+    print_nl()
+
+    -- Donguden yalnizca 'cikis' komutu CIKIS yazmacini yazarak cikar.
+    loop 1 == 1 =>
+        yaz4("ceky" as pack, "-os>" as pack, " " as pack, "" as pack)
+        read_line(ws + 64, 79) ~> (cell uzunluk)
+        print_nl()
+
+        guard uzunluk == 0 else =>
+            satiri_ayir(ws + 64, ws + 144, ws + 160)
+            0 ~> cell tanindi
+
+            guard str_pack_eq(ws + 144, "yard" as pack, "im" as pack) == 0 else =>
+                komut_yardim()
+                1 ~> tanindi
+            [: end :]
+            guard str_pack_eq(ws + 144, "ls" as pack, "" as pack) == 0 else =>
+                komut_ls(ws)
+                1 ~> tanindi
+            [: end :]
+            guard str_pack_eq(ws + 144, "list" as pack, "e" as pack) == 0 else =>
+                komut_ls(ws)
+                1 ~> tanindi
+            [: end :]
+            guard str_pack_eq(ws + 144, "kos" as pack, "" as pack) == 0 else =>
+                komut_kos(ws)
+                1 ~> tanindi
+            [: end :]
+            guard str_pack_eq(ws + 144, "bell" as pack, "ek" as pack) == 0 else =>
+                komut_bellek()
+                1 ~> tanindi
+            [: end :]
+            guard str_pack_eq(ws + 144, "ciki" as pack, "s" as pack) == 0 else =>
+                @io[0xFE04] <~ 0
+            [: end :]
+
+            guard tanindi == 1 else =>
+                yaz4("bili" as pack, "nmey" as pack, "en k" as pack, "omut" as pack)
+                yaz4(": " as pack, "" as pack, "" as pack, "" as pack)
+                yaz_dizgi(ws + 144)
+                print_nl()
+            [: end :]
+        [: end :]
+    [: end :]
+[: end :]

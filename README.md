@@ -39,9 +39,14 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `src/dil/anlamsal.rs` | Sembol tablosu, tip denetimi ve donanım kısıtları |
 | `src/dil/kod_uretec.rs` | AST'den `.ceky` montaj metni üreten arka yüz |
 | `src/dil/eniyileme.rs` | Komut düzeyinde peephole eniyileme geçişi |
+| `kutuphane/stdlib.flow` | `.flow` standart kütüphanesi (G/Ç ve biçimlendirme) |
+| `src/kabuk_testleri.rs` | `sh.flow` kabuğunun uçtan uca testleri |
 | `ornekler/mini_os.ceky` | Zaman dilimli iki görevli mini çekirdek |
 | `ornekler/yukleyici_os.ceky` | Diskten program yükleyen çekirdek |
 | `ornekler/kullanici_prog.ceky` | Diskten yüklenen bağımsız kullanıcı programı |
+| `ornekler/demo_stdlib.flow` | Standart kütüphanenin uçtan uca gösterimi |
+| `ornekler/sh.flow` | Etkileşimli işletim sistemi kabuğu |
+| `ornekler/selam.ceky` | Kabuğa `DON` ile geri dönen örnek altprogram |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
 | `src/bin/ceky.rs` | `ceky` komut satırı aracı |
@@ -51,16 +56,23 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 
 ```
 ceky derle        <kaynak.ceky|.asm> [-o <cikti.bin>]
-ceky derle-flow   <kaynak.flow> [-o <cikti>] [--asm] [--no-opt] [--istatistik]
+ceky derle-flow   <kaynak.flow>... [-o <cikti>] [--asm] [--no-opt]
+                  [--istatistik] [--kod-adres <adres>]
 ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
 ceky sok          <dosya>
 ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
-ceky disk-olustur --cikis <imaj.img> <program>...
+ceky disk-olustur --cikis <imaj.img> [--veriyi-atla] <program>...
 ```
 
 `kos` ve `sok` hem derlenmiş `.bin` dosyalarını hem de kaynak metni kabul eder:
 dosya `CEKY` imzasıyla başlıyorsa ikili, aksi hâlde kaynak olarak işlenir.
-`-o` verilmezse çıktı, kaynağın yanında `.bin` uzantısıyla oluşur.
+`-o` verilmezse çıktı, kaynağın yanında `.bin` uzantısıyla oluşur;
+`derle-flow` birden çok kaynak alırsa varsayılan ad **son** kaynaktan türetilir.
+
+`--kod-adres` kod bölümünü verilen ofsete yerleştirir (`.kod` içine `.adres`
+yazar); kabuğun diskten yükleyeceği programlar kabuğun kodunun üzerine
+binmemek için böyle derlenir. `disk-olustur --veriyi-atla`, veri bölümü taşıyan
+programları reddetmek yerine yalnızca kodunu imaja yazar.
 
 `kos` sırasında programın konsol çıkışı `stdout`'a, emülatörün durum satırları
 `stderr`'e gider; böylece program çıktısı boru hattında temiz kalır. Program
@@ -375,6 +387,12 @@ Denetlenenler: tanımsız değişken/akış, çağrı ve `yield` sayı uyumu, ç
 bağlamanın 8 sınırı (`Hardware stack window limits return bindings to 8 cells`),
 tek `entry` kuralı, yinelenen akış adı, kapsam kapanışı ve diyar güvenliği.
 
+Sembol tablosuna kullanıcı akışlarından önce **gömülü akışlar** girer. Şu an
+tek gömülü akış `kod_cagir(cell adres)`'tir: kod bölgesindeki bir adrese
+dolaylı çağrı yapar, yalnızca kod üretecinde gövdesi vardır ve kaynakta aynı
+adı tanımlamak `Duplicate flow definition` verir (bkz.
+[`kod_cagir` ve yükleme protokolü](#kod_cagir-ve-yükleme-protokolü)).
+
 ### Kod üretimi
 
 Yazmaç tahsisi yoktur; üreteç soyut bir çerçeve tutar ve her değişkeni bir
@@ -454,6 +472,87 @@ Koşul bir karşılaştırma değilse (`guard bayrak else`) değer hesaplanır v
 
 Yorumlar kalıp eşlemede saydamdır; etiketler değildir (başka bir yoldan
 gelinen nokta kalıbı böler).
+
+## Standart kütüphane ve çoklu dosya
+
+`kutuphane/stdlib.flow` konsol G/Ç ve sayı biçimlendirmesini `.flow` dilinin
+kendisiyle yazılmış on akış olarak sunar. Derleyiciye gömülü değildir; sıradan
+bir kaynak dosyadır ve kullanıcı kodu gibi derlenir.
+
+| Akış | İmza | İş |
+| --- | --- | --- |
+| `put_glyph` | `(glyph c)` | Tek glifi `@io[0xFE00]`'a yazar |
+| `print_nl` | `()` | Satır sonu (10) basar |
+| `print_pack` | `(pack p)` | Paketteki 4 glifi sırayla basar, ilk null'da durur |
+| `pack_null_var` | `(pack p) -> (cell var)` | Pakette null glif varsa 1, yoksa 0 |
+| `print_str` | `(cell str_ptr, cell max_words)` | Paketli dizgiyi null'a ya da sınıra kadar basar |
+| `hex_hane` | `(cell n) -> (glyph h)` | 0..15'i `'0'..'9'`/`'A'..'F'`'e çevirir |
+| `print_hex` | `(cell val)` | Sözcüğü 8 haneli sabit genişlikte onaltılık basar |
+| `print_int` | `(cell val)` | İşaretli onluk basar; 0 için `"0"`, negatifte `-` öneki |
+| `get_glyph` | `() -> (glyph c)` | UART hazır olana dek dönerek bekler, glifi okur |
+| `read_line` | `(cell buf_ptr, cell max_len) -> (cell count)` | Enter'a kadar okur, yankılar, tampona yazar |
+
+`pack_null_var` ve `hex_hane` şartnamenin listesinde yoktu; `print_pack`,
+`print_str` ve `print_hex` bunların üzerine kurulduğu için ayrı akış olarak
+yazıldılar (bkz. karar 55).
+
+**Paket düzeni.** Bir `pack` dört 7-bitlik glif taşır; glif *i* `(p >> (7*i)) &
+0x7F` konumundadır, yani **ilk karakter en düşük bitlerdedir** ve 0 değeri
+sonlandırıcıdır. `"CEKY" as pack` derleme anında `kod_uretec::paketle` ile aynı
+düzende sabitlenir, dolayısıyla `print_pack("CEKY" as pack)` `CEKY` basar.
+
+**`read_line` sözleşmesi.** En çok `max_len` glif okur, her birini yankılar ve
+dizinin sonuna sonlandırıcı 0 yazar; bu yüzden tampon `max_len + 1` sözcük
+olmalıdır. Enter (`10`) tampona yazılmaz ve yankılanmaz, sayıma da girmez.
+
+**`print_int` tahsis yapmaz.** `alloc ... in @data` serbest bırakmayan bir
+bump ayırıcıdır, bu yüzden çağrı başına dizi ayıran bir sürüm birkaç bin
+çağrıdan sonra dökülme alanına girip tuzağa düşerdi. Bunun yerine önce
+`v / bol < 10` olana dek onun kuvveti büyütülür ve haneler soldan sağa
+bölünerek basılır; kütüphane akışları böylece döngüde sınırsız kez
+çağrılabilir (bkz. karar 58).
+
+**`print_hex` ve 31-bit sözcük.** Sözcük 31 bit olduğu için en üst hane yalnızca
+3 bit taşır: ilk hane `(val >> 28) & 7`, kalan yedi hane 4'er bittir. Böylece
+çıktı daima 8 hanedir ve `0x7FFFFFFF` `7FFFFFFF` olarak basılır.
+
+### `include` ve birden çok kaynak
+
+Kaynağı birleştirmenin iki yolu vardır ve ikisi de aynı boruya girer:
+
+```
+include "kutuphane/stdlib.flow"
+```
+
+```
+ceky derle-flow kutuphane/stdlib.flow ornekler/program.flow
+```
+
+`include` yalnızca dosyanın en üst düzeyinde, bildirimlerin arasında geçebilir;
+ayrıştırıcı bunu AST'ye koymaz, `Parser::icerilenler()` ile ayrı toplar.
+Dosya sistemine `dil::dosyadan_program` dokunur: yol önce **içeren dosyanın
+dizinine**, bulunamazsa **çalışma dizinine** göre çözülür. Aynı dosya
+kanonikleştirilmiş yoluyla bir kez dahil edilir, bu yüzden karşılıklı
+`include`'lar sonsuz döngüye girmez. Dahil edilen dosyanın bildirimleri
+içerenin bildirimlerinden **önce** yerleşir; komut satırındaki dosyalar da
+verildikleri sırada birleşir.
+
+Birleşme yalnızca bildirim düzeyindedir: ortak bir ad alanı vardır, aynı adı iki
+kez tanımlamak anlamsal çözümlemede hatadır ve `entry` yine tek olmalıdır.
+
+```rust
+let (montaj, ist) = yigin31::dil::derle_dosyalari(&yollar, true)?;
+```
+
+`ornekler/demo_stdlib.flow` kütüphaneyi `include` ile çeker ve şu çıktıyı verir:
+
+```
+CEKY
+7F00ABCD
+0
+123456
+-9876
+```
 
 ## Canlı hata ayıklayıcı (`ceky izle`)
 
@@ -541,6 +640,154 @@ disk bagli: disk.img (6 sektor)
 [DISK_PROGRAMI_CALISIYOR]
 [DISK_PROGRAMI_CALISIYOR]
 Bitis: CIKIS kodu 42 (699 komut yurutuldu)
+```
+
+## Etkileşimli kabuk (`ornekler/sh.flow`)
+
+Diski tarayan, program yükleyen ve komut satırı işleten kabuk `.flow` ile
+yazılmıştır; standart kütüphaneyi `include` ile çeker.
+
+```bash
+ceky derle-flow ornekler/sh.flow -o sh.bin
+ceky derle-flow ornekler/demo_stdlib.flow --kod-adres 0x2000 -o DEMO.bin
+ceky derle ornekler/selam.ceky -o SELAM.bin
+ceky disk-olustur --cikis disk.img --veriyi-atla DEMO.bin SELAM.bin
+ceky kos sh.bin --disk disk.img
+```
+
+```
+CEKY-OS hazir.
+ceky-os> ls
+[PROGRAMLAR]
+  1. DEMO     (7 sektor)
+  2. SELAM    (1 sektor)
+ceky-os> kos SELAM
+[SELAM: diskten yuklendim, kabuga donuyorum]
+ceky-os> bellek
+[BELLEK]
+  arena     : 0x000040CC
+  kullanilan: 204
+  bos       : 44852
+  yigin dok : 0x0000F000
+ceky-os> cikis
+```
+
+| Komut | İş |
+| --- | --- |
+| `yardim` | Komut listesini basar |
+| `ls` / `liste` | Sektör 0'ı DMA ile okur, program adlarını ve sektör sayılarını listeler |
+| `kos <ad>` | Programı dizinde arar, kod bölgesine yükler ve alt yordam olarak çağırır |
+| `bellek` | Arena işaretçisini, kullanılan/boş sözcük sayısını ve dökülme tabanını gösterir |
+| `cikis` | `CIKIS` yazmacına 0 yazarak sistemi kapatır |
+
+Satır `read_line` ile okunur, `sozcuk_al` komutu ve argümanı ayırır, komut adı
+`str_pack_eq` ile sabitlerle karşılaştırılır. Boş satırlar sessizce yok
+sayılır; tanınmayan komut `bilinmeyen komut: <ad>` ile bildirilir.
+
+**Tek çalışma alanı.** Donanım penceresi 8 yuvadır ve `alloc` serbest
+bırakmayan bir bump ayırıcıdır. Kabuk bu yüzden tamponlarını ayrı yereller
+yerine tek bir 204 sözcüklük alanın sabit ofsetleri olarak tutar; `main` üç
+yerelden fazlasını canlı tutmaz ve komutlar arasında yeniden tahsis olmaz.
+
+| Ofset | Tampon |
+| --- | --- |
+| `+0` | Kök dizin (64 sözcük) |
+| `+64` | Okunan komut satırı (80) |
+| `+144` | Ayrıştırılmış komut (16) |
+| `+160` | Ayrıştırılmış argüman (24) |
+| `+184` | Ad çözme tamponu (20) |
+
+**Ad düzeni.** Disk dizinindeki adlar `cevre::ad_paketle` düzenindedir: sözcük
+başına 4 glif, **ilk glif en yüksek bitlerde**. `pack` sabitleri ise stdlib
+düzenindedir (ilk glif en düşük bitlerde). Kabuk bu yüzden iki ayrı yordam
+taşır: dizin adlarını `ad_coz` açar, komut adlarını `pack4_eq` karşılaştırır
+(bkz. karar 56).
+
+### `kod_cagir` ve yükleme protokolü
+
+`kos`, dizinden `+4..+7` alanlarını okur, `KOD_YAZMA_IZNI`'ni açıp sektörleri
+`KOD_BITI | (yukleme + i*64)` adresine DMA ile aktarır, izni kapatır ve
+`kod_cagir(yukleme + giris)` ile programa dallanır.
+
+`.flow` dilinde çalışma zamanında hesaplanan bir adrese dallanma yoktu:
+`ATLA`/`CAGIR` hedefi komuta gömülü sabittir ve komut kümesinde yazmaç dolaylı
+dal bulunmaz. Kod üreteci bu tek eksiği **gömülü bir akışla** kapatır:
+
+```
+kod_cagir(cell adres)
+```
+
+Kaynakta tanımlanmaz, imzası çözümleyicide kayıtlıdır ve aynı adı tanımlamak
+`Duplicate flow definition` hatası verir. Üretilen kodun sonunda tek bir
+trambolin durur:
+
+```
+__kod_cagir_trambolin:
+    CAGIR 0          ; hedef alani calisma aninda yamalanir
+    DON
+```
+
+Çağrı yerinde `KOD_YAZMA_IZNI` açılır, `CAGIR 0` sözcüğü hedefin kod ofsetiyle
+VEYA'lanıp yerine yazılır, izin kapatılır ve trambolin çağrılır. Ofset,
+adresin 9 sola sonra 9 sağa kaydırılmasıyla süzülür: sözcük 31 bit olduğu için
+bu, kod bitini ve üstteki her şeyi düşürüp tam olarak `adres & 0x3FFFFF`
+verir — `CAGIR`'ın hedef alanı da 22 bittir. Trambolin yalnızca `kod_cagir`
+kullanıldığında üretilir.
+
+### Yerleşim ve dönüş sözleşmesi
+
+Üretilen kod **konum bağımlıdır**: dallanma hedefleri mutlak kod ofsetidir, bu
+yüzden bir program ancak derlendiği tabana yüklenebilir. Kabuk yaklaşık 2070
+sözcük tuttuğundan diskteki programlar `--kod-adres 0x2000` ile derlenir;
+`kos`, yükleme ofseti `0x1000`'in altında olan girdiyi
+`[YUKLEME OFSETI KABUGA CAKISIR]` diyerek reddeder, yoksa kabuk kendi kodunu
+DMA ile ezerdi.
+
+Program `DON` ile biterse denetim kabuğa döner ve istem yeniden basılır
+(`ornekler/selam.ceky`); `DUR` veya `CIKIS` ile biterse makine orada durur.
+`.flow` `entry`'leri her zaman `DUR` ile biter (karar 48), dolayısıyla kabuğa
+dönen bir altprogram bugün montajla yazılır.
+
+Disk imajı yalnızca kod taşır. `.flow` kod üreteci her programa bir arena
+işaretçisi sözcüğü yaydığından `disk-olustur --veriyi-atla` gerekir: diskten
+yüklenen program kabuğun altında çalışır ve o sözcüğü kabuktan devralır — onu
+yeniden yüklemek kabuğun arenasını sıfırlardı (karar 63).
+
+### Uçtan uca doğrulama
+
+Şartnamedeki senaryo (`src/kabuk_testleri.rs`, `sartname_senaryosu_...`):
+
+```
+$ printf 'ls\nkos DEMO\ncikis\n' | ceky kos sh.bin --disk disk.img
+CEKY-OS hazir.
+ceky-os> ls
+[PROGRAMLAR]
+  1. DEMO     (7 sektor)
+  2. SELAM    (1 sektor)
+ceky-os> kos DEMO
+CEKY
+7F00ABCD
+0
+123456
+-9876
+Bitis: CIKIS kodu 0
+```
+
+DEMO (`demo_stdlib.flow`) kendi `CIKIS` yazmacını yazdığı için makineyi o
+durdurur; kabuk 0 koduyla sonlanır ama son `cikis` satırı okunmadan kalır.
+Kabuğun kendi `cikis` komutuyla kapandığı tam tur için dönen bir altprogram
+gerekir:
+
+```
+$ printf 'kos SELAM\nls\ncikis\n' | ceky kos sh.bin --disk disk.img
+...
+ceky-os> kos SELAM
+[SELAM: diskten yuklendim, kabuga donuyorum]
+ceky-os> ls
+[PROGRAMLAR]
+...
+ceky-os> cikis
+Bitis: CIKIS kodu 0
 ```
 
 ## Şartname belirsizliklerinde verilen kararlar
@@ -786,6 +1033,101 @@ Bitis: CIKIS kodu 42 (699 komut yurutuldu)
 52. **Kuyruk atlaması `DUR` için de uygulanır.** Şartname yalnızca `DON`
     diyordu; hedefinde `DUR` bulunan `ATLA` da aynı gerekçeyle doğrudan `DUR`
     ile değiştirilebilir.
+
+53. **Hem `include` hem çoklu kaynak desteklenir.** Şartname "ve/veya" diyordu.
+    `include` kütüphane bağımlılığını kaynağın kendisinde belgelediği için
+    varsayılan yoldur; komut satırı biçimi ise kaynağı değiştirmeden derlemeye
+    (ve testlerde geçici dosya birleştirmeye) izin verir. İkisi aynı boruya
+    girer, birlikte kullanılabilirler.
+
+54. **`include` yolu önce dosyanın dizinine göre çözülür.** Bulunamazsa çalışma
+    dizini denenir. Böylece taşınan bir kaynak ağacı kendi içindeki göreceli
+    yolları korur, `kutuphane/stdlib.flow` gibi kök-göreli yollar da paket
+    kökünden çalışmaya devam eder. Aynı dosya kanonik yoluyla bir kez dahil
+    edilir; karşılıklı `include`'lar sonsuz döngüye girmez.
+
+55. **`pack_null_var` ve `hex_hane` kütüphaneye eklendi.** Şartnamenin listesinde
+    yoktular. `print_pack`/`print_str` "paket içinde sonlandırıcı var mı"
+    sorusunu, `print_hex` de "4 biti glife çevir" işini paylaşıyor; ayrı akış
+    olarak yazmak hem tekrarı hem kod boyutunu düşürdü ve ikisi de bağımsız
+    test edilebilir hâle geldi.
+
+56. **`pack` düzeninde ilk glif en düşük bitlerdedir.** Şartname `(p >> (7*i)) &
+    0x7F` diyor, dolayısıyla `kod_uretec::paketle` bu göreve kadar kullandığı
+    ters sırayı bıraktı. `cevre::ad_paketle` (disk kök dizinindeki dosya adları)
+    kendi içinde tutarlı ayrı bir biçim olduğu ve ikili disk imajlarını
+    bozmamak gerektiği için değişmedi.
+
+57. **`print_hex` daima 8 hane basar, en üst hane 3 bittir.** Sözcük 31 bit
+    olduğu için sekiz tam nibble yoktur; ilk hane `(val >> 28) & 7`, kalanlar
+    4'er bittir. Sabit genişlik, hizalı döküm almayı kolaylaştırır ve `0`
+    için `00000000` üretir.
+
+58. **`print_int` dizi kullanmaz.** İlk sürüm haneleri `alloc hane[12]` ile
+    biriktiriyordu; `alloc` bump ayırıcı olduğundan bu, çağrı başına 12 sözcük
+    sızdırıyor ve ~5000 çağrıdan sonra veri alanı dökülme bölgesine taşarak
+    programı tuzağa düşürüyordu. Önce en yüksek onun kuvvetini bulup soldan
+    sağa bölen sürüm tahsissizdir; `bol * 10` yalnızca `bol * 10 <= v` iken
+    hesaplandığı için taşma da olmaz.
+
+59. **`read_line` tampona sonlandırıcı yazar, bu yüzden `max_len + 1` sözcük
+    ister.** Dizginin nerede bittiğini çağıranın ayrıca saklamasını gerektirmemek
+    için sonlandırıcı zorunlu tutuldu; dönen sayaç yine de verilir. Enter
+    yankılanmaz ve tampona girmez.
+
+60. **Blok erken sonlanınca çerçeve modeli girişteki hâline geri alınır.**
+    `yield` çerçeveyi `drain` ile boşalttığı için blok çıkışında `truncate`
+    yetmiyordu: `guard ... else => yield (...)` içeren bir akıştan sonra dış
+    bloğun yerelleri "tanımsız tanıtıcı" hatası veriyordu. Blok girişinde
+    çerçeve klonlanıp erken çıkışta geri yükleniyor.
+
+61. **Dolaylı çağrı, dile gömülü tek bir akış olarak eklendi.** Kabuğun
+    `kos` komutu çalışma zamanında hesaplanan bir adrese dallanmak zorundadır;
+    `ATLA`/`CAGIR` hedefi ise komuta gömülü sabittir ve komut kümesinde yazmaç
+    dolaylı dal yoktur. Seçenekler: (a) yeni bir sözdizimi, (b) yeni bir komut,
+    (c) gömülü bir akış. Şartname 8'de AST tipleri birebir sabitlendiği için
+    (a) elendi; (b) mimariyi değiştirirdi. `kod_cagir(cell adres)` yalnızca kod
+    üretecinde yaşar, AST'ye dokunmaz ve kaynakta yeniden tanımlanamaz.
+
+62. **Dolaylı çağrı kendini yamalayan bir trambolinle gerçeklendi.**
+    Alternatif, `yukleyici_os.ceky`'deki gibi TCB kurup `SISTEM` + `BAGLAM_YUKLE`
+    + `KDON` ile geçmekti; ama o yol denetimi bir daha geri vermez ve `SISTEM`
+    komutu `.flow`'dan yayılamaz. Trambolin `CAGIR`/`DON` çiftini koruduğu için
+    program kabuğa geri döner. Yamama süresince `KOD_YAZMA_IZNI` açılıp hemen
+    kapatılır, yani W^X yalnızca tek bir sözcük için ve tek komut boyunca
+    gevşetilir.
+
+63. **Disk imajı hâlâ yalnızca kod taşır; veri atlaması açık bir seçimdir.**
+    `.flow` kod üreteci her programa bir arena işaretçisi sözcüğü yayar, bu
+    yüzden hiçbir `.flow` programı veri bölümü yasağını geçemiyordu. Yasağı
+    kaldırmak yerine `--veriyi-atla` eklendi: diskten yüklenen program kabuğun
+    altında çalışır ve arena işaretçisini kabuktan devralır — onu yeniden
+    yüklemek kabuğun tahsislerini sıfırlardı. Atlanan her sözcük `stderr`'e
+    uyarı olarak bildirilir.
+
+64. **Yükleme ofseti kabuğun altında olmalı; kabuk bunu denetler.**
+    Üretilen kod konum bağımlıdır, bu yüzden programlar `--kod-adres 0x2000`
+    ile derlenir. `kos`, `+7` alanı `0x1000`'in altında olan girdiyi reddeder;
+    aksi hâlde DMA, çalışmakta olan kabuğun kendi kodunu ezerdi. Sınır kabuğun
+    şu anki boyutuna (≈2070 sözcük) değil, ondan büyük yuvarlak bir değere
+    bağlandı.
+
+65. **Kabuk tamponları tek bir çalışma alanının ofsetleridir.** Beş ayrı
+    `alloc` beş yerel demekti ve `main` sekiz yuvalık pencereyi taşırıyordu
+    (`Value lives 8 slots deep`). Tek bir 204 sözcüklük alan hem pencereyi
+    rahatlattı hem de `alloc`'un bump ayırıcı olmasını zararsız kıldı: tahsis
+    bir kez yapılır, komutlar arasında arena büyümez.
+
+66. **`bellek` yığın penceresini gösteremez.** Şartname "yığın durumu" istiyor;
+    ancak `tos_ptr` ile pencere derinliği donanım içi durumdur ve programa
+    görünmez (`.flow` bir yana, komut kümesinde de okunamaz). Komut bunun
+    yerine arena işaretçisini, kullanılan ve boş sözcük sayısını ve dökülme
+    alanının tabanını basar.
+
+67. **`ls` girdi doluluğunu adın ilk sözcüğüyle anlar.** Kök dizin girdileri
+    sıfırla doldurulur ve `ad_paketle` boş karakterleri **sona** yazar, bu
+    yüzden dolu bir girdinin ilk ad sözcüğü sıfır olamaz. Ayrı bir "geçerli"
+    bayrağı eklemek disk biçimini değiştirirdi.
 
 ## Yığın penceresi
 

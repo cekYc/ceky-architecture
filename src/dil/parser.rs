@@ -28,6 +28,8 @@ pub struct Parser {
     jetonlar: Vec<Token>,
     i: usize,
     dosya: String,
+    /// Kaynakta geçen `include "..."` yolları, göründükleri sırayla.
+    icerilenler: Vec<String>,
 }
 
 impl Parser {
@@ -37,13 +39,32 @@ impl Parser {
             jetonlar,
             i: 0,
             dosya: dosya.to_string(),
+            icerilenler: Vec::new(),
         }
     }
 
-    /// `Program ::= Decl*`
+    /// Ayrıştırma sırasında toplanan `include` yolları.
+    ///
+    /// Ayrıştırıcı dosya sistemine dokunmaz; yolları çözmek çağıranın işidir
+    /// (bkz. [`crate::dil::dosyadan_program`]).
+    pub fn icerilenler(&self) -> &[String] {
+        &self.icerilenler
+    }
+
+    /// `Program ::= (Include | Decl)*`
+    ///
+    /// `include "yol"` bildirimleri ayrı toplanır; AST'ye girmez.
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut declarations = Vec::new();
         while !self.check(&TokenKind::Eof) {
+            if self.accept(&TokenKind::Include) {
+                let yol = self.expect_string()?;
+                if yol.is_empty() {
+                    return Err(self.error("include bos bir yol alamaz"));
+                }
+                self.icerilenler.push(yol);
+                continue;
+            }
             declarations.push(self.parse_decl()?);
         }
         Ok(Program { declarations })
@@ -187,7 +208,7 @@ impl Parser {
             TokenKind::Flow => self.parse_flow().map(Decl::Flow),
             TokenKind::Entry => self.parse_entry().map(Decl::Entry),
             baska => Err(self.error(format!(
-                "'flow' veya 'entry' bekleniyordu, {} bulundu",
+                "'flow', 'entry' veya 'include' bekleniyordu, {} bulundu",
                 baska.adi()
             ))),
         }
@@ -1050,7 +1071,7 @@ mod testler {
     fn bilinmeyen_bildirim_reddedilir() {
         let h = hata("cell x\n");
         assert!(
-            h.mesaj.contains("'flow' veya 'entry' bekleniyordu"),
+            h.mesaj.contains("'flow', 'entry' veya 'include' bekleniyordu"),
             "bulunan: {}",
             h.mesaj
         );

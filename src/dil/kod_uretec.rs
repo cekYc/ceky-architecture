@@ -34,7 +34,8 @@
 //! `Yk` alanı 3 bittir ve pencere 8 elemanlıdır: yalnızca en üstteki 8 yuva
 //! adreslenebilir. Daha derin bir erişim gerekirse üreteç açık bir hata verir.
 
-use super::anlamsal::Bilgi;
+use super::anlamsal::{Bilgi, GOMULU_KOD_CAGIR};
+use crate::cevre::MMIO_KOD_YAZMA_IZNI;
 use super::ast::*;
 use super::eniyileme;
 use super::ParseError;
@@ -44,6 +45,13 @@ use crate::{isaretli, kelime, KELIME_MASKESI, PENCERE_BOYU};
 pub const ARENA_BASLANGICI: u32 = 0x4000;
 /// Üretilen veri bölümünün yerleştiği adres.
 pub const VERI_TABANI: u32 = 0x0300;
+
+/// `kod_cagir` trambolininin kod etiketi.
+const TRAMBOLIN: &str = "__kod_cagir_trambolin";
+/// Trambolinin tam adresini tutan veri sözcüğünün etiketi.
+const TRAMBOLIN_ADRES: &str = "__kod_cagir_trambolin_adr";
+/// Kod adresinden 22-bit ofseti süzen kaydırma miktarı (31 - 22 = 9).
+const KOD_OFSET_KAYDIRMA: u32 = 9;
 /// Konsol çıkışı (UART TX) yazmacı.
 const MMIO_TX: u32 = 0xFE00;
 /// Çıkış yazmacı.
@@ -204,7 +212,23 @@ pub fn uret_secenekli(
     dosya: &str,
     eniyile: bool,
 ) -> Result<(String, Istatistik), ParseError> {
+    uret_tabanli(program, bilgi, dosya, eniyile, 0)
+}
+
+/// Kod bölümünü `kod_tabani` ofsetine yerleştirerek üretir.
+///
+/// Üretilen kod konum bağımlıdır (`ATLA`/`CAGIR` hedefleri mutlak kod
+/// ofsetidir), bu yüzden bir programı kabuğun altına yükleyip çalıştırmak için
+/// taban derleme anında verilmelidir. `0` varsayılan yerleşimdir.
+pub fn uret_tabanli(
+    program: &Program,
+    bilgi: &Bilgi,
+    dosya: &str,
+    eniyile: bool,
+    kod_tabani: u32,
+) -> Result<(String, Istatistik), ParseError> {
     let mut uretec = Uretec::yeni(bilgi, dosya);
+    uretec.kod_tabani = kod_tabani;
     uretec.programi_uret(program)?;
     let once = uretec.kod.iter().filter(|k| k.komut_mu()).count();
     if eniyile {
@@ -225,6 +249,10 @@ struct Uretec<'a> {
     baglam: String,
     /// Bir `flow` gövdesindeyiz (aksi hâlde `entry`).
     akis_icinde: bool,
+    /// `kod_cagir` kullanıldı mı; trambolin yalnızca gerekirse üretilir.
+    trambolin_gerekli: bool,
+    /// Kod bölümünün yerleşim adresi (`.kod` içindeki `.adres`).
+    kod_tabani: u32,
 }
 
 /// Çerçevedeki bir yuva.
@@ -244,6 +272,8 @@ impl<'a> Uretec<'a> {
             cerceve: Vec::new(),
             etiket_sayaci: 0,
             metin_sayaci: 0,
+            trambolin_gerekli: false,
+            kod_tabani: 0,
             baglam: String::new(),
             akis_icinde: false,
         }
@@ -329,7 +359,27 @@ impl<'a> Uretec<'a> {
                 self.akis_uret(akis)?;
             }
         }
+        self.trambolini_uret();
         Ok(())
+    }
+
+    /// `kod_cagir` için kendini yamalayan trambolini kodun sonuna koyar.
+    ///
+    /// `CAGIR` hedefi 22-bit gömülü alandır, bu yüzden çalışma zamanındaki
+    /// adres komutun kendisine yazılır. Trambolin yalnızca bir kez üretilir;
+    /// çağrı yeri her seferinde hedef alanını yeniden yazar.
+    fn trambolini_uret(&mut self) {
+        if !self.trambolin_gerekli {
+            return;
+        }
+        self.veri.push(format!("{TRAMBOLIN_ADRES}:"));
+        self.veri.push(format!("    .kelime {TRAMBOLIN}"));
+        self.komut(KomutTaslagi::Yorum(
+            "kod_cagir trambolini: hedef alani calisma aninda yamalanir".to_string(),
+        ));
+        self.komut(KomutTaslagi::Etiket(TRAMBOLIN.to_string()));
+        self.komut(KomutTaslagi::Cagir("0".to_string()));
+        self.komut(KomutTaslagi::Don);
     }
 
     fn metne_cevir(&self) -> String {
@@ -344,6 +394,9 @@ impl<'a> Uretec<'a> {
             cikti.push('\n');
         }
         cikti.push_str("\n.kod\n");
+        if self.kod_tabani != 0 {
+            cikti.push_str(&format!("    .adres 0x{:X}\n", self.kod_tabani));
+        }
         cikti.push_str(&format!("    .giris giris_{}\n", self.bilgi.giris));
         for taslak in &self.kod {
             cikti.push_str(&taslak.metin());
@@ -394,14 +447,18 @@ impl<'a> Uretec<'a> {
     }
 
     /// Blok gövdesi: içinde açılan yerel değişkenler çıkışta temizlenir.
+    ///
+    /// Gövde `yield`/`panic` ile sonlanırsa o yol geri dönmez; blok sonrasına
+    /// yalnızca diğer yoldan gelinir. Bu yüzden model, kod üretmeden bloğa
+    /// **giriş anındaki hâline** geri alınır — `yield` çerçeveyi boşalttığı
+    /// için sadece derinliği kırpmak yetmez.
     fn blok_uret(&mut self, govde: &[Stmt]) -> Result<bool, ParseError> {
-        let taban = self.derinlik();
+        let girisdeki = self.cerceve.clone();
         let devam = self.govde_uret(govde)?;
         if devam {
-            self.cerceve_bosalt(taban);
+            self.cerceve_bosalt(girisdeki.len());
         } else {
-            // Akis sonlandi; kod uretmeden modeli geri al.
-            self.cerceve.truncate(taban);
+            self.cerceve = girisdeki;
         }
         Ok(devam)
     }
@@ -854,6 +911,10 @@ impl<'a> Uretec<'a> {
         let Some(imza) = self.bilgi.akislar.get(callee).cloned() else {
             return Err(self.hata(format!("Undeclared flow: '{callee}'")));
         };
+        if callee == GOMULU_KOD_CAGIR {
+            self.kod_cagir_uret(&args[0])?;
+            return Ok(0);
+        }
         for arg in args {
             self.ifade(arg)?;
         }
@@ -865,6 +926,91 @@ impl<'a> Uretec<'a> {
             self.it(Yuva::Gecici);
         }
         Ok(imza.returns.len())
+    }
+
+    /// `kod_cagir(adres)`: kod bölgesindeki bir adrese dolaylı çağrı.
+    ///
+    /// Trambolindeki `CAGIR 0` komutunun 22-bit hedef alanı hedefin kod
+    /// ofsetiyle doldurulur. Ofset, adresin 9 sola sonra 9 sağa kaydırılmasıyla
+    /// elde edilir: sözcük 31 bit olduğu için bu, kod bitini de üstteki tüm
+    /// bitleri de düşürür ve tam olarak `adres & 0x3FFFFF` verir.
+    ///
+    /// Yamama süresince `KOD_YAZMA_IZNI` açılır ve hemen kapatılır; çağrı
+    /// yığın etkisi olarak yalnızca argümanı tüketir.
+    fn kod_cagir_uret(&mut self, adres: &Expr) -> Result<(), ParseError> {
+        self.trambolin_gerekli = true;
+        self.yorum("kod_cagir(adres)".to_string());
+        self.ifade(adres)?; // [hedef]
+
+        // KOD_YAZMA_IZNI = 1
+        self.komut(KomutTaslagi::Yukle(1));
+        self.komut(KomutTaslagi::Yukle(MMIO_KOD_YAZMA_IZNI));
+        self.komut(KomutTaslagi::Yaz {
+            veri: 1,
+            taban: 0,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::At);
+        self.komut(KomutTaslagi::At); // [hedef]
+
+        // Trambolinin adresi ve hedefin kod ofseti.
+        self.komut(KomutTaslagi::YukleEtiket(TRAMBOLIN_ADRES.to_string()));
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Yazmac(0),
+        }); // [tramb, hedef]
+        self.komut(KomutTaslagi::Yukle(KOD_OFSET_KAYDIRMA));
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "SOL",
+            a: 2,
+            b: 0,
+            hedef: Hedef::Yazmac(2),
+        });
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "SAG",
+            a: 2,
+            b: 0,
+            hedef: Hedef::Yazmac(2),
+        });
+        self.komut(KomutTaslagi::At); // [tramb, ofset]
+
+        // Yamali komut = mevcut "CAGIR 0" kelimesi VEYA hedef ofseti.
+        self.komut(KomutTaslagi::Kop(0));
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Yazmac(0),
+        });
+        self.komut(KomutTaslagi::Alu {
+            mnemonik: "VEY",
+            a: 0,
+            b: 2,
+            hedef: Hedef::Yazmac(0),
+        });
+        self.komut(KomutTaslagi::Yaz {
+            veri: 0,
+            taban: 1,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::At);
+        self.komut(KomutTaslagi::At); // [ofset]
+
+        // KOD_YAZMA_IZNI = 0
+        self.komut(KomutTaslagi::Yukle(0));
+        self.komut(KomutTaslagi::Yukle(MMIO_KOD_YAZMA_IZNI));
+        self.komut(KomutTaslagi::Yaz {
+            veri: 1,
+            taban: 0,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::At);
+        self.komut(KomutTaslagi::At);
+        self.komut(KomutTaslagi::At); // []
+
+        self.komut(KomutTaslagi::Cagir(TRAMBOLIN.to_string()));
+        self.at_yuva(); // argumanin yuvasi
+        Ok(())
     }
 
     fn ikili_uret(&mut self, op: &BinaryOp, sol: &Expr, sag: &Expr) -> Result<(), ParseError> {
@@ -1065,17 +1211,20 @@ fn daraltma_maskesi(tip: &Type) -> Option<u32> {
 }
 
 /// Metni tek sözcüğe paketler: en fazla 4 adet 7-bit ASCII karakter.
-fn paketle(metin: &str) -> Option<u32> {
+///
+/// Glif `i`, sözcüğün `7*i` bitinden başlar: `(p >> (7*i)) & 0x7F`. İlk
+/// karakter en düşük bitlerdedir; standart kütüphanenin `print_pack`
+/// yordamı bu düzeni varsayar.
+///
+/// (Disk kök dizinindeki ad alanı — [`crate::cevre::ad_paketle`] — kendi
+/// biçimi için ters düzeni kullanır; iki alan birbirinden bağımsızdır.)
+pub fn paketle(metin: &str) -> Option<u32> {
     if metin.len() > 4 || !metin.is_ascii() {
         return None;
     }
     let mut sozcuk = 0u32;
-    let mut baytlar = [0u8; 4];
-    for (hedef, kaynak) in baytlar.iter_mut().zip(metin.bytes()) {
-        *hedef = kaynak & 0x7F;
-    }
-    for bayt in baytlar {
-        sozcuk = (sozcuk << 7) | bayt as u32;
+    for (i, bayt) in metin.bytes().enumerate() {
+        sozcuk |= ((bayt & 0x7F) as u32) << (7 * i);
     }
     Some(sozcuk)
 }
@@ -1472,11 +1621,17 @@ mod testler {
 
     #[test]
     fn pack_sabiti_sozcuge_paketlenir() {
-        // Dort adet 7-bit ASCII, en soldaki en anlamli bitlerde.
-        let beklenen =
-            ((((b'A' as u32) << 7 | b'B' as u32) << 7) | b'C' as u32) << 7 | b'D' as u32;
+        // Glif i, 7*i bitinden baslar: ilk karakter en dusuk bitlerde.
+        let beklenen = (b'A' as u32)
+            | (b'B' as u32) << 7
+            | (b'C' as u32) << 14
+            | (b'D' as u32) << 21;
         assert_eq!(paketle("ABCD"), Some(beklenen));
-        assert_eq!(paketle("A"), Some((b'A' as u32) << 21));
+        assert_eq!(paketle("A"), Some(b'A' as u32));
+        // Sartnamedeki cozme kurali geri veriyor mu?
+        for (i, beklenen_glif) in "ABCD".bytes().enumerate() {
+            assert_eq!((beklenen >> (7 * i)) & 0x7F, beklenen_glif as u32);
+        }
         assert!(paketle("ABCDE").is_none(), "dort karakterden uzun");
         let h = uretim_hatasi(&tek_deger("    \"ABCDE\" ~> pack p"));
         assert!(h.contains("at most 4 ASCII characters"), "{h}");
@@ -1519,4 +1674,49 @@ mod testler {
             "{asm}"
         );
     }
+
+    // --- kod_cagir ve kod tabani -----------------------------------------------
+
+    #[test]
+    fn trambolin_yalnizca_kullanilinca_uretilir() {
+        let asm = montaj(&tek_deger("    @io[0xFE00] <~ 65"));
+        assert!(!asm.contains(TRAMBOLIN), "kullanilmayan trambolin uretildi:\n{asm}");
+
+        let asm = montaj(&tek_deger("    kod_cagir(0x2000)"));
+        assert!(asm.contains(&format!("{TRAMBOLIN}:")), "{asm}");
+        assert!(asm.contains(&format!("{TRAMBOLIN_ADRES}:")), "{asm}");
+        // Hedef alani sifirdir; calisma aninda yamalanir.
+        assert!(asm.contains("    CAGIR 0\n"), "{asm}");
+    }
+
+    #[test]
+    fn kod_cagir_izni_acip_kapatir() {
+        let asm = montaj_ham(&tek_deger("    kod_cagir(0x2000)"));
+        let acilis = asm.find(&format!("YUKLE {MMIO_KOD_YAZMA_IZNI}"));
+        assert!(acilis.is_some(), "KOD_YAZMA_IZNI yazilmiyor:\n{asm}");
+        // Iki kez yazilir: bir acmak, bir kapatmak icin.
+        let adet = asm.matches(&format!("YUKLE {MMIO_KOD_YAZMA_IZNI}")).count();
+        assert_eq!(adet, 2, "{asm}");
+    }
+
+    #[test]
+    fn kod_cagir_kaynakta_yeniden_tanimlanamaz() {
+        let h = uretim_hatasi(
+            "flow kod_cagir(cell a) =>\n    @io[0xFE00] <~ 65\n[: end :]\n             entry main =>\n    @io[0xFE04] <~ 0\n[: end :]",
+        );
+        assert!(h.contains("Duplicate flow definition"), "{h}");
+    }
+
+    #[test]
+    fn kod_tabani_adres_yonergesi_uretir() {
+        let program = crate::dil::parse(&tek_deger("    @io[0xFE00] <~ 65"), "t.flow").unwrap();
+        let bilgi = crate::dil::anlamsal::cozumle(&program, "t.flow").unwrap();
+
+        let (varsayilan, _) = uret_secenekli(&program, &bilgi, "t.flow", true).unwrap();
+        assert!(!varsayilan.contains(".adres 0x2000"), "{varsayilan}");
+
+        let (tabanli, _) = uret_tabanli(&program, &bilgi, "t.flow", true, 0x2000).unwrap();
+        assert!(tabanli.contains("\n.kod\n    .adres 0x2000\n"), "{tabanli}");
+    }
 }
+

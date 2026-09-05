@@ -29,6 +29,8 @@ pub enum TokenKind {
     Loop,
     Guard,
     Else,
+    // --- Kaynak baglama
+    Include,
     // --- Bellek ve diyarlar
     Alloc,
     In,
@@ -110,6 +112,7 @@ impl TokenKind {
             TokenKind::Loop => "'loop'",
             TokenKind::Guard => "'guard'",
             TokenKind::Else => "'else'",
+            TokenKind::Include => "'include'",
             TokenKind::Alloc => "'alloc'",
             TokenKind::In => "'in'",
             TokenKind::RealmData => "'@data'",
@@ -439,6 +442,7 @@ impl<'a> Lexer<'a> {
             "loop" => TokenKind::Loop,
             "guard" => TokenKind::Guard,
             "else" => TokenKind::Else,
+            "include" => TokenKind::Include,
             "alloc" => TokenKind::Alloc,
             "in" => TokenKind::In,
             "cell" => TokenKind::TypeCell,

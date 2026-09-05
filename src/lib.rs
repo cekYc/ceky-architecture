@@ -41,6 +41,8 @@ pub mod derleyici;
 pub mod dil;
 pub mod disk_imaji;
 pub mod ikili;
+#[cfg(test)]
+mod kabuk_testleri;
 pub mod komut;
 pub mod montaj;
 pub mod ornek_program;

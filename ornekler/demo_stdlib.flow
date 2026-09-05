@@ -1,0 +1,24 @@
+-- demo_stdlib.flow -- standart kutuphanenin gosterim programi.
+
+include "kutuphane/stdlib.flow"
+
+entry main =>
+    -- 1. Pack ve glif ciktisi
+    print_pack("CEKY" as pack)
+    print_nl()
+
+    -- 2. Hex bicimlendirme testi
+    print_hex(0x7F00ABCD)
+    print_nl()
+
+    -- 3. Onluk sayi bicimlendirme (Pozitif, Negatif, Sifir)
+    print_int(0)
+    print_nl()
+    print_int(123456)
+    print_nl()
+    print_int(-9876)
+    print_nl()
+
+    -- 4. Temiz cikis
+    @io[0xFE04] <~ 0
+[: end :]
