@@ -1,0 +1,53 @@
+; kullanici_prog.ceky - diskten yuklenen bagimsiz kullanici programi.
+;
+; Cekirdek bu programi diskten okuyup kod bolgesinin 0x2000 ofsetine yazar ve
+; kendi TCB'siyle baslatir. Dallanma hedefleri mutlak kod ofseti tasidigi icin
+; program bu adres icin derlenmelidir; `.adres 0x2000` bunu saglar.
+;
+; Program mesaji ucer kez basar, sonra CIKIS yazmacina 42 yazarak kapanir.
+;
+; Mesaj kod bolgesindedir (AL kod alanindan okuyabilir). Kod etiketleri tam
+; adres (bit 30 set) uretir ve 22-bitlik YUKLE alanina sigmaz; bu yuzden mesaj
+; sabit bir ofsete (0x2100) konur ve adres calisma aninda KOD_BITI ile birlesir.
+
+.kod
+.adres 0x2000
+
+BASLA:
+    ; KOD_BITI (1 << 30) uret
+    YUKLE 1
+    YUKLE 30
+    SOL Y1, Y0 -> Y1                ; Y1 = 0x40000000
+    AT                              ; d=1: Y0 = KOD_BITI
+
+    YUKLE 3                         ; d=2: Y0 = kalan tur, Y1 = KOD_BITI
+
+TUR_DONGU:
+    YUKLE 0xFE00                    ; d=3: Y0 = TX, Y1 = tur, Y2 = KOD_BITI
+    YUKLE 0x2100                    ; d=4: Y0 = mesaj ofseti
+    VEY Y0, Y3 -> Y0                ; Y0 = KOD_BITI | ofset = mesaj adresi
+
+YAZ_DONGU:
+    AL [Y0 +0] -> PUSH              ; d=5: Y0 = karakter, Y2 = TX
+    SIFSA Y0, MESAJ_BITTI           ; 0x00 sonlandirici mi?
+    YAZ Y0 -> [Y2 +0]               ; karakteri konsola bas
+    AT                              ; d=4: Y0 = mesaj isaretcisi
+    TOPLA_S Y0, 1                   ; sonraki karakter
+    ATLA YAZ_DONGU
+
+MESAJ_BITTI:
+    AT                              ; sonlandiriciyi at
+    AT                              ; mesaj isaretcisini at
+    AT                              ; TX adresini at  -> d=2: Y0 = tur
+    TOPLA_S Y0, -1
+    DEGSA Y0, TUR_DONGU
+
+    ; --- 42 cikis koduyla kapan
+    YUKLE 0xFE04                    ; CIKIS yazmaci
+    YUKLE 42
+    YAZ Y0 -> [Y1 +0]
+    DUR                             ; buraya ulasilmaz
+
+.adres 0x2100
+MESAJ:
+    .metin "[DISK_PROGRAMI_CALISIYOR]\n"

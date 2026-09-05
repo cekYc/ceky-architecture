@@ -1,0 +1,21 @@
+-- tam_akis.flow -- .flow dilinden .ceky uzerinden ikiliye tam boru hatti.
+
+flow topla_ve_fark(cell a, cell b) -> (cell toplam, cell fark) =>
+    yield (a + b, a - b)
+[: end :]
+
+entry main =>
+    topla_ve_fark(30, 12) ~> (cell t, cell f)
+
+    -- t = 42, f = 18 olmali
+    guard t == 42 else =>
+        @io[0xFE04] <~ 1        -- Hata: Cikis 1
+    [: end :]
+
+    -- MMIO uzerinden 'O' ve 'K' bas
+    @io[0xFE00] <~ 'O' as glyph
+    @io[0xFE00] <~ 'K' as glyph
+    @io[0xFE00] <~ '\n' as glyph
+
+    @io[0xFE04] <~ 0            -- Basarili: Cikis 0
+[: end :]

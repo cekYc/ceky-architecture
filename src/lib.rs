@@ -30,19 +30,27 @@
 //! * [`ornek_program`] — doğrulama programlarının makine kodu.
 //! * [`derleyici`] — `.ceky` / `.asm` metnini ikiliye çeviren iki geçişli derleyici.
 //! * [`ikili`] — çalıştırılabilir dosya biçimi ve emülatöre yüklenmesi.
-//! * [`cevre`] — MMIO adres haritası ve G/Ç arayüzü.
+//! * [`cevre`] — MMIO adres haritası, G/Ç arayüzü ve sanal disk aygıtı.
+//! * [`disk_imaji`] — derlenmiş programlardan önyüklenebilir disk imajı üretir.
+//! * [`dil`] — yüksek seviyeli dilin sözcükleyici, ayrıştırıcı ve AST modülleri.
+//! * `tui` — `ceky izle` hata ayıklayıcısı (`tui` özelliği açıkken).
 
 pub mod cevre;
 pub mod cpu;
 pub mod derleyici;
+pub mod dil;
+pub mod disk_imaji;
 pub mod ikili;
 pub mod komut;
 pub mod montaj;
 pub mod ornek_program;
+#[cfg(feature = "tui")]
+pub mod tui;
 
-pub use cevre::{BosIo, IoArayuzu, TamponIo, TerminalIo};
+pub use cevre::{BosIo, DiskAygiti, IoArayuzu, TamponIo, TerminalIo};
 pub use cpu::{CalismaDurumu, Cpu, CpuTrap, FaultKind};
 pub use derleyici::{derle, DerlemeHatasi};
+pub use disk_imaji::{imaj_olustur, DiskImaji, DizinGirdisi, ImajHatasi};
 pub use ikili::{Ikili, IkiliHatasi};
 pub use komut::Komut;
 

@@ -2,10 +2,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
+use yigin31::cevre::{DiskAygiti, DIZIN_AD_UZUNLUGU};
 use yigin31::derleyici::derle;
+use yigin31::dil;
+use yigin31::disk_imaji::{imaj_olustur, DiskImaji};
 use yigin31::ikili::Ikili;
 use yigin31::komut::sokum;
+use yigin31::tui::{self, VARSAYILAN_HIZ_MS};
 use yigin31::{CalismaDurumu, Cpu, TerminalIo};
 
 const VARSAYILAN_ADIM: u64 = 1_000_000;
@@ -14,15 +19,29 @@ const YARDIM: &str = "\
 ceky - 31-bit pencereli yigin islemcisi montaj araci
 
 Kullanim:
-  ceky derle <kaynak.ceky|.asm> [-o <cikti.bin>]
-  ceky kos   <dosya> [--adim <n>]
-  ceky sok   <dosya>
+  ceky derle        <kaynak.ceky|.asm> [-o <cikti.bin>]
+  ceky derle-flow   <kaynak.flow> [-o <cikti>] [--asm]
+  ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
+  ceky sok          <dosya>
+  ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
+  ceky disk-olustur --cikis <imaj.img> <program>...
 
 Komutlar:
-  derle   Kaynak metni calistirilabilir CEKY ikilisine cevirir.
-          -o verilmezse cikti, kaynagin yaninda .bin uzantisiyla olusur.
-  kos     Programi yukleyip calistirir ve bitis durumunu yazar.
-  sok     Programin komutlarini okunabilir montaj metnine cevirir.
+  derle          Kaynak metni calistirilabilir CEKY ikilisine cevirir.
+                 -o verilmezse cikti, kaynagin yaninda .bin uzantisiyla olusur.
+  derle-flow     .flow kaynagini sozcukler, ayristirir, anlamsal denetimden
+                 gecirir ve .ceky montaji uretir. --asm verilirse montaj metni
+                 yazilir (-o yoksa ekrana); yoksa montaj dogrudan ikiliye
+                 cevrilir.
+  kos            Programi yukleyip calistirir ve bitis durumunu yazar.
+                 --disk verilirse sanal blok depolama aygiti baglanir.
+  sok            Programin komutlarini okunabilir montaj metnine cevirir.
+  izle           Canli TUI hata ayiklayici: adim adim yurutur, yigin
+                 penceresini, MMIO durumunu ve konsol ciktisini gosterir.
+                 --hiz, devam (c) kipinde adimlar arasi gecikmedir (ms);
+                 0 verilirse azami hizda calisir. Varsayilan 50 ms.
+  disk-olustur   Verilen programlari sektor 0'daki kok dizine kaydederek tek
+                 bir onyuklenebilir imaj dosyasi uretir.
 
 kos ve sok, hem derlenmis .bin dosyalarini hem de kaynak metni kabul eder;
 dosya CEKY imzasiyla basliyorsa ikili, aksi halde kaynak olarak islenir.
@@ -50,8 +69,11 @@ fn yurut(argumanlar: &[String]) -> Result<ExitCode, String> {
     };
     match komut.as_str() {
         "derle" => derle_komutu(&argumanlar[1..]),
+        "derle-flow" => derle_flow_komutu(&argumanlar[1..]),
         "kos" => kos_komutu(&argumanlar[1..]),
         "sok" => sok_komutu(&argumanlar[1..]),
+        "izle" => izle_komutu(&argumanlar[1..]),
+        "disk-olustur" => disk_olustur_komutu(&argumanlar[1..]),
         "yardim" | "-h" | "--help" => {
             print!("{YARDIM}");
             Ok(ExitCode::SUCCESS)
@@ -115,8 +137,89 @@ fn derle_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
+    let mut kaynak_yolu: Option<PathBuf> = None;
+    let mut cikti_yolu: Option<PathBuf> = None;
+    let mut yalnizca_asm = false;
+    let mut i = 0;
+    while i < argumanlar.len() {
+        match argumanlar[i].as_str() {
+            "-o" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("-o secenegi bir dosya adi ister")?;
+                cikti_yolu = Some(PathBuf::from(deger));
+                i += 2;
+            }
+            "--asm" => {
+                yalnizca_asm = true;
+                i += 1;
+            }
+            baska if kaynak_yolu.is_none() => {
+                kaynak_yolu = Some(PathBuf::from(baska));
+                i += 1;
+            }
+            baska => return Err(format!("beklenmeyen arguman: '{baska}'")),
+        }
+    }
+    let kaynak_yolu = kaynak_yolu.ok_or("derle-flow bir .flow dosyasi ister")?;
+    let metin = metin_oku(&kaynak_yolu)?;
+    let dosya_adi = kaynak_yolu
+        .file_name()
+        .and_then(|a| a.to_str())
+        .unwrap_or("kaynak.flow");
+
+    // Sozcukleme -> ayristirma -> anlamsal cozumleme -> kod uretimi.
+    let montaj = dil::derle_metne(&metin, dosya_adi).map_err(|h| h.to_string())?;
+
+    if yalnizca_asm {
+        match &cikti_yolu {
+            Some(yol) => {
+                std::fs::write(yol, &montaj)
+                    .map_err(|e| format!("{} yazilamadi: {e}", yol.display()))?;
+                println!("montaj yazildi: {}", yol.display());
+            }
+            None => print!("{montaj}"),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Bayrak yoksa uretilen montaj dogrudan ikiliye cevrilir.
+    let ikili = derle(&montaj).map_err(|h| {
+        format!("uretilen montaj derlenemedi ({h}); --asm ile ciktiyi inceleyin")
+    })?;
+    let cikti_yolu = cikti_yolu.unwrap_or_else(|| kaynak_yolu.with_extension("bin"));
+    let baytlar = ikili.bayta_cevir();
+    std::fs::write(&cikti_yolu, &baytlar)
+        .map_err(|e| format!("{} yazilamadi: {e}", cikti_yolu.display()))?;
+
+    println!(
+        "derlendi: {} -> {}",
+        kaynak_yolu.display(),
+        cikti_yolu.display()
+    );
+    println!(
+        "  kod  : {} kelime @ 0x{:08X}",
+        ikili.kod.len(),
+        ikili.kod_tabani
+    );
+    if ikili.veri.is_empty() {
+        println!("  veri : yok");
+    } else {
+        println!(
+            "  veri : {} kelime @ 0x{:08X}",
+            ikili.veri.len(),
+            ikili.veri_tabani
+        );
+    }
+    println!("  giris: 0x{:08X}", ikili.giris);
+    println!("  boyut: {} bayt", baytlar.len());
+    Ok(ExitCode::SUCCESS)
+}
+
 fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut yol: Option<PathBuf> = None;
+    let mut disk_yolu: Option<PathBuf> = None;
     let mut azami_adim = VARSAYILAN_ADIM;
     let mut i = 0;
     while i < argumanlar.len() {
@@ -128,6 +231,13 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
                 azami_adim = deger
                     .parse()
                     .map_err(|_| format!("--adim icin gecersiz sayi: '{deger}'"))?;
+                i += 2;
+            }
+            "--disk" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--disk secenegi bir imaj dosyasi ister")?;
+                disk_yolu = Some(PathBuf::from(deger));
                 i += 2;
             }
             baska if yol.is_none() => {
@@ -142,6 +252,16 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
 
     let mut cpu = Cpu::yeni();
     cpu.io_ayarla(Box::new(TerminalIo::yeni()));
+    if let Some(disk_yolu) = &disk_yolu {
+        let disk = DiskAygiti::dosyadan(disk_yolu)
+            .map_err(|h| format!("{}: {h}", disk_yolu.display()))?;
+        eprintln!(
+            "disk bagli: {} ({} sektor)",
+            disk_yolu.display(),
+            disk.sektor_sayisi()
+        );
+        cpu.disk_tak(Some(disk));
+    }
     cpu.ikiliyi_yukle(&ikili)
         .map_err(|t| format!("program yuklenemedi: {t}"))?;
 
@@ -193,6 +313,117 @@ fn sok_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn izle_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
+    let mut yol: Option<PathBuf> = None;
+    let mut disk_yolu: Option<PathBuf> = None;
+    let mut hiz_ms = VARSAYILAN_HIZ_MS;
+    let mut i = 0;
+    while i < argumanlar.len() {
+        match argumanlar[i].as_str() {
+            "--disk" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--disk secenegi bir imaj dosyasi ister")?;
+                disk_yolu = Some(PathBuf::from(deger));
+                i += 2;
+            }
+            "--hiz" => {
+                let deger = argumanlar.get(i + 1).ok_or("--hiz secenegi bir sayi ister")?;
+                hiz_ms = deger
+                    .parse()
+                    .map_err(|_| format!("--hiz icin gecersiz sayi: '{deger}'"))?;
+                i += 2;
+            }
+            baska if yol.is_none() => {
+                yol = Some(PathBuf::from(baska));
+                i += 1;
+            }
+            baska => return Err(format!("beklenmeyen arguman: '{baska}'")),
+        }
+    }
+    let yol = yol.ok_or("izle bir dosya ister")?;
+    let ikili = ikili_yukle(&yol)?;
+    let disk = match &disk_yolu {
+        Some(disk_yolu) => Some(
+            DiskAygiti::dosyadan(disk_yolu)
+                .map_err(|h| format!("{}: {h}", disk_yolu.display()))?,
+        ),
+        None => None,
+    };
+
+    tui::calistir(ikili, disk, Duration::from_millis(hiz_ms))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
+    let mut cikti_yolu: Option<PathBuf> = None;
+    let mut girdiler: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < argumanlar.len() {
+        match argumanlar[i].as_str() {
+            "--cikis" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--cikis secenegi bir dosya adi ister")?;
+                cikti_yolu = Some(PathBuf::from(deger));
+                i += 2;
+            }
+            baska => {
+                girdiler.push(PathBuf::from(baska));
+                i += 1;
+            }
+        }
+    }
+    let cikti_yolu = cikti_yolu.ok_or("disk-olustur --cikis <imaj.img> ister")?;
+    if girdiler.is_empty() {
+        return Err("disk-olustur en az bir program ister".to_string());
+    }
+
+    let mut programlar = Vec::with_capacity(girdiler.len());
+    for girdi in &girdiler {
+        let ikili = ikili_yukle(girdi)?;
+        programlar.push((program_adi(girdi)?, ikili));
+    }
+
+    let imaj: DiskImaji = imaj_olustur(&programlar).map_err(|h| h.to_string())?;
+    let baytlar = imaj.bayta_cevir();
+    std::fs::write(&cikti_yolu, &baytlar)
+        .map_err(|e| format!("{} yazilamadi: {e}", cikti_yolu.display()))?;
+
+    println!(
+        "imaj olusturuldu: {} ({} sektor, {} bayt)",
+        cikti_yolu.display(),
+        imaj.sektor_sayisi(),
+        baytlar.len()
+    );
+    println!("  ad               sektor  adet  giris  yukleme");
+    for girdi in &imaj.girdiler {
+        println!(
+            "  {:<16} {:>6}  {:>4}  {:>5}  0x{:X}",
+            girdi.ad, girdi.baslangic, girdi.sektor_sayisi, girdi.giris_ofseti, girdi.yukleme_ofseti
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Dosya adından dizin girdisi adı üretir (büyük harf, 16 ASCII karakter).
+fn program_adi(yol: &Path) -> Result<String, String> {
+    let govde = yol
+        .file_stem()
+        .and_then(|a| a.to_str())
+        .ok_or_else(|| format!("{}: dosya adi cozulemedi", yol.display()))?;
+    let ad: String = govde
+        .chars()
+        .filter(|c| c.is_ascii())
+        .map(|c| c.to_ascii_uppercase())
+        .take(DIZIN_AD_UZUNLUGU)
+        .collect();
+    if ad.is_empty() {
+        return Err(format!("{}: ASCII bir program adi uretilemedi", yol.display()));
+    }
+    Ok(ad)
 }
 
 /// Dosyayı ikili olarak okur; CEKY imzası yoksa kaynak metin sayıp derler.

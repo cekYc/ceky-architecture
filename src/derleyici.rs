@@ -1383,6 +1383,43 @@ mod testler {
     }
 
     #[test]
+    fn ornek_mini_os_gorevleri_harmanlar() {
+        let ikili = derle(include_str!("../ornekler/mini_os.ceky")).expect("ornek derlenmeli");
+        let mut cpu = Cpu::yeni();
+        let io = TamponIo::yeni();
+        let cikti = io.cikti_tutamaci();
+        cpu.io_ayarla(Box::new(io));
+        cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+
+        let durum = cpu.calistir(200_000).expect("program tuzaksiz bitmeli");
+        assert!(matches!(durum, CalismaDurumu::Durdu(_)));
+        assert_eq!(cpu.cikis_kodu(), Some(0));
+
+        let ham = cikti.lock().unwrap().clone();
+        let metin: Vec<u8> = ham.iter().copied().filter(|&b| b != b'\n').collect();
+        assert!(metin.contains(&b'A'), "gorev 0 hic calismamis");
+        assert!(metin.contains(&b'B'), "gorev 1 hic calismamis");
+        assert!(
+            metin.iter().all(|b| *b == b'A' || *b == b'B'),
+            "beklenmeyen karakter: {ham:?}"
+        );
+
+        // Gorev degisimleri ciktida harf degisimi olarak gorunur.
+        let gecis = metin.windows(2).filter(|c| c[0] != c[1]).count();
+        assert!(
+            gecis >= 8,
+            "gorevler yeterince donusumlu calismamis ({gecis} gecis): {}",
+            String::from_utf8_lossy(&metin)
+        );
+
+        // Her gorev kendi TCB'sinde kendi SK'siyle uyanmis olmali.
+        let tcb0_sk = cpu.ram_oku(0x200).unwrap();
+        let tcb1_sk = cpu.ram_oku(0x280).unwrap();
+        assert_ne!(tcb0_sk, tcb1_sk, "iki gorev ayri kod adreslerinde duruyor");
+        assert_eq!(cpu.ram_oku(0x101).unwrap(), 12, "12 anahtarlama yapildi");
+    }
+
+    #[test]
     fn ornek_ikili_gidis_donus() {
         let ikili = derle(include_str!("../ornekler/toplam.ceky")).unwrap();
         let bayt = ikili.bayta_cevir();

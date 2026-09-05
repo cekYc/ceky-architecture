@@ -3,9 +3,12 @@
 use std::fmt;
 
 use crate::cevre::{
-    mmio_mu, BosIo, IoArayuzu, DURUM_RX_HAZIR, DURUM_TX_HAZIR, IRQ_ZAMANLAYICI, MMIO_CIKIS,
-    MMIO_KESME_MASKESI, MMIO_KONSOL_DURUM, MMIO_KONSOL_OKU, MMIO_KONSOL_YAZ, MMIO_TABANI,
-    MMIO_TAVANI, MMIO_ZAMANLAYICI, MMIO_ZAMANLAYICI_ESIK,
+    mmio_mu, BosIo, DiskAygiti, IoArayuzu, DISK_BOSTA, DISK_HATA, DISK_KOMUT_OKU, DISK_KOMUT_YAZ,
+    DURUM_RX_HAZIR, DURUM_TX_HAZIR, IRQ_ZAMANLAYICI, MMIO_BAGLAM_KAYDET, MMIO_BAGLAM_YUKLE,
+    MMIO_CIKIS, MMIO_DISK_KAPASITE, MMIO_DISK_KOMUT, MMIO_DISK_RAM_HEDEF, MMIO_DISK_SEKTOR,
+    MMIO_DISK_DURUM, MMIO_KESME_MASKESI, MMIO_KOD_YAZMA_IZNI, MMIO_KONSOL_DURUM, MMIO_KONSOL_OKU,
+    MMIO_KONSOL_YAZ, MMIO_TABANI, MMIO_TAVANI, MMIO_ZAMANLAYICI, MMIO_ZAMANLAYICI_ESIK,
+    SEKTOR_BOYU,
 };
 use crate::komut::*;
 use crate::{
@@ -52,13 +55,63 @@ pub const VEKTOR_IRQ1: u32 = 17;
 /// 32 — `SISTEM` komutunun yazılımsal kesmesi.
 pub const VEKTOR_SISTEM: u32 = 32;
 
-/// Kesmeye dallanırken saklanan işlemci durumu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// --- Görev kontrol bloğu (TCB) -----------------------------------------------
+
+/// TCB başlığının sözcük sayısı.
+pub const TCB_BOYU: usize = 16;
+/// `+0` — program sayacı.
+pub const TCB_SK: u32 = 0;
+/// `+1` — dairesel pencere tepe indeksi.
+pub const TCB_TOS_PTR: u32 = 1;
+/// `+2..+9` — pencerenin ham sözcükleri (`Yk = pencere[(tos_ptr + k) % 8]`).
+pub const TCB_PENCERE: u32 = 2;
+/// `+10` — dökülme yığınındaki eleman sayısı.
+pub const TCB_DOKULME_BOYUTU: u32 = 10;
+/// `+11` — dönüş yığınındaki eleman sayısı.
+pub const TCB_DONUS_BOYUTU: u32 = 11;
+/// `+12` — penceredeki geçerli eleman sayısı (rezerve alanın tanımlı kullanımı).
+///
+/// Şartnamedeki `REZERVE` alanının ilk sözcüğüdür. Pencere doluluğu olmadan
+/// bağlam tekrar kurulamaz: `DOKULME_BOYUTU` sıfırken derinlik 0..8 arasında
+/// herhangi bir değer olabilir.
+pub const TCB_DERINLIK: u32 = 12;
+/// `+13` — görevin kesme etkin (IE) bayrağı; rezerve alanın ikinci sözcüğü.
+pub const TCB_KESME_ETKIN: u32 = 13;
+/// Her göreve ayrılan dökülme yedekleme alanının kapasitesi (sözcük).
+pub const TCB_DOKULME_KAPASITESI: usize = 64;
+/// Her göreve ayrılan dönüş yığını yedekleme alanının kapasitesi (sözcük).
+pub const TCB_DONUS_KAPASITESI: usize = 32;
+/// Dökülme yedekleme alanının TCB başına göre ofseti.
+pub const TCB_DOKULME_ALANI: u32 = TCB_BOYU as u32;
+/// Dönüş yığını yedekleme alanının TCB başına göre ofseti.
+pub const TCB_DONUS_ALANI: u32 = TCB_DOKULME_ALANI + TCB_DOKULME_KAPASITESI as u32;
+/// Bir görevin kapladığı toplam sözcük sayısı (başlık + iki yedekleme alanı).
+pub const TCB_TOPLAM_BOYU: usize = TCB_BOYU + TCB_DOKULME_KAPASITESI + TCB_DONUS_KAPASITESI;
+
+/// Kesmeye dallanırken saklanan tam işlemci bağlamı.
+///
+/// Kesme yordamı kesilen görevin penceresi üzerinde çalışır; `KDON` bu
+/// çerçevedeki durumu geri yükler, dolayısıyla yordamın pencerede yaptığı
+/// değişiklikler kalıcı olmaz. Sonuç aktarımı bellek üzerinden yapılır.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KesmeCercevesi {
     /// Kesilen komuttan sonraki `SK`.
     pub donus_sk: u32,
     /// Kesilmeden önceki `kesme_etkin` durumu.
     pub onceki_ie: bool,
+    /// Dairesel pencere tepe indeksi.
+    pub tos_ptr: usize,
+    /// Pencerenin ham sözcükleri.
+    pub pencere: [u32; PENCERE_BOYU],
+    /// Penceredeki geçerli eleman sayısı.
+    ///
+    /// Şartnamedeki alan listesinde yoktur ama zorunludur: dökülme yığını
+    /// boşken pencere doluluğu başka hiçbir alandan çıkarılamaz.
+    pub derinlik: usize,
+    /// Görevin dönüş yığını.
+    pub donus_yigini: Vec<u32>,
+    /// Görevin RAM'e dökülmüş yığın elemanları (en eskiden en yeniye).
+    pub dokulme_yigini: Vec<u32>,
 }
 
 /// Bellek erişim hatasının nedeni.
@@ -98,6 +151,8 @@ pub enum CpuTrap {
     InterruptStackUnderflow { pc: u32 },
     /// Dallanılacak vektör kurulu değil (hücre kod adresi taşımıyor).
     MissingVector { vector: u32, pc: u32 },
+    /// Bağlam kaydetme/yükleme kesme çerçevesi olmadan istendi.
+    MissingInterruptFrame { pc: u32 },
 }
 
 impl fmt::Display for CpuTrap {
@@ -139,6 +194,10 @@ impl fmt::Display for CpuTrap {
                 f,
                 "{vector} numarali vektor kurulu degil (SK=0x{pc:08X})"
             ),
+            CpuTrap::MissingInterruptFrame { pc } => write!(
+                f,
+                "baglam islemi icin kesme cercevesi yok (SK=0x{pc:08X})"
+            ),
         }
     }
 }
@@ -175,8 +234,13 @@ pub enum CalismaDurumu {
 /// `AL`/`YAZ` komutlarıyla da erişilebilir.
 ///
 /// Veri bölgesindeki [`MMIO_TABANI`]..[`MMIO_TAVANI`] penceresi RAM değildir:
-/// oradaki `AL`/`YAZ` işlemleri [`IoArayuzu`]'na ve sayaçlara yönlenir. Ham
-/// belleği yan etkisiz incelemek için [`Cpu::ram_oku`] kullanılır.
+/// oradaki `AL`/`YAZ` işlemleri [`IoArayuzu`]'na, sayaçlara ve disk
+/// kontrolcüsüne yönlenir. Ham belleği yan etkisiz incelemek için
+/// [`Cpu::ram_oku`] kullanılır.
+///
+/// Kod bölgesine yazma normalde yasaktır; `KOD_YAZMA_IZNI` yazmacı açıkken
+/// çekirdek diskten program yükleyebilsin diye hem `YAZ` hem de disk DMA'sı
+/// kod bölgesine erişebilir.
 pub struct Cpu {
     /// Donanımsal aktif pencere; dairesel tampon.
     pub pencere: [u32; PENCERE_BOYU],
@@ -217,6 +281,13 @@ pub struct Cpu {
     /// `CIKIS` yazmacına yazılmışsa programın istediği çıkış kodu.
     cikis_kodu: Option<u32>,
     kesme_kapasitesi: usize,
+    /// Bağlı sanal blok depolama aygıtı.
+    disk: Option<DiskAygiti>,
+    disk_sektor: u32,
+    disk_ram_hedef: u32,
+    disk_durum: u32,
+    /// Açıkken kod bölgesine yazmaya (ve DMA aktarımına) izin verilir.
+    kod_yazma_izni: bool,
     /// Zamanlayıcı periyodu (komut); 0 iken zamanlayıcı kapalıdır.
     zamanlayici_esigi: u32,
     /// Zamanlayıcının kalan geri sayımı.
@@ -291,6 +362,11 @@ impl Cpu {
             dongu: 0,
             cikis_kodu: None,
             kesme_kapasitesi: VARSAYILAN_KESME_KAPASITESI,
+            disk: None,
+            disk_sektor: 0,
+            disk_ram_hedef: 0,
+            disk_durum: DISK_BOSTA,
+            kod_yazma_izni: false,
             zamanlayici_esigi: 0,
             zamanlayici_sayaci: 0,
             kesme_etkin: false,
@@ -313,6 +389,161 @@ impl Cpu {
         }
     }
 
+    /// Yürütmenin o anki tam bağlamını çerçeve olarak kopyalar.
+    fn cerceve_al(&self) -> KesmeCercevesi {
+        KesmeCercevesi {
+            donus_sk: self.sk,
+            onceki_ie: self.kesme_etkin,
+            tos_ptr: self.tos_ptr,
+            pencere: self.pencere,
+            derinlik: self.derinlik,
+            donus_yigini: self.donus_yigini.clone(),
+            dokulme_yigini: self.dokulme_gorunumu(),
+        }
+    }
+
+    /// Dökülme alanındaki elemanları en eskiden en yeniye okur.
+    pub fn dokulme_gorunumu(&self) -> Vec<u32> {
+        (0..self.dokulme_sayisi)
+            .map(|i| self.bellek[self.dokulme_tabani as usize + i] & KELIME_MASKESI)
+            .collect()
+    }
+
+    /// Çerçevedeki bağlamı işlemciye geri yükler.
+    fn cerceveyi_geri_yukle(&mut self, cerceve: KesmeCercevesi) -> Result<(), CpuTrap> {
+        if cerceve.dokulme_yigini.len() > self.dokulme_kapasitesi {
+            return Err(CpuTrap::StackOverflow {
+                capacity: self.dokulme_kapasitesi,
+            });
+        }
+        if cerceve.donus_yigini.len() > self.donus_kapasitesi {
+            return Err(CpuTrap::ReturnStackOverflow {
+                capacity: self.donus_kapasitesi,
+            });
+        }
+        self.sk = cerceve.donus_sk;
+        self.kesme_etkin = cerceve.onceki_ie;
+        self.pencere = cerceve.pencere;
+        self.tos_ptr = cerceve.tos_ptr % PENCERE_BOYU;
+        self.derinlik = cerceve.derinlik.min(PENCERE_BOYU);
+        self.donus_yigini = cerceve.donus_yigini;
+        for (i, &deger) in cerceve.dokulme_yigini.iter().enumerate() {
+            self.bellek[self.dokulme_tabani as usize + i] = deger & KELIME_MASKESI;
+        }
+        self.dokulme_sayisi = cerceve.dokulme_yigini.len();
+        // Degismez kural: dokulmus eleman varsa pencere doludur.
+        if self.dokulme_sayisi > 0 {
+            self.derinlik = PENCERE_BOYU;
+        }
+        Ok(())
+    }
+
+    /// TCB'nin tamamının veri RAM'ine sığdığını ve çevre birimi penceresine
+    /// taşmadığını doğrular.
+    fn tcb_dogrula(&self, tcb: u32) -> Result<(), CpuTrap> {
+        for ofset in [0u32, TCB_TOPLAM_BOYU as u32 - 1] {
+            let adres = kelime(tcb as i64 + ofset as i64);
+            if adres & KOD_BITI != 0 {
+                return Err(CpuTrap::MemoryFault {
+                    address: adres,
+                    kind: FaultKind::WriteToCode,
+                });
+            }
+            if mmio_mu(adres) {
+                return Err(CpuTrap::MemoryFault {
+                    address: adres,
+                    kind: FaultKind::MmioWindow,
+                });
+            }
+            self.fiziksel(adres)?;
+        }
+        Ok(())
+    }
+
+    /// Kesme çerçevesindeki bağlamı TCB yapısına serileştirir (`BAGLAM_KAYDET`).
+    fn baglami_kaydet(&mut self, tcb: u32) -> Result<(), CpuTrap> {
+        let Some(cerceve) = self.kesme_yigini.last().cloned() else {
+            return Err(CpuTrap::MissingInterruptFrame { pc: self.komut_sk });
+        };
+        self.tcb_dogrula(tcb)?;
+        if cerceve.dokulme_yigini.len() > TCB_DOKULME_KAPASITESI {
+            return Err(CpuTrap::StackOverflow {
+                capacity: TCB_DOKULME_KAPASITESI,
+            });
+        }
+        if cerceve.donus_yigini.len() > TCB_DONUS_KAPASITESI {
+            return Err(CpuTrap::ReturnStackOverflow {
+                capacity: TCB_DONUS_KAPASITESI,
+            });
+        }
+        self.ram_yaz(tcb + TCB_SK, cerceve.donus_sk)?;
+        self.ram_yaz(tcb + TCB_TOS_PTR, cerceve.tos_ptr as u32)?;
+        for (k, &deger) in cerceve.pencere.iter().enumerate() {
+            self.ram_yaz(tcb + TCB_PENCERE + k as u32, deger)?;
+        }
+        self.ram_yaz(tcb + TCB_DOKULME_BOYUTU, cerceve.dokulme_yigini.len() as u32)?;
+        self.ram_yaz(tcb + TCB_DONUS_BOYUTU, cerceve.donus_yigini.len() as u32)?;
+        self.ram_yaz(tcb + TCB_DERINLIK, cerceve.derinlik as u32)?;
+        self.ram_yaz(tcb + TCB_KESME_ETKIN, cerceve.onceki_ie as u32)?;
+        for (i, &deger) in cerceve.dokulme_yigini.iter().enumerate() {
+            self.ram_yaz(tcb + TCB_DOKULME_ALANI + i as u32, deger)?;
+        }
+        for (i, &deger) in cerceve.donus_yigini.iter().enumerate() {
+            self.ram_yaz(tcb + TCB_DONUS_ALANI + i as u32, deger)?;
+        }
+        Ok(())
+    }
+
+    /// TCB yapısını okuyup kesme dönüş çerçevesini günceller (`BAGLAM_YUKLE`).
+    ///
+    /// Bunun ardından çalıştırılan ilk `KDON`, hedef görevi kaldığı yerden
+    /// uyandırır.
+    fn baglami_yukle(&mut self, tcb: u32) -> Result<(), CpuTrap> {
+        if self.kesme_yigini.is_empty() {
+            return Err(CpuTrap::MissingInterruptFrame { pc: self.komut_sk });
+        }
+        self.tcb_dogrula(tcb)?;
+        let donus_sk = self.ram_oku(tcb + TCB_SK)?;
+        let tos_ptr = self.ram_oku(tcb + TCB_TOS_PTR)? as usize % PENCERE_BOYU;
+        let mut pencere = [0u32; PENCERE_BOYU];
+        for (k, hucre) in pencere.iter_mut().enumerate() {
+            *hucre = self.ram_oku(tcb + TCB_PENCERE + k as u32)?;
+        }
+        let dokulme_boyu = self.ram_oku(tcb + TCB_DOKULME_BOYUTU)? as usize;
+        let donus_boyu = self.ram_oku(tcb + TCB_DONUS_BOYUTU)? as usize;
+        if dokulme_boyu > TCB_DOKULME_KAPASITESI {
+            return Err(CpuTrap::StackOverflow {
+                capacity: TCB_DOKULME_KAPASITESI,
+            });
+        }
+        if donus_boyu > TCB_DONUS_KAPASITESI {
+            return Err(CpuTrap::ReturnStackOverflow {
+                capacity: TCB_DONUS_KAPASITESI,
+            });
+        }
+        let derinlik = (self.ram_oku(tcb + TCB_DERINLIK)? as usize).min(PENCERE_BOYU);
+        let onceki_ie = self.ram_oku(tcb + TCB_KESME_ETKIN)? != 0;
+        let mut dokulme_yigini = Vec::with_capacity(dokulme_boyu);
+        for i in 0..dokulme_boyu {
+            dokulme_yigini.push(self.ram_oku(tcb + TCB_DOKULME_ALANI + i as u32)?);
+        }
+        let mut donus_yigini = Vec::with_capacity(donus_boyu);
+        for i in 0..donus_boyu {
+            donus_yigini.push(self.ram_oku(tcb + TCB_DONUS_ALANI + i as u32)?);
+        }
+        let cerceve = self.kesme_yigini.last_mut().expect("cerceve var");
+        *cerceve = KesmeCercevesi {
+            donus_sk,
+            onceki_ie,
+            tos_ptr,
+            pencere,
+            derinlik,
+            donus_yigini,
+            dokulme_yigini,
+        };
+        Ok(())
+    }
+
     /// Vektöre dallanır; çerçeveyi iter, `IE`'yi kapatır ve `SK`'yi taşır.
     ///
     /// Vektör kurulu değilse dallanmaz ve `Ok(false)` döner.
@@ -325,10 +556,7 @@ impl Cpu {
                 capacity: self.kesme_kapasitesi,
             });
         }
-        self.kesme_yigini.push(KesmeCercevesi {
-            donus_sk: self.sk,
-            onceki_ie: self.kesme_etkin,
-        });
+        self.kesme_yigini.push(self.cerceve_al());
         self.kesme_etkin = false;
         self.sk = hedef;
         Ok(true)
@@ -394,6 +622,97 @@ impl Cpu {
         self.cikis_kodu
     }
 
+    /// Sanal diski bağlar; öncekini döndürür.
+    pub fn disk_tak(&mut self, disk: Option<DiskAygiti>) -> Option<DiskAygiti> {
+        std::mem::replace(&mut self.disk, disk)
+    }
+
+    /// Bağlı diske salt okunur erişim.
+    pub fn disk(&self) -> Option<&DiskAygiti> {
+        self.disk.as_ref()
+    }
+
+    /// Kod bölgesine yazma izninin açık olup olmadığı.
+    pub fn kod_yazma_izni(&self) -> bool {
+        self.kod_yazma_izni
+    }
+
+    /// `DISK_KOMUT` yazmacına gelen komutu yürütür.
+    ///
+    /// Kod bölgesine izinsiz aktarım donanımsal koruma ihlalidir ve
+    /// [`CpuTrap::MemoryFault`] üretir. Diğer geçersizlikler (disk yok, sektör
+    /// aralık dışı, hedef RAM'e sığmıyor, çevre birimi penceresi) yumuşak
+    /// hatadır: yalnızca `DISK_DURUM` [`DISK_HATA`] olur.
+    fn disk_komutu(&mut self, komut: u32) -> Result<(), CpuTrap> {
+        self.disk_durum = DISK_HATA;
+        let Some(disk) = self.disk.as_ref() else {
+            return Ok(());
+        };
+        let sektor = self.disk_sektor;
+        let hedef = self.disk_ram_hedef & KELIME_MASKESI;
+        match komut {
+            DISK_KOMUT_OKU => {
+                let Ok(veri) = disk.sektor_oku(sektor) else {
+                    return Ok(());
+                };
+                if !self.dma_yaz(hedef, &veri)? {
+                    return Ok(());
+                }
+            }
+            DISK_KOMUT_YAZ => {
+                let Some(veri) = self.dma_oku(hedef) else {
+                    return Ok(());
+                };
+                let disk = self.disk.as_mut().expect("disk bagli");
+                if disk.sektor_yaz(sektor, &veri).is_err() {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.disk_durum = DISK_BOSTA;
+        Ok(())
+    }
+
+    /// Sektör verisini RAM'e aktarır. `Ok(false)` yumuşak hata demektir.
+    fn dma_yaz(&mut self, hedef: u32, veri: &[u32]) -> Result<bool, CpuTrap> {
+        // Once tum aralik dogrulanir; kismi aktarim olmaz.
+        let mut indeksler = Vec::with_capacity(veri.len());
+        for i in 0..veri.len() {
+            let adres = kelime(hedef as i64 + i as i64);
+            if adres & KOD_BITI != 0 && !self.kod_yazma_izni {
+                return Err(CpuTrap::MemoryFault {
+                    address: adres,
+                    kind: FaultKind::WriteToCode,
+                });
+            }
+            if mmio_mu(adres) {
+                return Ok(false);
+            }
+            let Ok(indeks) = self.fiziksel(adres) else {
+                return Ok(false);
+            };
+            indeksler.push(indeks);
+        }
+        for (&indeks, &deger) in indeksler.iter().zip(veri) {
+            self.bellek[indeks] = deger & KELIME_MASKESI;
+        }
+        Ok(true)
+    }
+
+    /// Diske yazılacak sektörü RAM'den toplar; geçersizse `None`.
+    fn dma_oku(&self, hedef: u32) -> Option<Vec<u32>> {
+        let mut veri = Vec::with_capacity(SEKTOR_BOYU);
+        for i in 0..SEKTOR_BOYU {
+            let adres = kelime(hedef as i64 + i as i64);
+            if mmio_mu(adres) {
+                return None;
+            }
+            veri.push(self.ram_oku(adres).ok()?);
+        }
+        Some(veri)
+    }
+
     fn mmio_oku(&mut self, adres: u32) -> u32 {
         match adres {
             MMIO_KONSOL_OKU => match self.io.rx_oku() {
@@ -412,13 +731,24 @@ impl Cpu {
             MMIO_ZAMANLAYICI => (self.dongu as u32) & KELIME_MASKESI,
             MMIO_ZAMANLAYICI_ESIK => self.zamanlayici_sayaci & KELIME_MASKESI,
             MMIO_KESME_MASKESI => self.kesme_maskesi & KELIME_MASKESI,
-            // KONSOL_YAZ, CIKIS ve ayrılmış adresler.
+            MMIO_DISK_SEKTOR => self.disk_sektor & KELIME_MASKESI,
+            MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef & KELIME_MASKESI,
+            MMIO_DISK_DURUM => self.disk_durum,
+            MMIO_DISK_KAPASITE => self
+                .disk
+                .as_ref()
+                .map_or(0, |disk| disk.sektor_sayisi() as u32)
+                & KELIME_MASKESI,
+            MMIO_KOD_YAZMA_IZNI => self.kod_yazma_izni as u32,
+            // KONSOL_YAZ, CIKIS, DISK_KOMUT, BAGLAM_* ve ayrılmış adresler.
             _ => 0,
         }
     }
 
-    fn mmio_yaz(&mut self, adres: u32, deger: u32) {
+    fn mmio_yaz(&mut self, adres: u32, deger: u32) -> Result<(), CpuTrap> {
         match adres {
+            MMIO_BAGLAM_KAYDET => return self.baglami_kaydet(deger),
+            MMIO_BAGLAM_YUKLE => return self.baglami_yukle(deger),
             MMIO_KONSOL_YAZ => self.io.tx_yaz((deger & 0xFF) as u8),
             MMIO_CIKIS => {
                 self.cikis_kodu = Some(deger);
@@ -429,9 +759,14 @@ impl Cpu {
                 self.zamanlayici_sayaci = deger;
             }
             MMIO_KESME_MASKESI => self.kesme_maskesi = deger,
+            MMIO_DISK_SEKTOR => self.disk_sektor = deger,
+            MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef = deger,
+            MMIO_DISK_KOMUT => return self.disk_komutu(deger),
+            MMIO_KOD_YAZMA_IZNI => self.kod_yazma_izni = deger != 0,
             // KONSOL_OKU, KONSOL_DURUM, ZAMANLAYICI ve ayrılmış adresler etkisiz.
             _ => {}
         }
+        Ok(())
     }
 
     // --- Yığın penceresi -----------------------------------------------------
@@ -458,6 +793,67 @@ impl Cpu {
     #[inline]
     pub fn toplam_derinlik(&self) -> usize {
         self.derinlik + self.dokulme_sayisi
+    }
+
+    /// Mantıksal `Y0..Y7` sırasıyla pencere görünümü.
+    ///
+    /// `Y0` daima yığının tepesidir. `derinlik` kadarı geçerli yığın
+    /// elemanıdır; kalanlar pencerede duran eski değerlerdir.
+    pub fn y_pencere_gorunumu(&self) -> [u32; PENCERE_BOYU] {
+        let mut gorunum = [0u32; PENCERE_BOYU];
+        for (k, hucre) in gorunum.iter_mut().enumerate() {
+            *hucre = self.pencere[self.slot(k)];
+        }
+        gorunum
+    }
+
+    /// Belirtilen adresten başlayarak `adet` komut söker.
+    ///
+    /// Okunamayan adresler `kelime: None` ile işaretlenir; hata ayıklayıcı
+    /// bellek sınırına dayandığında çökmek yerine bunu gösterir.
+    pub fn sokum_dilimi(&self, baslangic: u32, adet: usize) -> Vec<SokumSatiri> {
+        (0..adet)
+            .map(|i| {
+                let adres = kelime(baslangic as i64 + i as i64);
+                match self.ram_oku(adres) {
+                    Ok(ham) => SokumSatiri {
+                        adres,
+                        kelime: Some(ham),
+                        metin: sokum(ham),
+                    },
+                    Err(_) => SokumSatiri {
+                        adres,
+                        kelime: None,
+                        metin: "<okunamaz>".to_string(),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Zamanlayıcı periyodu (0 ise kapalı).
+    pub fn zamanlayici_esigi(&self) -> u32 {
+        self.zamanlayici_esigi
+    }
+
+    /// Zamanlayıcının kalan geri sayımı.
+    pub fn zamanlayici_sayaci(&self) -> u32 {
+        self.zamanlayici_sayaci
+    }
+
+    /// Disk kontrolcüsünün seçili sektörü.
+    pub fn disk_sektor(&self) -> u32 {
+        self.disk_sektor
+    }
+
+    /// Disk kontrolcüsünün aktarım hedefi.
+    pub fn disk_ram_hedef(&self) -> u32 {
+        self.disk_ram_hedef
+    }
+
+    /// Disk kontrolcüsünün son durum kodu.
+    pub fn disk_durum(&self) -> u32 {
+        self.disk_durum
     }
 
     /// Penceredeki geçerli elemanları `Y0=... Y1=...` biçiminde döker.
@@ -595,9 +991,11 @@ impl Cpu {
         Ok(self.bellek[self.fiziksel(adres)?] & KELIME_MASKESI)
     }
 
-    /// Belleğe yazar. Kod bölgesine yazma [`FaultKind::WriteToCode`] üretir;
-    /// çevre birimi penceresine yazma ilgili yazmaca yönlenir.
-    pub fn bellek_yaz(&mut self, adres: u32, deger: u32) -> Result<(), CpuTrap> {
+    /// Ham RAM yazması: çevre birimi penceresi bir hedef değil hatadır.
+    ///
+    /// Bağlam serileştirme ve ana bilgisayar tarafındaki düzenlemeler içindir;
+    /// program akışı [`Cpu::bellek_yaz`] kullanır.
+    pub fn ram_yaz(&mut self, adres: u32, deger: u32) -> Result<(), CpuTrap> {
         let adres = adres & KELIME_MASKESI;
         if adres & KOD_BITI != 0 {
             return Err(CpuTrap::MemoryFault {
@@ -605,10 +1003,36 @@ impl Cpu {
                 kind: FaultKind::WriteToCode,
             });
         }
-        let deger = deger & KELIME_MASKESI;
         if mmio_mu(adres) {
-            self.mmio_yaz(adres, deger);
+            return Err(CpuTrap::MemoryFault {
+                address: adres,
+                kind: FaultKind::MmioWindow,
+            });
+        }
+        let indeks = self.fiziksel(adres)?;
+        self.bellek[indeks] = deger & KELIME_MASKESI;
+        Ok(())
+    }
+
+    /// Belleğe yazar. Kod bölgesine yazma [`FaultKind::WriteToCode`] üretir;
+    /// çevre birimi penceresine yazma ilgili yazmaca yönlenir.
+    pub fn bellek_yaz(&mut self, adres: u32, deger: u32) -> Result<(), CpuTrap> {
+        let adres = adres & KELIME_MASKESI;
+        let deger = deger & KELIME_MASKESI;
+        if adres & KOD_BITI != 0 {
+            // Kod bolgesi yalnizca cekirdegin actigi izin penceresinde yazilabilir.
+            if !self.kod_yazma_izni {
+                return Err(CpuTrap::MemoryFault {
+                    address: adres,
+                    kind: FaultKind::WriteToCode,
+                });
+            }
+            let indeks = self.fiziksel(adres)?;
+            self.bellek[indeks] = deger;
             return Ok(());
+        }
+        if mmio_mu(adres) {
+            return self.mmio_yaz(adres, deger);
         }
         let indeks = self.fiziksel(adres)?;
         self.bellek[indeks] = deger;
@@ -691,6 +1115,10 @@ impl Cpu {
         self.kesme_yigini.clear();
         self.zamanlayici_esigi = 0;
         self.zamanlayici_sayaci = 0;
+        self.disk_sektor = 0;
+        self.disk_ram_hedef = 0;
+        self.disk_durum = DISK_BOSTA;
+        self.kod_yazma_izni = false;
     }
 
     /// Donanımsal sıfırlama: yürütme durumunu temizler ve `SK` değerini
@@ -764,9 +1192,7 @@ impl Cpu {
                     .kesme_yigini
                     .pop()
                     .ok_or(CpuTrap::InterruptStackUnderflow { pc: self.komut_sk })?;
-                self.sk = cerceve.donus_sk;
-                self.kesme_etkin = cerceve.onceki_ie;
-                Ok(())
+                self.cerceveyi_geri_yukle(cerceve)
             }
             OP_TOP..=OP_KARS => self.alu(k),
             OP_AL => {
@@ -1513,19 +1939,31 @@ mod testler {
     }
 
     #[test]
-    fn sistem_ve_kdon_cerceveyi_tasir() {
+    fn sistem_ve_kdon_baglami_geri_yukler() {
         let mut c = cpu_ile(&[
-            montaj::i(OP_YUKLE, 0, 1),   // 0
-            SISTEM,                      // 1
-            montaj::i(OP_TOPLA_S, 0, 10), // 2: KDON buraya doner
-            DUR,                         // 3
-            montaj::i(OP_TOPLA_S, 0, 100), // 4: ISR
-            KDON,                        // 5
+            montaj::i(OP_YUKLE, 0, 1),         // 0: Y0 = 1
+            SISTEM,                            // 1
+            montaj::i(OP_TOPLA_S, 0, 10),      // 2: KDON buraya doner
+            DUR,                               // 3
+            montaj::i(OP_YUKLE, 0, 0x300),     // 4: ISR
+            montaj::i(OP_YUKLE, 0, 77),        // 5
+            montaj::m(OP_YAZ, 1, 0, false, 0), // 6: bellek[0x300] = 77
+            KDON,                              // 7
         ]);
         vektor_kur(&mut c, VEKTOR_SISTEM, 4);
         c.kesme_etkin = true;
         c.calistir(50).unwrap();
-        assert_eq!(c.y_oku(0).unwrap(), 111, "once ISR sonra donus yolu");
+        assert_eq!(
+            c.ram_oku(0x300).unwrap(),
+            77,
+            "yordam sonucu bellek uzerinden birakir"
+        );
+        assert_eq!(
+            c.y_oku(0).unwrap(),
+            11,
+            "yordamin pencerede yaptigi itmeler geri alinir"
+        );
+        assert_eq!(c.derinlik(), 1);
         assert!(c.kesme_etkin, "KDON onceki IE degerini geri yukler");
         assert!(c.kesme_yigini.is_empty());
     }
@@ -1566,26 +2004,32 @@ mod testler {
             montaj::i(OP_YUKLE, 0, 0),         // 1
             montaj::r(OP_BOL, 1, 0, false, 1), // 2: sifira bolme
             DUR,                               // 3
-            montaj::i(OP_YUKLE, 0, 77),        // 4: ISR
-            KDON,                              // 5
+            montaj::i(OP_YUKLE, 0, 0x300),     // 4: ISR
+            montaj::i(OP_YUKLE, 0, 77),        // 5
+            montaj::m(OP_YAZ, 1, 0, false, 0), // 6
+            KDON,                              // 7
         ]);
         vektor_kur(&mut c, VEKTOR_SIFIR_BOLME, 4);
         let durum = c.calistir(50).expect("vektor kuruluyken tuzak yayilmaz");
         assert!(matches!(durum, CalismaDurumu::Durdu(_)));
-        assert_eq!(c.y_oku(0).unwrap(), 77, "istisna yordami calisti");
+        assert_eq!(c.ram_oku(0x300).unwrap(), 77, "istisna yordami calisti");
+        assert_eq!(c.derinlik(), 2, "kesilen baglam geri yuklendi");
     }
 
     #[test]
     fn gecersiz_komut_vektore_dallanir() {
         let mut c = cpu_ile(&[
-            0x3F << OPCODE_KAYDIRMA,   // 0: tanimsiz opcode
-            DUR,                       // 1
-            montaj::i(OP_YUKLE, 0, 9), // 2: ISR
-            KDON,                      // 3
+            0x3F << OPCODE_KAYDIRMA,           // 0: tanimsiz opcode
+            DUR,                               // 1
+            montaj::i(OP_YUKLE, 0, 0x300),     // 2: ISR
+            montaj::i(OP_YUKLE, 0, 9),         // 3
+            montaj::m(OP_YAZ, 1, 0, false, 0), // 4
+            KDON,                              // 5
         ]);
         vektor_kur(&mut c, VEKTOR_GECERSIZ_KOMUT, 2);
         c.calistir(50).unwrap();
-        assert_eq!(c.y_oku(0).unwrap(), 9);
+        assert_eq!(c.ram_oku(0x300).unwrap(), 9);
+        assert_eq!(c.derinlik(), 0, "kesilen baglam bos yiginla geri geldi");
     }
 
     #[test]
@@ -1698,6 +2142,259 @@ mod testler {
         let mut c = cpu_ile(&[DUR]);
         c.sifirla(KOD_BITI + 9);
         assert_eq!(c.sk, KOD_BITI + 9);
+    }
+
+    // --- Bağlam değiştirme (TCB) ---------------------------------------------
+
+    #[test]
+    fn kdon_pencereyi_ve_yiginlari_geri_yukler() {
+        let mut c = cpu_ile(&[
+            SISTEM,                            // 0
+            DUR,                               // 1
+            montaj::i(OP_YUKLE, 0, 111),       // 2: ISR pencereyi kirletir
+            montaj::i(OP_YUKLE, 0, 222),       // 3
+            montaj::r(OP_AT, 0, 0, false, 0),  // 4: dengesiz birakir
+            KDON,                              // 5
+        ]);
+        vektor_kur(&mut c, VEKTOR_SISTEM, 2);
+        c.push(7).unwrap();
+        c.push(8).unwrap();
+        c.calistir(50).unwrap();
+        assert_eq!(c.derinlik(), 2, "yordam dengesiz biraksa da derinlik doner");
+        assert_eq!(c.y_oku(0).unwrap(), 8);
+        assert_eq!(c.y_oku(1).unwrap(), 7);
+    }
+
+    #[test]
+    fn baglam_kaydet_ve_yukle_gorev_degistirir() {
+        let mut c = cpu_ile(&[
+            DUR,                       // 0
+            montaj::i(OP_YUKLE, 0, 5), // 1: gorev A govdesi
+            DUR,                       // 2
+            montaj::i(OP_YUKLE, 0, 9), // 3: gorev B govdesi
+            DUR,                       // 4
+        ]);
+        // Gorev B'nin TCB'sini elle kur.
+        let tcb_b = 0x400u32;
+        c.ram_yaz(tcb_b + TCB_SK, KOD_BITI + 3).unwrap();
+        c.ram_yaz(tcb_b + TCB_KESME_ETKIN, 1).unwrap();
+
+        // Gorev A calisirken bir kesme cercevesi olustur.
+        c.sk = KOD_BITI + 1;
+        c.push(42).unwrap();
+        c.kesme_etkin = true;
+        let cerceve = c.cerceve_al();
+        c.kesme_yigini.push(cerceve);
+
+        let tcb_a = 0x300u32;
+        c.bellek_yaz(MMIO_BAGLAM_KAYDET, tcb_a).unwrap();
+        assert_eq!(c.ram_oku(tcb_a + TCB_SK).unwrap(), KOD_BITI + 1);
+        assert_eq!(c.ram_oku(tcb_a + TCB_DERINLIK).unwrap(), 1);
+        assert_eq!(c.ram_oku(tcb_a + TCB_KESME_ETKIN).unwrap(), 1);
+        let slot = c.ram_oku(tcb_a + TCB_TOS_PTR).unwrap();
+        assert_eq!(c.ram_oku(tcb_a + TCB_PENCERE + slot).unwrap(), 42);
+
+        c.bellek_yaz(MMIO_BAGLAM_YUKLE, tcb_b).unwrap();
+        let cerceve = c.kesme_yigini.pop().unwrap();
+        c.cerceveyi_geri_yukle(cerceve).unwrap();
+        assert_eq!(c.sk, KOD_BITI + 3, "gorev B kendi SK'siyle uyandi");
+        assert_eq!(c.derinlik(), 0, "gorev B bos yiginla basliyor");
+        assert!(c.kesme_etkin);
+    }
+
+    #[test]
+    fn baglam_dokulme_ve_donus_yiginini_tasir() {
+        let mut c = cpu_ile(&[DUR]);
+        for i in 1..=12u32 {
+            c.push(i).unwrap();
+        }
+        c.donus_yigini.push(KOD_BITI + 7);
+        let cerceve = c.cerceve_al();
+        c.kesme_yigini.push(cerceve);
+
+        let tcb = 0x400u32;
+        c.bellek_yaz(MMIO_BAGLAM_KAYDET, tcb).unwrap();
+        assert_eq!(c.ram_oku(tcb + TCB_DOKULME_BOYUTU).unwrap(), 4);
+        assert_eq!(c.ram_oku(tcb + TCB_DONUS_BOYUTU).unwrap(), 1);
+        assert_eq!(c.ram_oku(tcb + TCB_DOKULME_ALANI).unwrap(), 1, "en eski eleman");
+        assert_eq!(c.ram_oku(tcb + TCB_DONUS_ALANI).unwrap(), KOD_BITI + 7);
+
+        // Tum durumu sil, sonra TCB'den geri yukle.
+        c.yurutmeyi_sifirla();
+        let bos = c.cerceve_al();
+        c.kesme_yigini.push(bos);
+        c.bellek_yaz(MMIO_BAGLAM_YUKLE, tcb).unwrap();
+        let cerceve = c.kesme_yigini.pop().unwrap();
+        c.cerceveyi_geri_yukle(cerceve).unwrap();
+
+        assert_eq!(c.toplam_derinlik(), 12);
+        assert_eq!(c.dokulme_sayisi(), 4);
+        for beklenen in (1..=12u32).rev() {
+            assert_eq!(c.pop().unwrap(), beklenen, "LIFO sirasi korundu");
+        }
+        assert_eq!(c.donus_yigini, vec![KOD_BITI + 7]);
+    }
+
+    #[test]
+    fn baglam_islemleri_cerceve_ister() {
+        let mut c = Cpu::yeni();
+        assert!(matches!(
+            c.bellek_yaz(MMIO_BAGLAM_KAYDET, 0x400),
+            Err(CpuTrap::MissingInterruptFrame { .. })
+        ));
+        assert!(matches!(
+            c.bellek_yaz(MMIO_BAGLAM_YUKLE, 0x400),
+            Err(CpuTrap::MissingInterruptFrame { .. })
+        ));
+    }
+
+    #[test]
+    fn tcb_cevre_birimi_penceresinde_olamaz() {
+        let mut c = cpu_ile(&[DUR]);
+        let cerceve = c.cerceve_al();
+        c.kesme_yigini.push(cerceve);
+        assert!(matches!(
+            c.bellek_yaz(MMIO_BAGLAM_KAYDET, MMIO_TABANI),
+            Err(CpuTrap::MemoryFault {
+                kind: FaultKind::MmioWindow,
+                ..
+            })
+        ));
+        // TCB'nin kuyrugu pencereye tasarsa da reddedilir.
+        let sinir = MMIO_TABANI - TCB_TOPLAM_BOYU as u32 + 1;
+        assert!(matches!(
+            c.bellek_yaz(MMIO_BAGLAM_KAYDET, sinir),
+            Err(CpuTrap::MemoryFault {
+                kind: FaultKind::MmioWindow,
+                ..
+            })
+        ));
+    }
+
+    // --- Sanal disk -----------------------------------------------------------
+
+    /// İçeriği bilinen tek sektörlük bir disk takar.
+    fn diskli_cpu(sektor: u32, veri: &[u32]) -> Cpu {
+        let mut c = cpu_ile(&[DUR]);
+        let mut disk = DiskAygiti::bellekte(4);
+        let mut tam = vec![0u32; SEKTOR_BOYU];
+        tam[..veri.len()].copy_from_slice(veri);
+        disk.sektor_yaz(sektor, &tam).unwrap();
+        c.disk_tak(Some(disk));
+        c
+    }
+
+    #[test]
+    fn disk_sektoru_rame_okur() {
+        let mut c = diskli_cpu(2, &[11, 22, 33]);
+        c.bellek_yaz(MMIO_DISK_SEKTOR, 2).unwrap();
+        c.bellek_yaz(MMIO_DISK_RAM_HEDEF, 0x400).unwrap();
+        c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_OKU).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_BOSTA);
+        assert_eq!(c.ram_oku(0x400).unwrap(), 11);
+        assert_eq!(c.ram_oku(0x402).unwrap(), 33);
+        assert_eq!(c.ram_oku(0x400 + SEKTOR_BOYU as u32 - 1).unwrap(), 0);
+        assert_eq!(c.bellek_oku(MMIO_DISK_KAPASITE).unwrap(), 4);
+    }
+
+    #[test]
+    fn disk_ramden_sektore_yazar() {
+        let mut c = diskli_cpu(0, &[]);
+        for i in 0..SEKTOR_BOYU as u32 {
+            c.ram_yaz(0x500 + i, i + 1).unwrap();
+        }
+        c.bellek_yaz(MMIO_DISK_SEKTOR, 3).unwrap();
+        c.bellek_yaz(MMIO_DISK_RAM_HEDEF, 0x500).unwrap();
+        c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_YAZ).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_BOSTA);
+        let geri = c.disk().unwrap().sektor_oku(3).unwrap();
+        assert_eq!(geri[0], 1);
+        assert_eq!(geri[SEKTOR_BOYU - 1], SEKTOR_BOYU as u32);
+    }
+
+    #[test]
+    fn disk_kod_bolgesine_izinsiz_yazamaz() {
+        let mut c = diskli_cpu(1, &[7]);
+        c.bellek_yaz(MMIO_DISK_SEKTOR, 1).unwrap();
+        c.bellek_yaz(MMIO_DISK_RAM_HEDEF, KOD_BITI | 0x800).unwrap();
+        assert!(matches!(
+            c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_OKU),
+            Err(CpuTrap::MemoryFault {
+                kind: FaultKind::WriteToCode,
+                ..
+            })
+        ));
+        assert_eq!(c.ram_oku(KOD_BITI | 0x800).unwrap(), 0, "aktarim yapilmadi");
+    }
+
+    #[test]
+    fn disk_izinliyken_kod_bolgesine_yazar() {
+        let mut c = diskli_cpu(1, &[7, 8]);
+        c.bellek_yaz(MMIO_KOD_YAZMA_IZNI, 1).unwrap();
+        c.bellek_yaz(MMIO_DISK_SEKTOR, 1).unwrap();
+        c.bellek_yaz(MMIO_DISK_RAM_HEDEF, KOD_BITI | 0x800).unwrap();
+        c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_OKU).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_BOSTA);
+        assert_eq!(c.ram_oku(KOD_BITI | 0x800).unwrap(), 7);
+        assert_eq!(c.ram_oku(KOD_BITI | 0x801).unwrap(), 8);
+        // Izin kapatilinca koruma geri gelir.
+        c.bellek_yaz(MMIO_KOD_YAZMA_IZNI, 0).unwrap();
+        assert!(matches!(
+            c.bellek_yaz(KOD_BITI | 0x800, 99),
+            Err(CpuTrap::MemoryFault {
+                kind: FaultKind::WriteToCode,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn kod_yazma_izni_yaz_komutunu_da_acar() {
+        let mut c = cpu_ile(&[DUR]);
+        c.bellek_yaz(MMIO_KOD_YAZMA_IZNI, 1).unwrap();
+        c.bellek_yaz(KOD_BITI | 0x900, 1234).unwrap();
+        assert_eq!(c.ram_oku(KOD_BITI | 0x900).unwrap(), 1234);
+        assert!(c.kod_yazma_izni());
+    }
+
+    #[test]
+    fn disk_gecersiz_sektor_hata_verir() {
+        let mut c = diskli_cpu(0, &[1]);
+        c.bellek_yaz(MMIO_DISK_SEKTOR, 99).unwrap();
+        c.bellek_yaz(MMIO_DISK_RAM_HEDEF, 0x400).unwrap();
+        c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_OKU).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_HATA);
+        assert_eq!(c.ram_oku(0x400).unwrap(), 0, "aktarim yapilmadi");
+    }
+
+    #[test]
+    fn disk_gecersiz_hedef_hata_verir() {
+        let mut c = diskli_cpu(0, &[1]);
+        c.bellek_yaz(MMIO_DISK_SEKTOR, 0).unwrap();
+        // Cevre birimi penceresine aktarim yumusak hatadir.
+        c.bellek_yaz(MMIO_DISK_RAM_HEDEF, MMIO_TABANI).unwrap();
+        c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_OKU).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_HATA);
+        // Veri bolgesinin sonunu asan aktarim da yumusak hatadir.
+        c.bellek_yaz(MMIO_DISK_RAM_HEDEF, VARSAYILAN_VERI_BOYU as u32 - 4)
+            .unwrap();
+        c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_OKU).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_HATA);
+    }
+
+    #[test]
+    fn disk_yokken_kapasite_sifir_ve_komut_hata() {
+        let mut c = cpu_ile(&[DUR]);
+        assert_eq!(c.bellek_oku(MMIO_DISK_KAPASITE).unwrap(), 0);
+        c.bellek_yaz(MMIO_DISK_KOMUT, DISK_KOMUT_OKU).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_HATA);
+    }
+
+    #[test]
+    fn bilinmeyen_disk_komutu_hata_verir() {
+        let mut c = diskli_cpu(0, &[1]);
+        c.bellek_yaz(MMIO_DISK_KOMUT, 9).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_DISK_DURUM).unwrap(), DISK_HATA);
     }
 
     // --- Bütünleşik programlar -----------------------------------------------

@@ -14,12 +14,23 @@
 //! | `0xFE04` | `CIKIS` | daima 0 | işlemciyi durdurur, değer çıkış kodudur |
 //! | `0xFE05` | `ZAMANLAYICI_ESIK` | kalan geri sayım | periyodu kurar (0 = kapalı) |
 //! | `0xFE06` | `KESME_MASKESI` | etkin IRQ maskesi | maskeyi değiştirir |
+//! | `0xFE07` | `BAGLAM_KAYDET` | daima 0 | kesme çerçevesini yazılan TCB adresine kaydeder |
+//! | `0xFE08` | `BAGLAM_YUKLE` | daima 0 | kesme çerçevesini yazılan TCB'den yükler |
+//! | `0xFE10` | `DISK_SEKTOR` | hedef sektör (LBA) | hedef sektörü seçer |
+//! | `0xFE11` | `DISK_RAM_HEDEF` | aktarım adresi | aktarım adresini belirler |
+//! | `0xFE12` | `DISK_KOMUT` | daima 0 | 1 = diskten oku, 2 = diske yaz |
+//! | `0xFE13` | `DISK_DURUM` | 0 boşta, 1 meşgul, 2 hata | etkisiz |
+//! | `0xFE14` | `DISK_KAPASITE` | disk sektör sayısı (disk yoksa 0) | etkisiz |
+//! | `0xFE15` | `KOD_YAZMA_IZNI` | izin bayrağı | 0 dışında bir değer kod bölgesine yazmayı açar |
 //!
 //! Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları
 //! etkisizdir.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
@@ -42,6 +53,250 @@ pub const MMIO_CIKIS: u32 = 0x0000_FE04;
 pub const MMIO_ZAMANLAYICI_ESIK: u32 = 0x0000_FE05;
 /// Etkin IRQ hatlarının maskesi.
 pub const MMIO_KESME_MASKESI: u32 = 0x0000_FE06;
+/// Kesilen görevin bağlamını yazılan TCB adresine kaydeder.
+pub const MMIO_BAGLAM_KAYDET: u32 = 0x0000_FE07;
+/// Kesme dönüş çerçevesini yazılan TCB adresinden yükler.
+pub const MMIO_BAGLAM_YUKLE: u32 = 0x0000_FE08;
+
+// --- Sanal blok depolama -----------------------------------------------------
+
+/// Hedef sektör numarası (LBA).
+pub const MMIO_DISK_SEKTOR: u32 = 0x0000_FE10;
+/// Aktarımın RAM tarafındaki taban adresi.
+pub const MMIO_DISK_RAM_HEDEF: u32 = 0x0000_FE11;
+/// Disk komutu: [`DISK_KOMUT_OKU`] veya [`DISK_KOMUT_YAZ`].
+pub const MMIO_DISK_KOMUT: u32 = 0x0000_FE12;
+/// Son işlemin sonucu: [`DISK_BOSTA`], [`DISK_MESGUL`] veya [`DISK_HATA`].
+pub const MMIO_DISK_DURUM: u32 = 0x0000_FE13;
+/// Bağlı diskin sektör sayısı; disk yoksa 0.
+pub const MMIO_DISK_KAPASITE: u32 = 0x0000_FE14;
+/// Sıfırdan farklı bir değer kod bölgesine yazmayı açar.
+pub const MMIO_KOD_YAZMA_IZNI: u32 = 0x0000_FE15;
+
+/// `DISK_KOMUT`: sektörü diskten RAM'e oku.
+pub const DISK_KOMUT_OKU: u32 = 1;
+/// `DISK_KOMUT`: RAM'den diske yaz.
+pub const DISK_KOMUT_YAZ: u32 = 2;
+
+/// `DISK_DURUM`: hazır.
+pub const DISK_BOSTA: u32 = 0;
+/// `DISK_DURUM`: aktarım sürüyor. Öykünülen kontrolcü eşzamanlı çalıştığı için
+/// program bu değeri hiçbir zaman gözlemleyemez; yoklama döngüleri yine de
+/// doğru çalışır.
+pub const DISK_MESGUL: u32 = 1;
+/// `DISK_DURUM`: geçersiz sektör, geçersiz hedef adres veya disk yok.
+pub const DISK_HATA: u32 = 2;
+
+/// Bir sektördeki sözcük sayısı.
+pub const SEKTOR_BOYU: usize = 64;
+/// Bir sektörün dosyadaki bayt uzunluğu.
+pub const SEKTOR_BAYT: usize = SEKTOR_BOYU * 4;
+
+// --- Kök dizin (sektör 0) ----------------------------------------------------
+
+/// Bir dizin girdisinin sözcük sayısı.
+pub const DIZIN_GIRDI_BOYU: usize = 8;
+/// Sektör 0'a sığan dizin girdisi sayısı.
+pub const DIZIN_GIRDI_SAYISI: usize = SEKTOR_BOYU / DIZIN_GIRDI_BOYU;
+/// Girdi içinde ad alanının başlangıcı (`+0..+3`).
+pub const DIZIN_AD: usize = 0;
+/// Ad alanının sözcük sayısı.
+pub const DIZIN_AD_SOZCUK: usize = 4;
+/// Ad alanına sığan karakter sayısı: sözcük başına 4 adet 7-bit ASCII.
+///
+/// 8-bit paketleme 31-bitlik sözcüğe sığmazdı (4 × 8 = 32 bit); 7-bit ASCII ile
+/// 4 × 7 = 28 bit kullanılır ve alan 16 karakter taşır.
+pub const DIZIN_AD_UZUNLUGU: usize = DIZIN_AD_SOZCUK * 4;
+/// `+4` — programın başlangıç sektörü (LBA).
+pub const DIZIN_BASLANGIC: usize = 4;
+/// `+5` — programın kapladığı sektör sayısı.
+pub const DIZIN_SEKTOR_SAYISI: usize = 5;
+/// `+6` — giriş noktasının yükleme tabanına göre ofseti.
+pub const DIZIN_GIRIS_OFSETI: usize = 6;
+/// `+7` — programın yükleneceği kod bölgesi ofseti.
+///
+/// Şartnamede rezerve olan sözcüktür; yükleyicinin hedef adresi tahmin etmek
+/// yerine okuyabilmesi için tanımlanmıştır.
+pub const DIZIN_YUKLEME_OFSETI: usize = 7;
+
+/// Adı dizin girdisinin 4 sözcüklük alanına paketler (7-bit ASCII, sola dayalı).
+pub fn ad_paketle(ad: &str) -> [u32; DIZIN_AD_SOZCUK] {
+    let mut baytlar = [0u8; DIZIN_AD_UZUNLUGU];
+    for (hedef, kaynak) in baytlar.iter_mut().zip(ad.bytes().filter(u8::is_ascii)) {
+        *hedef = kaynak & 0x7F;
+    }
+    let mut sozcukler = [0u32; DIZIN_AD_SOZCUK];
+    for (i, sozcuk) in sozcukler.iter_mut().enumerate() {
+        for k in 0..4 {
+            *sozcuk = (*sozcuk << 7) | baytlar[i * 4 + k] as u32;
+        }
+    }
+    sozcukler
+}
+
+/// Paketlenmiş adı geri çözer; boş (0) karakterler atlanır.
+pub fn ad_coz(sozcukler: &[u32]) -> String {
+    let mut cikti = String::new();
+    for &sozcuk in sozcukler.iter().take(DIZIN_AD_SOZCUK) {
+        for k in (0..4).rev() {
+            let bayt = ((sozcuk >> (7 * k)) & 0x7F) as u8;
+            if bayt != 0 {
+                cikti.push(bayt as char);
+            }
+        }
+    }
+    cikti
+}
+
+/// Disk aygıtının ürettiği hatalar.
+#[derive(Debug)]
+pub enum DiskHatasi {
+    /// İstenen sektör diskin kapasitesi dışında.
+    GecersizSektor { sektor: u32, kapasite: usize },
+    /// İmaj dosyası sektör boyunun katı değil ya da boş.
+    Bicim(String),
+    /// Dosya erişim hatası.
+    Giris(io::Error),
+}
+
+impl fmt::Display for DiskHatasi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DiskHatasi::GecersizSektor { sektor, kapasite } => write!(
+                f,
+                "gecersiz sektor {sektor} (disk {kapasite} sektor)"
+            ),
+            DiskHatasi::Bicim(mesaj) => write!(f, "disk imaji bozuk: {mesaj}"),
+            DiskHatasi::Giris(hata) => write!(f, "disk dosyasi hatasi: {hata}"),
+        }
+    }
+}
+
+impl std::error::Error for DiskHatasi {}
+
+impl From<io::Error> for DiskHatasi {
+    fn from(hata: io::Error) -> Self {
+        DiskHatasi::Giris(hata)
+    }
+}
+
+/// Sektör tabanlı sanal blok depolama aygıtı.
+///
+/// İmajın tamamı bellekte tutulur; bir dosyaya bağlıysa yazmalar aynı anda
+/// dosyaya da işlenir (write-through).
+#[derive(Debug)]
+pub struct DiskAygiti {
+    sozcukler: Vec<u32>,
+    sektor_sayisi: usize,
+    dosya: Option<File>,
+}
+
+impl DiskAygiti {
+    /// Sıfırlanmış, dosyaya bağlı olmayan disk (testler ve geçici kullanım).
+    pub fn bellekte(sektor_sayisi: usize) -> Self {
+        Self {
+            sozcukler: vec![0; sektor_sayisi * SEKTOR_BOYU],
+            sektor_sayisi,
+            dosya: None,
+        }
+    }
+
+    /// Sözcük dizisinden disk üretir; dizi sektör boyunun katı olmalıdır.
+    pub fn sozcuklerden(sozcukler: Vec<u32>) -> Result<Self, DiskHatasi> {
+        if sozcukler.is_empty() || !sozcukler.len().is_multiple_of(SEKTOR_BOYU) {
+            return Err(DiskHatasi::Bicim(format!(
+                "{} sozcuk {SEKTOR_BOYU} katı degil",
+                sozcukler.len()
+            )));
+        }
+        let sektor_sayisi = sozcukler.len() / SEKTOR_BOYU;
+        Ok(Self {
+            sozcukler,
+            sektor_sayisi,
+            dosya: None,
+        })
+    }
+
+    /// Ham imaj baytlarından disk üretir (küçük sonlu `u32` dizisi).
+    pub fn imajdan(baytlar: &[u8]) -> Result<Self, DiskHatasi> {
+        if baytlar.is_empty() || !baytlar.len().is_multiple_of(SEKTOR_BAYT) {
+            return Err(DiskHatasi::Bicim(format!(
+                "{} bayt {SEKTOR_BAYT} katı degil",
+                baytlar.len()
+            )));
+        }
+        let sozcukler = baytlar
+            .chunks_exact(4)
+            .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]) & 0x7FFF_FFFF)
+            .collect();
+        Self::sozcuklerden(sozcukler)
+    }
+
+    /// İmaj dosyasını açar ve yazmalar için tutamacı saklar.
+    pub fn dosyadan(yol: &Path) -> Result<Self, DiskHatasi> {
+        let mut dosya = OpenOptions::new().read(true).write(true).open(yol)?;
+        let mut baytlar = Vec::new();
+        dosya.read_to_end(&mut baytlar)?;
+        let mut disk = Self::imajdan(&baytlar)?;
+        disk.dosya = Some(dosya);
+        Ok(disk)
+    }
+
+    /// Diskin sektör sayısı.
+    pub fn sektor_sayisi(&self) -> usize {
+        self.sektor_sayisi
+    }
+
+    /// Bir sektörün içeriğini kopyalayarak döndürür.
+    pub fn sektor_oku(&self, sektor: u32) -> Result<Vec<u32>, DiskHatasi> {
+        let bas = self.sektor_basi(sektor)?;
+        Ok(self.sozcukler[bas..bas + SEKTOR_BOYU].to_vec())
+    }
+
+    /// Bir sektörü yazar; disk bir dosyaya bağlıysa dosyaya da işler.
+    pub fn sektor_yaz(&mut self, sektor: u32, veri: &[u32]) -> Result<(), DiskHatasi> {
+        if veri.len() != SEKTOR_BOYU {
+            return Err(DiskHatasi::Bicim(format!(
+                "{} sozcuk yazilamaz, sektor {SEKTOR_BOYU} sozcuk",
+                veri.len()
+            )));
+        }
+        let bas = self.sektor_basi(sektor)?;
+        for (hedef, &deger) in self.sozcukler[bas..bas + SEKTOR_BOYU].iter_mut().zip(veri) {
+            *hedef = deger & 0x7FFF_FFFF;
+        }
+        if let Some(dosya) = self.dosya.as_mut() {
+            let mut tampon = Vec::with_capacity(SEKTOR_BAYT);
+            for &deger in veri {
+                tampon.extend_from_slice(&(deger & 0x7FFF_FFFF).to_le_bytes());
+            }
+            dosya.seek(SeekFrom::Start((sektor as u64) * SEKTOR_BAYT as u64))?;
+            dosya.write_all(&tampon)?;
+            dosya.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Diskin tamamını imaj baytlarına çevirir.
+    pub fn bayta_cevir(&self) -> Vec<u8> {
+        let mut cikti = Vec::with_capacity(self.sozcukler.len() * 4);
+        for &deger in &self.sozcukler {
+            cikti.extend_from_slice(&(deger & 0x7FFF_FFFF).to_le_bytes());
+        }
+        cikti
+    }
+
+    fn sektor_basi(&self, sektor: u32) -> Result<usize, DiskHatasi> {
+        let indeks = sektor as usize;
+        if indeks >= self.sektor_sayisi {
+            return Err(DiskHatasi::GecersizSektor {
+                sektor,
+                kapasite: self.sektor_sayisi,
+            });
+        }
+        Ok(indeks * SEKTOR_BOYU)
+    }
+}
 
 /// `KONSOL_DURUM` bit 0: gönderme birimi hazır (daima set).
 pub const DURUM_TX_HAZIR: u32 = 1 << 0;

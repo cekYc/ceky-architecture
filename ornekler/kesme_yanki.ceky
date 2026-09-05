@@ -4,8 +4,9 @@
 ; vektordeki UART_ISR yordamina dallanir, yordam karakteri ekrana basar ve
 ; KDON ile ana dongunun kesildigi yere doner.
 ;
-; ISR yigini dengeler: girerken kac eleman ittiyse cikarken hepsini atar.
-; Aksi halde her kesme yigini biraz daha buyutur ve sonunda tasirdi.
+; KDON tum baglami (pencere, tos_ptr, donus ve dokulme yiginlari) cerceveden
+; geri yukler; bu yuzden yordamin yigini dengelemesi gerekmez ve pencerede
+; yaptigi degisiklikler ana donguye sizmaz. Sonuclar bellek uzerinden aktarilir.
 ;
 ; Enter (0x0A) gelince program CIKIS yazmacina yazarak sonlanir.
 
@@ -41,9 +42,7 @@ UART_ISR:
 
     TOPLA_S Y0, -10             ; bayt Enter (0x0A) mi?
     SIFSA Y0, BITIR
-    AT                          ; bayti at
-    AT                          ; RX adresini at   -> yigin bosaldi
-    KDON                        ; kesildigi yere don
+    KDON                        ; kesildigi yere don (baglam geri yuklenir)
 
 BITIR:
     YUKLE 0xFE04                ; CIKIS yazmaci

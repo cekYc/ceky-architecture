@@ -1,0 +1,153 @@
+; mini_os.ceky - zaman dilimli (preemptive) iki gorevli mini cekirdek.
+;
+; Gorev 0 surekli 'A', gorev 1 surekli 'B' basar. Ikisi de sonsuz dongudur ve
+; birbirlerinden habersizdir; sirayla calismalarini yalnizca zamanlayici
+; kesmesi (IRQ0) saglar.
+;
+; Her 100 komutta bir IRQ0 tetiklenir. Kesme yordami:
+;   1) BAGLAM_KAYDET (0xFE07) ile kesilen gorevi kendi TCB'sine serilestirir,
+;   2) gorev kimligini degistirir (0 <-> 1),
+;   3) BAGLAM_YUKLE (0xFE08) ile siradaki gorevin TCB'sini kesme cercevesine
+;      yukler,
+;   4) zamanlayici esigini yeniden kurar,
+;   5) KDON ile yeni gorevi kaldigi yerden uyandirir.
+;
+; Kesme yordami kesilen gorevin penceresi uzerinde calisir; KDON tum baglami
+; (pencere, tos_ptr, donus yigini, dokulme yigini) cerceveden geri yukledigi
+; icin cekirdek burada serbestce itip cekebilir.
+;
+; Gorevler sonsuz oldugundan cekirdek 12 anahtarlamadan sonra CIKIS yazmacina
+; yazarak programi sonlandirir; aksi halde cikti hic bitmezdi.
+
+; ===========================================================================
+.veri
+    .adres 0x100
+GOREV:          .kelime 0       ; calisan gorevin kimligi (0 veya 1)
+ANAHTARLAMA:    .kelime 0       ; yapilan gorev degistirme sayisi
+
+; --- Gorev kontrol bloklari -------------------------------------------------
+; Her TCB 112 sozcuk kaplar: 16 sozcuk baslik + 64 sozcuk dokulme yedegi +
+; 32 sozcuk donus yigini yedegi. Adim 0x80 oldugu icin TCB adresi
+; TCB0 + (kimlik << 7) ile hesaplanir.
+
+    .adres 0x200
+TCB0:
+    .kelime GOREV_A                 ; +0  SK
+    .kelime 0                       ; +1  TOS_PTR
+    .kelime 0, 0, 0, 0, 0, 0, 0, 0  ; +2..+9  pencere
+    .kelime 0                       ; +10 DOKULME_BOYUTU
+    .kelime 0                       ; +11 DONUS_BOYUTU
+    .kelime 0                       ; +12 DERINLIK
+    .kelime 1                       ; +13 KESME_ETKIN
+    .kelime 0, 0                    ; +14..+15 rezerve
+
+    .adres 0x280
+TCB1:
+    .kelime GOREV_B                 ; +0  SK
+    .kelime 0                       ; +1  TOS_PTR
+    .kelime 0, 0, 0, 0, 0, 0, 0, 0  ; +2..+9  pencere
+    .kelime 0                       ; +10 DOKULME_BOYUTU
+    .kelime 0                       ; +11 DONUS_BOYUTU
+    .kelime 0                       ; +12 DERINLIK
+    .kelime 1                       ; +13 KESME_ETKIN
+    .kelime 0, 0                    ; +14..+15 rezerve
+
+; ===========================================================================
+.kod
+    .vektor 0, BASLA                ; sifirlama
+    .vektor 16, ZAMANLAYICI_ISR     ; IRQ0
+
+; --- Cekirdek acilisi -------------------------------------------------------
+BASLA:
+    YUKLE 0xFE05                    ; zamanlayici esik yazmaci
+    YUKLE 100                       ; zaman dilimi = 100 komut
+    YAZ Y0 -> [Y1 +0]
+    AT
+    AT                              ; yigini bosalt
+    KES_AC                          ; kesmeleri ac
+    ATLA GOREV_A                    ; ilk gorev: kimlik zaten 0
+
+; --- Gorev 0 ----------------------------------------------------------------
+GOREV_A:
+    YUKLE 0xFE00                    ; Y0 = konsol cikisi
+    YUKLE 65                        ; Y0 = 'A', Y1 = TX
+A_DONGU:
+    YAZ Y0 -> [Y1 +0]               ; 'A' bas
+    YUKLE 6                         ; gecikme sayaci
+A_BEKLE:
+    TOPLA_S Y0, -1
+    DEGSA Y0, A_BEKLE
+    AT
+    ATLA A_DONGU
+
+; --- Gorev 1 ----------------------------------------------------------------
+GOREV_B:
+    YUKLE 0xFE00
+    YUKLE 66                        ; Y0 = 'B', Y1 = TX
+B_DONGU:
+    YAZ Y0 -> [Y1 +0]               ; 'B' bas
+    YUKLE 6
+B_BEKLE:
+    TOPLA_S Y0, -1
+    DEGSA Y0, B_BEKLE
+    AT
+    ATLA B_DONGU
+
+; --- Zamanlayici kesmesi: sira sende zamanlayicisi --------------------------
+ZAMANLAYICI_ISR:
+    ; 0) anahtarlama sayacini artir; sinira gelindiyse programi bitir
+    YUKLE ANAHTARLAMA               ; Y0 = sayac adresi
+    AL [Y0 +0] -> PUSH              ; Y0 = sayi, Y1 = adres
+    TOPLA_S Y0, 1
+    YAZ Y0 -> [Y1 +0]               ; sayaci geri yaz
+    TOPLA_S Y0, -12                 ; 12 anahtarlamadan sonra bitir
+    SIFSA Y0, BITIR
+    AT
+    AT                              ; yigin ISR girisindeki haline dondu
+
+    ; 1) kesilen gorevi kendi TCB'sine kaydet
+    YUKLE GOREV                     ; Y0 = GOREV adresi
+    AL [Y0 +0] -> PUSH              ; Y0 = kimlik, Y1 = GOREV
+    YUKLE 7
+    SOL Y1, Y0 -> Y1                ; Y1 = kimlik << 7  (TCB adimi 0x80)
+    AT                              ; Y0 = kimlik<<7, Y1 = GOREV
+    TOPLA_S Y0, TCB0                ; Y0 = kesilen gorevin TCB adresi
+    YUKLE 0xFE07                    ; Y0 = BAGLAM_KAYDET, Y1 = TCB
+    YAZ Y1 -> [Y0 +0]               ; baglami TCB'ye serilestir
+    AT
+    AT                              ; Y0 = GOREV adresi
+
+    ; 2) gorev kimligini degistir (0 <-> 1)
+    AL [Y0 +0] -> PUSH              ; Y0 = kimlik, Y1 = GOREV
+    YUKLE 1
+    OZV Y1, Y0 -> Y1                ; Y1 = kimlik XOR 1
+    AT                              ; Y0 = yeni kimlik, Y1 = GOREV
+    YAZ Y0 -> [Y1 +0]               ; GOREV = yeni kimlik
+
+    ; 3) siradaki gorevin baglamini kesme cercevesine yukle
+    YUKLE 7
+    SOL Y1, Y0 -> Y1                ; Y1 = yeni kimlik << 7
+    AT                              ; Y0 = yeni kimlik<<7, Y1 = GOREV
+    TOPLA_S Y0, TCB0                ; Y0 = yeni gorevin TCB adresi
+    YUKLE 0xFE08                    ; Y0 = BAGLAM_YUKLE, Y1 = TCB
+    YAZ Y1 -> [Y0 +0]               ; cerceveyi yeni gorevle degistir
+
+    ; 4) zamanlayici esigini yeniden kur
+    YUKLE 0xFE05
+    YUKLE 100
+    YAZ Y0 -> [Y1 +0]
+
+    ; 5) yeni goreve zipla
+    KDON
+
+; --- Cikis ------------------------------------------------------------------
+BITIR:
+    AT
+    AT                              ; sayac gecicilerini at
+    YUKLE 0xFE00
+    YUKLE 10
+    YAZ Y0 -> [Y1 +0]               ; satir sonu
+    YUKLE 0xFE04
+    YUKLE 0
+    YAZ Y0 -> [Y1 +0]               ; cikis kodu 0 ile sonlan
+    DUR                             ; buraya ulasilmaz

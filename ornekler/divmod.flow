@@ -1,0 +1,16 @@
+-- divmod.flow -- 31-bit sozcuk tabanli dilin ornek programi.
+-- Bolme ve kalani tek akista dondurur; girisi konsola basar.
+
+flow divmod(cell num, cell den) -> (cell q, cell r) =>
+    guard den != 0 else =>
+        panic("zero division")
+    [: end :]
+    yield (num / den, num % den)
+[: end :]
+
+entry main =>
+    alloc buffer[16] in @data
+    divmod(42, 5) ~> (cell quotient, cell remainder)
+    @io[0xFE00] <~ ('0' + remainder) as glyph
+    yield (quotient)
+[: end :]

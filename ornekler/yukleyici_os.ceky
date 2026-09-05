@@ -1,0 +1,160 @@
+; yukleyici_os.ceky - diskten program yukleyen mini cekirdek.
+;
+; Onyukleme sirasi:
+;   1) Sektor 0'daki kok dizini 0x1000'e okur.
+;   2) 0 numarali dizin girdisinden baslangic sektorunu, sektor sayisini,
+;      giris ofsetini ve yukleme ofsetini alir.
+;   3) KOD_YAZMA_IZNI acikken program sektorlerini kod bolgesine DMA ile
+;      kopyalar, sonra izni kapatir (W^X yalnizca bu pencerede gevser).
+;   4) Bos bir TCB kurar: SK = yukleme + giris ofseti, KESME_ETKIN = 1,
+;      derinlik ve yigin boyutlari 0 (RAM zaten sifir).
+;   5) SISTEM ile bir kesme cercevesi olusturur, BAGLAM_YUKLE ile TCB'yi
+;      cerceveye tasir ve KDON ile programa ziplar.
+;
+; Disk yazmaclari 0xFE10'dan itibaren ardisik oldugu icin cekirdek tek bir
+; taban yazmaci tutup ofsetle erisir: +0 SEKTOR, +1 RAM_HEDEF, +2 KOMUT.
+
+; ===========================================================================
+.veri
+    ; Yeni gorevin TCB'si: 16 sozcuk baslik + 96 sozcuk derin yigin alani.
+    ; Yalnizca etiketi tanimlamak yeterli; gerisi RAM'de sifirdir.
+    .adres 0x800
+TCB:            .kelime 0
+
+    .adres 0x900
+KV:                                 ; cekirdek degiskenleri
+BASLANGIC:      .kelime 0           ; +0 programin baslangic sektoru
+SEKTOR_SAYISI:  .kelime 0           ; +1 programin sektor sayisi
+GIRIS_OFSETI:   .kelime 0           ; +2 giris noktasi ofseti
+YUKLEME_OFSETI: .kelime 0           ; +3 kod bolgesi yukleme ofseti
+
+; ===========================================================================
+.kod
+    .vektor 0, BASLA
+    .vektor 16, ZAMAN_ISR           ; IRQ0: yuklenen gorev icin kesme noktasi
+    .vektor 32, GOREVE_GEC          ; SISTEM: ilk goreve gecis
+
+BASLA:
+    YUKLE 0xFE10                    ; d=1: Y0 = disk yazmac tabani
+
+    ; --- 1) kok dizini (sektor 0) 0x1000'e oku
+    YUKLE 0                         ; d=2
+    YAZ Y0 -> [Y1 +0]               ; DISK_SEKTOR = 0
+    YUKLE 0x1000                    ; d=3
+    YAZ Y0 -> [Y2 +1]               ; DISK_RAM_HEDEF = 0x1000
+    YUKLE 1                         ; d=4
+    YAZ Y0 -> [Y3 +2]               ; DISK_KOMUT = OKU
+    AT
+    AT
+    AT                              ; d=1
+
+    ; --- 2) dizin girdisi 0'i cekirdek degiskenlerine kopyala
+    YUKLE 0x1000                    ; d=2: Y0 = dizin tamponu
+    YUKLE KV                        ; d=3: Y0 = KV, Y1 = dizin, Y2 = disk
+    AL [Y1 +4] -> PUSH              ; baslangic sektoru
+    YAZ Y0 -> [Y1 +0]
+    AT
+    AL [Y1 +5] -> PUSH              ; sektor sayisi
+    YAZ Y0 -> [Y1 +1]
+    AT
+    AL [Y1 +6] -> PUSH              ; giris ofseti
+    YAZ Y0 -> [Y1 +2]
+    AT
+    AL [Y1 +7] -> PUSH              ; yukleme ofseti
+    YAZ Y0 -> [Y1 +3]
+    AT
+    AT                              ; KV'yi at
+    AT                              ; dizin tamponunu at -> d=1
+
+    ; --- 3) kod yazma iznini ac
+    YUKLE 0xFE15                    ; d=2
+    YUKLE 1                         ; d=3
+    YAZ Y0 -> [Y1 +0]
+    AT
+    AT                              ; d=1
+
+    ; KOD_BITI (1 << 30) uret ve dongu boyunca tut
+    YUKLE 1                         ; d=2
+    YUKLE 30                        ; d=3
+    SOL Y1, Y0 -> Y1
+    AT                              ; d=2: Y0 = KOD_BITI, Y1 = disk
+
+    ; --- 4) program sektorlerini kod bolgesine kopyala
+    YUKLE 0                         ; d=3: Y0 = i, Y1 = KOD_BITI, Y2 = disk
+
+KOPYA_DONGU:
+    YUKLE KV                        ; d=4: Y0 = KV, Y1 = i, Y2 = KOD, Y3 = disk
+    AL [Y0 +0] -> PUSH              ; d=5: Y0 = baslangic
+    TOP Y0, Y2 -> Y0                ; Y0 = baslangic + i
+    YAZ Y0 -> [Y4 +0]               ; DISK_SEKTOR
+    AT                              ; d=4
+
+    AL [Y0 +3] -> PUSH              ; d=5: Y0 = yukleme ofseti
+    YUKLE 6                         ; d=6: Y0 = 6, Y1 = yukleme, Y3 = i, Y4 = KOD
+    SOL Y3, Y0 -> Y0                ; Y0 = i << 6  (sektor basina 64 sozcuk)
+    TOP Y0, Y1 -> Y0                ; Y0 = yukleme + i*64
+    VEY Y0, Y4 -> Y0                ; Y0 = KOD_BITI | ofset
+    YAZ Y0 -> [Y5 +1]               ; DISK_RAM_HEDEF
+    AT
+    AT                              ; d=4
+
+    YUKLE 1                         ; d=5
+    YAZ Y0 -> [Y4 +2]               ; DISK_KOMUT = OKU
+    AT
+    AT                              ; d=3: Y0 = i, Y1 = KOD, Y2 = disk
+
+    TOPLA_S Y0, 1                   ; i++
+    YUKLE KV                        ; d=4
+    AL [Y0 +1] -> PUSH              ; d=5: Y0 = sektor sayisi, Y2 = i
+    CIK Y2, Y0 -> Y0                ; Y0 = i - sektor sayisi
+    SIFSA Y0, KOPYA_BITTI
+    AT
+    AT                              ; d=3
+    ATLA KOPYA_DONGU
+
+KOPYA_BITTI:
+    AT
+    AT                              ; d=3: Y0 = i, Y1 = KOD, Y2 = disk
+
+    ; --- 5) kod yazma iznini kapat
+    YUKLE 0xFE15                    ; d=4
+    YUKLE 0                         ; d=5
+    YAZ Y0 -> [Y1 +0]
+    AT
+    AT                              ; d=3
+
+    ; --- 6) yeni gorevin TCB'sini kur
+    YUKLE TCB                       ; d=4: Y0 = TCB, Y1 = i, Y2 = KOD, Y3 = disk
+    YUKLE KV                        ; d=5: Y0 = KV, Y1 = TCB
+    AL [Y0 +3] -> PUSH              ; d=6: Y0 = yukleme ofseti, Y1 = KV, Y3 = TCB
+    AL [Y1 +2] -> PUSH              ; d=7: Y0 = giris ofseti, Y1 = yukleme, Y3 = TCB, Y5 = KOD
+    TOP Y0, Y1 -> Y0                ; Y0 = yukleme + giris
+    VEY Y0, Y5 -> Y0                ; Y0 = KOD_BITI | ofset
+    YAZ Y0 -> [Y3 +0]               ; TCB +0 = SK
+    AT
+    AT
+    AT                              ; d=4: Y0 = TCB
+    YUKLE 1                         ; d=5
+    YAZ Y0 -> [Y1 +13]              ; TCB +13 = KESME_ETKIN
+    AT                              ; d=4
+
+    ; --- 7) zamanlayiciyi kur ve goreve gec
+    YUKLE 0xFE05                    ; d=5
+    YUKLE 200                       ; d=6
+    YAZ Y0 -> [Y1 +0]               ; zaman dilimi = 200 komut
+    AT
+    AT                              ; d=4
+    KES_AC
+    SISTEM                          ; kesme cercevesi olustur
+    DUR                             ; buraya ulasilmaz
+
+; --- SISTEM yordami: ilk gorevi cerceveye yukleyip zipla -------------------
+GOREVE_GEC:
+    YUKLE 0xFE08                    ; BAGLAM_YUKLE
+    YUKLE TCB
+    YAZ Y0 -> [Y1 +0]
+    KDON                            ; yuklenen programa gec
+
+; --- Zamanlayici: tek gorev oldugu icin dogrudan geri doner -----------------
+ZAMAN_ISR:
+    KDON

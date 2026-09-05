@@ -268,6 +268,17 @@ pub fn sokum(ham: u32) -> String {
     }
 }
 
+/// Sökülmüş tek bir komut satırı.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SokumSatiri {
+    /// Komutun bulunduğu tam adres.
+    pub adres: u32,
+    /// Ham komut kelimesi; adres okunamıyorsa `None`.
+    pub kelime: Option<u32>,
+    /// Okunabilir montaj metni.
+    pub metin: String,
+}
+
 #[cfg(test)]
 mod testler {
     use super::*;
