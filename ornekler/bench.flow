@@ -1,0 +1,218 @@
+-- bench.flow -- 31-bit pencereli yigin icin hiz kiyaslama paketi.
+--
+-- Iki taban tabana zit is yuku kosar ve donanim telemetrisini okur:
+--
+--   1) Spill-Heavy   : ozyinelemeli fib(18). Her ozyineleme katmani pencereyi
+--                      derinlestirir, 8 yuva surekli asilir ve islemci yuz
+--                      binlerce kez RAM'e dokulup geri doldurur.
+--   2) In-Window     : 1..500 icin Collatz adim sayisi. Yalnizca dongusel
+--                      ALU isi; kendi cercevesi 5 yuvada kalir ve gecici
+--                      degerlerle birlikte 7 yuvayi asmaz.
+--
+-- DIKKAT: 8 yuvali pencere kuresel bir kaynaktir. Bir is yukunun dokulup
+-- dokulmedigi, kendi derinligi kadar CAGIRANIN derinligine de baglidir.
+-- Bagimsiz kosuda (bu dosya kendi basina calisirken) 2. test icin
+-- SAYAC_DOKULME sifirdir; ayni ikili kabugun (sh.flow) altinda kosarsa
+-- kabugun kendi cercevesi pencerede ~5 yuva tuttugu icin 2. test de dokulur.
+-- Bu bir olcum hatasi degil, mimarinin kendisidir: "in-window" etiketi is
+-- yukunun kendi cercevesini anlatir, makinenin o andaki toplam derinligini
+-- degil.
+--
+-- Telemetri yazmaclari (salt okunur; yazmak kronometreyi sifirlar):
+--   0xFE09 SAYAC_KOMUT    son sifirlamadan beri yurutulen komut sayisi
+--   0xFE0A SAYAC_DOKULME  pencereden RAM'e itilen sozcuk sayisi
+--   0xFE0B SAYAC_DOLMA    RAM'den pencereye cekilen sozcuk sayisi
+--
+-- Bagimsiz calisma:
+--   ceky derle-flow ornekler/bench.flow -o bench.bin
+--   ceky kos bench.bin --adim 20000000
+--
+-- Kabuk altinda (sh.flow) calisma:
+--   ceky derle-flow --kod-adres 0x2000 --altprogram ornekler/bench.flow -o BENCH.bin
+--   ceky disk-olustur --veriyi-atla --cikis disk.img BENCH.bin
+--
+-- Program bilerek CIKIS yazmacina dokunmaz: bagimsiz kipte govde dusunce DUR,
+-- altprogram kipinde DON uretilir ve kabuk kaldigi yerden devam eder.
+
+include "kutuphane/stdlib.flow"
+
+-- ===========================================================================
+-- A. Metin yardimcilari
+-- ===========================================================================
+
+-- En fazla 16 karakterlik sabit metni basar; bos paketler bir sey basmaz.
+flow yaz4(pack a, pack b, pack c, pack d) =>
+    print_pack(a)
+    print_pack(b)
+    print_pack(c)
+    print_pack(d)
+[: end :]
+
+flow cizgi() =>
+    0 ~> cell i
+    loop i < 40 =>
+        put_glyph(61)
+        i + 1 ~> i
+    [: end :]
+    print_nl()
+[: end :]
+
+-- ===========================================================================
+-- B. Is yukleri
+-- ===========================================================================
+
+-- Ozyinelemeli Fibonacci. Her cagri cagiranin yerellerini pencerede daha
+-- derine iter; 18. katmanda 8 yuva coktan asilmis olur ve dokulme baslar.
+flow fib(cell n) -> (cell r) =>
+    guard n >= 2 else =>
+        yield (n)
+    [: end :]
+    yield (fib(n - 1) + fib(n - 2))
+[: end :]
+
+-- 1..500 arasindaki en uzun Collatz zincirinin adim sayisi.
+--
+-- Iki tasarim karari da pencere payi icindir:
+--
+--   * Ic dongu ayri bir akisa bolunmedi: cagri, cagiranin yerellerini
+--     pencerede asagi iter ve siniri zorlardi.
+--   * Ust sinir parametre degil sabit: parametreli surumde yerel sayisi 6
+--     olup tepe derinlik tam 8'e (yani sinira) dayaniyordu; yalin bir
+--     cagiranin altinda bile 113188 dokulme olculdu. Sabitle yerel sayisi
+--     5'e, tepe derinlik 7'ye indi ve olcum sifira dustu.
+flow collatz_en_uzun() -> (cell enb) =>
+    0 ~> cell en
+    1 ~> cell n
+    loop n <= 500 =>
+        n ~> cell v
+        0 ~> cell k
+        loop v != 1 =>
+            (v % 2) ~> cell kalan
+            guard kalan == 0 else =>
+                (3 * v) + 1 ~> v
+            [: end :]
+            guard kalan != 0 else =>
+                v / 2 ~> v
+            [: end :]
+            k + 1 ~> k
+        [: end :]
+        guard k <= en else =>
+            k ~> en
+        [: end :]
+        n + 1 ~> n
+    [: end :]
+    yield (en)
+[: end :]
+
+-- ===========================================================================
+-- C. Raporlama
+-- ===========================================================================
+
+-- pay/payda oranini binde olarak verir; carpim 31 bite sigmazsa iki tarafi da
+-- olcekleyerek tasmayi onler.
+flow binde(cell pay, cell payda) -> (cell oran) =>
+    pay ~> cell p
+    payda ~> cell q
+    loop p > 1000000 =>
+        p / 2 ~> p
+        q / 2 ~> q
+    [: end :]
+    guard q != 0 else =>
+        yield (0)
+    [: end :]
+    yield ((p * 1000) / q)
+[: end :]
+
+-- "% 17.5" bicimi: binde degerini bir ondalik haneyle basar.
+flow yuzde_bas(cell oran) =>
+    put_glyph(37)
+    put_glyph(32)
+    print_int(oran / 10)
+    put_glyph(46)
+    print_int(oran % 10)
+    print_nl()
+[: end :]
+
+-- Her testin ortak dort satiri.
+flow olcum_bas(cell komut, cell dokulme, cell dolma) =>
+    yaz4("  Ko" as pack, "mut " as pack, "   :" as pack, " " as pack)
+    print_int(komut)
+    print_nl()
+    yaz4("  Do" as pack, "kulm" as pack, "e  :" as pack, " " as pack)
+    print_int(dokulme)
+    print_nl()
+    yaz4("  Do" as pack, "lma " as pack, "   :" as pack, " " as pack)
+    print_int(dolma)
+    print_nl()
+    yaz4("  Sp" as pack, "ill/" as pack, "Op :" as pack, " " as pack)
+    yuzde_bas(binde(dokulme, komut))
+[: end :]
+
+-- ===========================================================================
+-- D. Testler
+-- ===========================================================================
+
+-- Sayaclar is yukunden hemen once sifirlanir; SAYAC_KOMUT en sona birakilir
+-- ki digerlerinin sifirlanmasi olculen komut sayisina girmesin.
+flow test_fib() =>
+    yaz4("[1/2" as pack, "] Sp" as pack, "ill-" as pack, "Heav" as pack)
+    yaz4("y: f" as pack, "ib(1" as pack, "8)" as pack, "" as pack)
+    print_nl()
+
+    @io[0xFE0A] <~ 0
+    @io[0xFE0B] <~ 0
+    @io[0xFE09] <~ 0
+    fib(18) ~> (cell sonuc)
+    @io[0xFE09] ~> cell komut
+    @io[0xFE0A] ~> cell dokulme
+    @io[0xFE0B] ~> cell dolma
+
+    yaz4("  So" as pack, "nuc " as pack, "   :" as pack, " " as pack)
+    print_int(sonuc)
+    print_nl()
+    olcum_bas(komut, dokulme, dolma)
+[: end :]
+
+flow test_collatz() =>
+    yaz4("[2/2" as pack, "] In" as pack, "-Win" as pack, "dow:" as pack)
+    yaz4(" col" as pack, "latz" as pack, "(1.." as pack, "500)" as pack)
+    print_nl()
+
+    @io[0xFE0A] <~ 0
+    @io[0xFE0B] <~ 0
+    @io[0xFE09] <~ 0
+    collatz_en_uzun() ~> (cell en)
+    @io[0xFE09] ~> cell komut
+    @io[0xFE0A] ~> cell dokulme
+    @io[0xFE0B] ~> cell dolma
+
+    yaz4("  En" as pack, " Uzu" as pack, "n  :" as pack, " " as pack)
+    print_int(en)
+    yaz4(" adi" as pack, "m" as pack, "" as pack, "" as pack)
+    print_nl()
+    olcum_bas(komut, dokulme, dolma)
+[: end :]
+
+-- ===========================================================================
+-- E. Giris
+-- ===========================================================================
+
+entry main =>
+    cizgi()
+    yaz4("   C" as pack, "EKY " as pack, "31-B" as pack, "IT B" as pack)
+    yaz4("ENCH" as pack, "MARK" as pack, " SUI" as pack, "TE" as pack)
+    print_nl()
+    cizgi()
+
+    test_fib()
+    print_nl()
+    test_collatz()
+
+    cizgi()
+    -- Program CIKIS yazmacina yazmaz: yazsaydi altprogram kipinde makineyi
+    -- durdurup kabuga donemezdi. Bagimsiz kipte govde dusunce DUR calisir ve
+    -- emulator zaten 0 ile sonlanir; satir bu durumu bildirir.
+    yaz4("BENC" as pack, "HMAR" as pack, "K TA" as pack, "MAML" as pack)
+    yaz4("ANDI" as pack, " (CI" as pack, "KIS:" as pack, " 0)" as pack)
+    print_nl()
+[: end :]

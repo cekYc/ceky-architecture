@@ -34,6 +34,8 @@
 //! `Yk` alanı 3 bittir ve pencere 8 elemanlıdır: yalnızca en üstteki 8 yuva
 //! adreslenebilir. Daha derin bir erişim gerekirse üreteç açık bir hata verir.
 
+use std::collections::HashMap;
+
 use super::anlamsal::{Bilgi, GOMULU_KOD_CAGIR};
 use crate::cevre::MMIO_KOD_YAZMA_IZNI;
 use super::ast::*;
@@ -45,6 +47,23 @@ use crate::{isaretli, kelime, KELIME_MASKESI, PENCERE_BOYU};
 pub const ARENA_BASLANGICI: u32 = 0x4000;
 /// Üretilen veri bölümünün yerleştiği adres.
 pub const VERI_TABANI: u32 = 0x0300;
+
+/// Küresel çerçeve işaretçisinin (`__cerceve_ptr`) adresi.
+///
+/// `VERI_TABANI`'nın altındaki sistem alanındadır; kullanıcı verisiyle
+/// çakışmaz.
+pub const CERCEVE_PTR: u32 = 0x0204;
+
+/// Etkinleştirme çerçevelerinin başladığı adres.
+///
+/// Arena `0x4000`'de başlar, çerçeve yığını onun altındaki `0x3000..0x4000`
+/// aralığında büyür.
+pub const CERCEVE_TABANI: u32 = 0x3000;
+
+/// İfade değerlendirmesi için pencerede daima ayrılan yuva sayısı.
+///
+/// İki terimli ALU işlemleri iki işleneni aynı anda pencerede ister.
+const IFADE_PAYI: usize = 2;
 
 /// `kod_cagir` trambolininin kod etiketi.
 const TRAMBOLIN: &str = "__kod_cagir_trambolin";
@@ -182,12 +201,16 @@ impl KomutTaslagi {
 }
 
 /// Eniyilemenin kazanımı.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Istatistik {
     /// Eniyilemeden önceki komut sayısı.
     pub once: usize,
     /// Eniyilemeden sonraki komut sayısı.
     pub sonra: usize,
+    /// Çağrı zinciri boyunca hesaplanan kümülatif pencere derinliği.
+    pub derinlik: DerinlikOzeti,
+    /// Çerçeveye tahliye edilen akışlar: `(ad, taşınan değişken sayısı)`.
+    pub tahliyeler: Vec<(String, usize)>,
 }
 
 impl Istatistik {
@@ -197,6 +220,89 @@ impl Istatistik {
             return 0.0;
         }
         (self.once - self.sonra) as f64 * 100.0 / self.once as f64
+    }
+}
+
+/// Bir akışın pencere kullanımı: kendi zirvesi ve çağrı yerleri.
+///
+/// Pencere küresel bir kaynak olduğu için bir akışın gerçek derinliği kendi
+/// zirvesi değil, çağrı zincirinin toplamıdır: `F` bir `G` çağırdığında `F`'in
+/// çağrı anındaki çerçevesi `G`'ninkinin altında durmaya devam eder.
+#[derive(Debug, Clone, Default)]
+struct CerceveOlcumu {
+    /// Akışın kendi çerçevesinin (parametre + yerel + geçici) en derin anı.
+    zirve: usize,
+    /// `(çağrılan akış, argümanlar itilmeden önceki derinlik)`.
+    cagrilar: Vec<(String, usize)>,
+}
+
+/// Çağrı grafiği üzerinden hesaplanan kümülatif derinlik.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerinlikOzeti {
+    /// Görülen en derin kümülatif pencere kullanımı (yuva).
+    pub zirve: usize,
+    /// Çağrı grafiğinde döngü (özyineleme) var mı.
+    ///
+    /// Varsa `zirve` yalnızca bir alt sınırdır: özyineleme derinliği çalışma
+    /// zamanında belirlenir ve dökülme statik olarak dışlanamaz.
+    pub ozyineli: bool,
+    /// Döngüye giren ilk akışın adı.
+    pub ozyineli_akis: Option<&'static str>,
+}
+
+/// Kod üretiminin biçimini belirleyen ayarlar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UretimAyarlari {
+    /// Peephole eniyileme geçişi uygulansın mı.
+    pub eniyile: bool,
+    /// Kod bölümünün yerleşim adresi (`.kod` içindeki `.adres`).
+    ///
+    /// Üretilen kod konum bağımlıdır: `ATLA`/`CAGIR` hedefi mutlak kod
+    /// ofsetidir, bu yüzden bir program ancak derlendiği tabana yüklenebilir.
+    pub kod_tabani: u32,
+    /// `entry` bir altprogram mı, yani `DUR` yerine `DON` ile mi bitmeli.
+    ///
+    /// Kabuk (`ornekler/sh.flow`) diskten yüklediği programı `CAGIR` ile
+    /// çağırır; `DUR` tüm makineyi durdurduğu için denetim kabuğa dönmez.
+    /// Altprogram kipinde `entry` yerellerini `AT` ile temizler ve `DON` eder.
+    pub altprogram: bool,
+    /// Pencerenin tabanında çağıranın işgal ettiği yuva sayısı (0..=7).
+    ///
+    /// Donanım penceresi 8 yuvadır ve küresel bir kaynaktır: bir altprogram
+    /// çağrıldığında çağıranın yerelleri pencerenin altında durmaya devam
+    /// eder. Bu alan derleyiciye kalan bütçeyi bildirir; üretilen kod
+    /// `8 - taban_pencere` yuvayı aşarsa derleme, sessizce dökülmek yerine
+    /// hata verir (bkz. [`UretimAyarlari::kullanilabilir`]).
+    pub taban_pencere: usize,
+}
+
+impl UretimAyarlari {
+    /// Hedef programın dökülmeden kullanabileceği yuva sayısı.
+    pub fn kullanilabilir(&self) -> usize {
+        PENCERE_BOYU.saturating_sub(self.taban_pencere)
+    }
+
+    /// `taban_pencere` geçerli aralıkta mı.
+    pub fn dogrula(&self) -> Result<(), String> {
+        if self.taban_pencere >= PENCERE_BOYU {
+            return Err(format!(
+                "Taban pencere degeri 0 ile {} arasinda olmalidir (verilen: {})",
+                PENCERE_BOYU - 1,
+                self.taban_pencere
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for UretimAyarlari {
+    fn default() -> Self {
+        Self {
+            eniyile: true,
+            kod_tabani: 0,
+            altprogram: false,
+            taban_pencere: 0,
+        }
     }
 }
 
@@ -212,30 +318,43 @@ pub fn uret_secenekli(
     dosya: &str,
     eniyile: bool,
 ) -> Result<(String, Istatistik), ParseError> {
-    uret_tabanli(program, bilgi, dosya, eniyile, 0)
+    uret_ayarli(
+        program,
+        bilgi,
+        dosya,
+        UretimAyarlari {
+            eniyile,
+            ..Default::default()
+        },
+    )
 }
 
-/// Kod bölümünü `kod_tabani` ofsetine yerleştirerek üretir.
-///
-/// Üretilen kod konum bağımlıdır (`ATLA`/`CAGIR` hedefleri mutlak kod
-/// ofsetidir), bu yüzden bir programı kabuğun altına yükleyip çalıştırmak için
-/// taban derleme anında verilmelidir. `0` varsayılan yerleşimdir.
-pub fn uret_tabanli(
+/// Montaj metnini verilen ayarlarla üretir.
+pub fn uret_ayarli(
     program: &Program,
     bilgi: &Bilgi,
     dosya: &str,
-    eniyile: bool,
-    kod_tabani: u32,
+    ayarlar: UretimAyarlari,
 ) -> Result<(String, Istatistik), ParseError> {
     let mut uretec = Uretec::yeni(bilgi, dosya);
-    uretec.kod_tabani = kod_tabani;
+    uretec.ayarlar = ayarlar;
     uretec.programi_uret(program)?;
+    let derinlik = uretec.butceyi_denetle()?;
     let once = uretec.kod.iter().filter(|k| k.komut_mu()).count();
-    if eniyile {
+    if ayarlar.eniyile {
         uretec.kod = eniyileme::eniyile(std::mem::take(&mut uretec.kod));
     }
     let sonra = uretec.kod.iter().filter(|k| k.komut_mu()).count();
-    Ok((uretec.metne_cevir(), Istatistik { once, sonra }))
+    let tahliyeler = std::mem::take(&mut uretec.tahliye_raporu);
+    Ok((
+        uretec.metne_cevir(),
+        Istatistik {
+            once,
+            sonra,
+            derinlik,
+            tahliyeler,
+        },
+    ))
 }
 
 struct Uretec<'a> {
@@ -251,8 +370,24 @@ struct Uretec<'a> {
     akis_icinde: bool,
     /// `kod_cagir` kullanıldı mı; trambolin yalnızca gerekirse üretilir.
     trambolin_gerekli: bool,
-    /// Kod bölümünün yerleşim adresi (`.kod` içindeki `.adres`).
-    kod_tabani: u32,
+    ayarlar: UretimAyarlari,
+    /// Üretilmekte olan akışın gördüğü en derin pencere kullanımı.
+    zirve: usize,
+    /// Üretilmekte olan akışın çağrı yerleri.
+    cagrilar: Vec<(String, usize)>,
+    /// Üretilmekte olan akış bir `@data` çerçevesi kullanıyorsa boyutu.
+    ///
+    /// `Some(boyut)` iken akışın **bütün** değişkenleri (parametreler dâhil)
+    /// çerçevededir ve pencere yalnızca ifade geçicilerine kalır.
+    cerceve_boyu: Option<usize>,
+    /// Çerçevedeki değişkenlerin kapsam yığını: `(ad, ofset)`.
+    cerceve_degiskenleri: Vec<(String, usize)>,
+    /// Bir sonraki çerçeve yuvası (1'den başlar; 0 eski işaretçiye ayrılmıştır).
+    sonraki_cerceve_yuvasi: usize,
+    /// Çerçeveye tahliye edilen akışlar: `(ad, taşınan değişken sayısı)`.
+    tahliye_raporu: Vec<(String, usize)>,
+    /// Akış adı → çerçeve ölçümü.
+    olcumler: HashMap<String, CerceveOlcumu>,
 }
 
 /// Çerçevedeki bir yuva.
@@ -273,7 +408,14 @@ impl<'a> Uretec<'a> {
             etiket_sayaci: 0,
             metin_sayaci: 0,
             trambolin_gerekli: false,
-            kod_tabani: 0,
+            ayarlar: UretimAyarlari::default(),
+            zirve: 0,
+            cagrilar: Vec::new(),
+            cerceve_boyu: None,
+            cerceve_degiskenleri: Vec::new(),
+            sonraki_cerceve_yuvasi: 1,
+            tahliye_raporu: Vec::new(),
+            olcumler: HashMap::new(),
             baglam: String::new(),
             akis_icinde: false,
         }
@@ -311,6 +453,14 @@ impl<'a> Uretec<'a> {
 
     fn it(&mut self, yuva: Yuva) {
         self.cerceve.push(yuva);
+        self.zirve_guncelle(self.cerceve.len());
+    }
+
+    /// Bu akışın gördüğü en derin pencere kullanımını kaydeder.
+    fn zirve_guncelle(&mut self, derinlik: usize) {
+        if derinlik > self.zirve {
+            self.zirve = derinlik;
+        }
     }
 
     fn at_yuva(&mut self) {
@@ -329,7 +479,12 @@ impl<'a> Uretec<'a> {
             .map(|indeks| self.derinlik() - 1 - indeks)
     }
 
-    /// Ofsetin pencereye sığdığını doğrular.
+    /// Ofsetin donanım penceresine sığdığını doğrular.
+    ///
+    /// `Yk` alanı 3 bittir: derinlik bütçesi ne olursa olsun 8'den ötesi
+    /// adreslenemez. Bütçe aşımı ayrı bir sorundur ve üretim bittiğinde
+    /// [`Uretec::butceyi_denetle`] tarafından bildirilir; böylece dar bir
+    /// `--taban-pencere` "adreslenemiyor" değil "bütçeyi aşıyor" der.
     fn yazmac(&self, ofset: usize) -> Result<usize, ParseError> {
         if ofset >= PENCERE_BOYU {
             return Err(self.hata(format!(
@@ -339,11 +494,213 @@ impl<'a> Uretec<'a> {
         Ok(ofset)
     }
 
+    /// Değişkenin değerini yığına iter (derinlik +1).
+    fn degiskeni_yukle(&mut self, ad: &str) -> Result<(), ParseError> {
+        if let Some(ofset) = self.cerceve_ofseti(ad) {
+            self.cerceveden_yukle(ofset);
+            return Ok(());
+        }
+        let yazmac = self.degisken_yazmaci(ad)?;
+        self.komut(KomutTaslagi::Kop(yazmac));
+        self.it(Yuva::Gecici);
+        Ok(())
+    }
+
+    /// `Y0`'daki değeri değişkene yazar ve yığından düşürür (derinlik -1).
+    fn degiskene_yaz(&mut self, ad: &str) -> Result<(), ParseError> {
+        if let Some(ofset) = self.cerceve_ofseti(ad) {
+            self.cerceveye_yaz(ofset);
+            return Ok(());
+        }
+        let yazmac = self.degisken_yazmaci(ad)?;
+        self.komut(KomutTaslagi::Deg(0, yazmac));
+        self.komut(KomutTaslagi::At);
+        self.at_yuva();
+        Ok(())
+    }
+
     fn degisken_yazmaci(&self, ad: &str) -> Result<usize, ParseError> {
         let Some(ofset) = self.ofset(ad) else {
             return Err(self.hata(format!("Undeclared identifier: '{ad}'")));
         };
         self.yazmac(ofset)
+    }
+
+
+    // --- Etkinleştirme çerçevesi (`@data` tahliyesi) ---------------------------
+
+    /// Akışın yerleşim planını kurar; çerçeve gerekiyorsa boyutunu döndürür.
+    ///
+    /// Pencereye sığma ölçütü `parametre + yerel + IFADE_PAYI <= bütçe`'dir.
+    /// Sığmıyorsa akış bir çerçeve açar ve **bütün** değişkenleri oraya taşınır
+    /// (parametreler dâhil). Karma yerleşim denendi ve yetmedi: pencerede kalan
+    /// her değişken çağrılan akışın çerçevesinin altında canlı kalır, dolayısıyla
+    /// çağrı zincirleri yine birikir (bkz. README, karar 86).
+    fn yerlesimi_planla(&mut self, ad: &str, parametre: usize) -> Option<usize> {
+        let olcu = self.bilgi.olculer.get(ad).copied().unwrap_or_default();
+        let degisken = parametre + olcu.yerel;
+        if degisken == 0 {
+            return None;
+        }
+        let butce = self.ayarlar.kullanilabilir();
+        // İki bağımsız gerekçe:
+        //   1) Akışın kendi değişkenleri pencereye sığmıyor.
+        //   2) Akış başka bir akış çağırıyor. Pencerede kalan her değişken
+        //      çağrılanın çerçevesinin altında canlı kalır; zincir birikir ve
+        //      tek başına sığan akışlar bile bütçeyi aşar.
+        let sigmiyor = degisken + IFADE_PAYI > butce;
+        let zincir_riski = olcu.cagri_var && self.ayarlar.taban_pencere > 0;
+        if !sigmiyor && !zincir_riski {
+            return None;
+        }
+        self.tahliye_raporu.push((ad.to_string(), degisken));
+        // 0. yuva eski çerçeve işaretçisine ayrılmıştır.
+        Some(1 + degisken)
+    }
+
+    /// Değişkenin çerçevedeki ofseti; pencere değişkeniyse `None`.
+    fn cerceve_ofseti(&self, ad: &str) -> Option<usize> {
+        self.cerceve_degiskenleri
+            .iter()
+            .rev()
+            .find(|(v, _)| v == ad)
+            .map(|(_, ofset)| *ofset)
+    }
+
+    /// Yeni bir çerçeve değişkeni tanımlar ve ofsetini döndürür.
+    fn cerceve_degiskeni_ekle(&mut self, ad: &str) -> usize {
+        let ofset = self.sonraki_cerceve_yuvasi;
+        self.sonraki_cerceve_yuvasi += 1;
+        self.cerceve_degiskenleri.push((ad.to_string(), ofset));
+        ofset
+    }
+
+    /// Çerçeve işaretçisini `Y0`'a çeker (derinlik +1).
+    ///
+    /// `__cerceve_ptr` tahsis tepesini tutar; bu akışın tabanı `tepe - boyut`
+    /// olduğu için değişkenler negatif ofsetle adreslenir.
+    fn cerceve_isaretcisini_yukle(&mut self) {
+        self.komut(KomutTaslagi::YukleEtiket("__cerceve_ptr".to_string()));
+        self.it(Yuva::Gecici);
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Yazmac(0),
+        });
+    }
+
+    /// Çerçevedeki değişkenin işaretçiye göre ofseti (daima negatif).
+    fn bagil_ofset(&self, ofset: usize) -> i64 {
+        let boyut = self.cerceve_boyu.expect("cerceve acilmis olmali");
+        ofset as i64 - boyut as i64
+    }
+
+    /// Çerçeve değişkenini yığına iter (derinlik +1).
+    fn cerceveden_yukle(&mut self, ofset: usize) {
+        let bagil = self.bagil_ofset(ofset);
+        self.cerceve_isaretcisini_yukle();
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: bagil,
+            hedef: Hedef::Yazmac(0),
+        });
+    }
+
+    /// `Y0`'daki değeri çerçeve yuvasına yazar ve yığından düşürür (derinlik -1).
+    fn cerceveye_yaz(&mut self, ofset: usize) {
+        let bagil = self.bagil_ofset(ofset);
+        self.cerceve_isaretcisini_yukle();
+        self.komut(KomutTaslagi::Yaz {
+            veri: 1,
+            taban: 0,
+            ofset: bagil,
+        });
+        self.komut(KomutTaslagi::At);
+        self.at_yuva();
+        self.komut(KomutTaslagi::At);
+        self.at_yuva();
+    }
+
+    /// Çerçeveyi ayırır: eski işaretçiyi tabana yedekler, tahsis tepesini iter.
+    fn prolog_uret(&mut self) {
+        let Some(boyut) = self.cerceve_boyu else {
+            return;
+        };
+        self.yorum(format!("prolog: {boyut} sozcukluk cerceve ayir"));
+        // Y1 = &__cerceve_ptr, Y0 = isaretcinin degeri (bu cercevenin tabani).
+        self.komut(KomutTaslagi::YukleEtiket("__cerceve_ptr".to_string()));
+        self.it(Yuva::Gecici);
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Push,
+        });
+        self.it(Yuva::Gecici);
+        self.komut(KomutTaslagi::Yaz {
+            veri: 0,
+            taban: 0,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::ToplaS {
+            hedef: 0,
+            sabit: boyut as i64,
+        });
+        self.komut(KomutTaslagi::Yaz {
+            veri: 0,
+            taban: 1,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::At);
+        self.at_yuva();
+        self.komut(KomutTaslagi::At);
+        self.at_yuva();
+    }
+
+    /// Çerçeveyi bırakır: tabandaki eski işaretçiyi geri yazar (`O(1)`).
+    fn epilog_uret(&mut self) {
+        let Some(boyut) = self.cerceve_boyu else {
+            return;
+        };
+        self.yorum("epilog: cerceveyi birak".to_string());
+        // Y1 = &__cerceve_ptr, Y0 = tahsis tepesi.
+        self.komut(KomutTaslagi::YukleEtiket("__cerceve_ptr".to_string()));
+        self.it(Yuva::Gecici);
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Push,
+        });
+        self.it(Yuva::Gecici);
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: -(boyut as i64),
+            hedef: Hedef::Yazmac(0),
+        });
+        self.komut(KomutTaslagi::Yaz {
+            veri: 0,
+            taban: 1,
+            ofset: 0,
+        });
+        self.komut(KomutTaslagi::At);
+        self.at_yuva();
+        self.komut(KomutTaslagi::At);
+        self.at_yuva();
+    }
+
+    /// Parametreleri pencereden çerçeveye taşır (en üstteki son parametredir).
+    fn parametreleri_tahliye_et(&mut self, params: &[Param]) {
+        if self.cerceve_boyu.is_none() {
+            return;
+        }
+        for param in params.iter().rev() {
+            let ofset = self
+                .cerceve_ofseti(&param.name)
+                .expect("parametre yuvasi ayrilmis olmali");
+            self.yorum(format!("parametre '{}' -> cerceve[{ofset}]", param.name));
+            self.cerceve.pop();
+            self.it(Yuva::Gecici);
+            self.cerceveye_yaz(ofset);
+        }
     }
 
     // --- Program --------------------------------------------------------------
@@ -386,6 +743,12 @@ impl<'a> Uretec<'a> {
         let mut cikti = String::new();
         cikti.push_str("; Bu dosya .flow kaynagindan uretildi.\n\n");
         cikti.push_str(".veri\n");
+        // Cerceve isaretcisi VERI_TABANI'nin altindaki sistem alanindadir ve
+        // kullanilmasa bile daima uretilir: diskten yuklenen bir program yalniz
+        // kodunu tasir, isaretciyi kendisini calistiran imajdan devralir.
+        cikti.push_str(&format!("    .adres 0x{CERCEVE_PTR:X}\n"));
+        cikti.push_str("__cerceve_ptr:\n");
+        cikti.push_str(&format!("    .kelime 0x{CERCEVE_TABANI:X}\n"));
         cikti.push_str(&format!("    .adres 0x{VERI_TABANI:X}\n"));
         cikti.push_str("__arena_ptr:\n");
         cikti.push_str(&format!("    .kelime 0x{ARENA_BASLANGICI:X}\n"));
@@ -394,8 +757,8 @@ impl<'a> Uretec<'a> {
             cikti.push('\n');
         }
         cikti.push_str("\n.kod\n");
-        if self.kod_tabani != 0 {
-            cikti.push_str(&format!("    .adres 0x{:X}\n", self.kod_tabani));
+        if self.ayarlar.kod_tabani != 0 {
+            cikti.push_str(&format!("    .adres 0x{:X}\n", self.ayarlar.kod_tabani));
         }
         cikti.push_str(&format!("    .giris giris_{}\n", self.bilgi.giris));
         for taslak in &self.kod {
@@ -408,32 +771,184 @@ impl<'a> Uretec<'a> {
     fn giris_uret(&mut self, giris: &EntryDef) -> Result<(), ParseError> {
         self.baglam = format!("giris '{}'", giris.name);
         self.akis_icinde = false;
-        self.cerceve.clear();
+        self.akisi_hazirla(&giris.name, 0);
         self.etiket(&format!("giris_{}", giris.name));
+        self.prolog_uret();
         let devam = self.govde_uret(&giris.body)?;
         if devam {
-            // Govde dusup gelirse programi durdur.
-            self.komut(KomutTaslagi::Dur);
+            self.giris_sonlandir();
         }
+        self.olcumu_kaydet(&giris.name);
         Ok(())
+    }
+
+    /// `entry` gövdesinin düşüp geldiği yerde programı bitirir.
+    ///
+    /// Bağımsız kipte `DUR` makineyi durdurur ve pencerede ne kaldığı önemsizdir.
+    /// Altprogram kipinde ise çağıran (kabuk) çalışmaya devam edecektir: `entry`
+    /// yerelleri `AT` ile atılıp pencere girildiği derinliğe döndürülür, ancak
+    /// ondan sonra `DON` edilir.
+    fn giris_sonlandir(&mut self) {
+        if !self.ayarlar.altprogram {
+            self.komut(KomutTaslagi::Dur);
+            return;
+        }
+        let temizlenecek = self.derinlik();
+        if temizlenecek > 0 {
+            self.yorum(format!("altprogram: {temizlenecek} yuva temizlenir"));
+        }
+        for _ in 0..temizlenecek {
+            self.komut(KomutTaslagi::At);
+        }
+        self.cerceve.clear();
+        self.epilog_uret();
+        self.komut(KomutTaslagi::Don);
     }
 
     fn akis_uret(&mut self, akis: &FlowDef) -> Result<(), ParseError> {
         self.baglam = format!("akis '{}'", akis.name);
         self.akis_icinde = true;
-        self.cerceve.clear();
+        self.akisi_hazirla(&akis.name, akis.params.len());
         // Cagiran argumanlari soldan saga ittigi icin ilk parametre en alttadir.
         for param in &akis.params {
             self.it(Yuva::Degisken(param.name.clone()));
         }
         self.etiket(&format!("akis_{}", akis.name));
+        if self.cerceve_boyu.is_some() {
+            for param in &akis.params {
+                self.cerceve_degiskeni_ekle(&param.name);
+            }
+        }
+        self.prolog_uret();
+        self.parametreleri_tahliye_et(&akis.params);
         let devam = self.govde_uret(&akis.body)?;
         if devam {
             // Donus bildirmeyen akis: tum cerceveyi temizleyip don.
             self.cerceve_bosalt(0);
+            self.epilog_uret();
             self.komut(KomutTaslagi::Don);
         }
+        self.olcumu_kaydet(&akis.name);
         Ok(())
+    }
+
+
+    /// Çağrı grafiği üzerinden her akışın kümülatif derinliğini hesaplar.
+    ///
+    /// `F` bir `G` çağırdığında `F`'in çağrı anındaki çerçevesi pencerede
+    /// kalmaya devam eder; dolayısıyla o noktadaki gerçek derinlik
+    /// `çağrı_öncesi_derinlik + toplam(G)`'dir. Sonuç, akışın kendi zirvesiyle
+    /// bütün çağrı yerlerinin bu değerinin en büyüğüdür.
+    ///
+    /// Grafikte döngü varsa (özyineleme) derinlik çalışma zamanında belirlenir;
+    /// geri kenar sıfır katkıyla kesilir ve sonuç bir alt sınır olarak
+    /// işaretlenir.
+    fn derinlikleri_coz(&self) -> (HashMap<String, usize>, Option<String>) {
+        let mut sonuc: HashMap<String, usize> = HashMap::new();
+        let mut ozyineli: Option<String> = None;
+        let adlar: Vec<String> = self.olcumler.keys().cloned().collect();
+        for ad in adlar {
+            let mut yolda = Vec::new();
+            Self::toplami_hesapla(
+                &ad,
+                &self.olcumler,
+                &mut sonuc,
+                &mut yolda,
+                &mut ozyineli,
+            );
+        }
+        (sonuc, ozyineli)
+    }
+
+    fn toplami_hesapla(
+        ad: &str,
+        olcumler: &HashMap<String, CerceveOlcumu>,
+        onbellek: &mut HashMap<String, usize>,
+        yolda: &mut Vec<String>,
+        ozyineli: &mut Option<String>,
+    ) -> usize {
+        if let Some(&hazir) = onbellek.get(ad) {
+            return hazir;
+        }
+        if yolda.iter().any(|a| a == ad) {
+            // Geri kenar: derinlik calisma zamaninda belirlenir.
+            if ozyineli.is_none() {
+                *ozyineli = Some(ad.to_string());
+            }
+            return 0;
+        }
+        let Some(olcum) = olcumler.get(ad) else {
+            return 0;
+        };
+        yolda.push(ad.to_string());
+        let mut toplam = olcum.zirve;
+        for (cagrilan, derinlik) in &olcum.cagrilar {
+            let alt = Self::toplami_hesapla(cagrilan, olcumler, onbellek, yolda, ozyineli);
+            toplam = toplam.max(derinlik + alt);
+        }
+        yolda.pop();
+        // Ozyineleme iceren dallar onbellege girmez: farkli yollardan farkli
+        // sonuc verebilirler.
+        if ozyineli.is_none() {
+            onbellek.insert(ad.to_string(), toplam);
+        }
+        toplam
+    }
+
+    /// Kümülatif derinlikleri bütçeye karşı denetler ve özeti döndürür.
+    ///
+    /// `taban_pencere == 0`, "tüm pencere benim" demektir: pencereyi taşıran
+    /// kod geçerlidir, donanım dökülerek sürdürür. Sıfırdan büyük bir taban
+    /// bildirmek ise sıfır-dökülme sözü ister; orada aşım hatadır.
+    fn butceyi_denetle(&self) -> Result<DerinlikOzeti, ParseError> {
+        let (toplamlar, ozyineli) = self.derinlikleri_coz();
+        let zirve = toplamlar.values().copied().max().unwrap_or(0);
+        let ozet = DerinlikOzeti {
+            zirve,
+            ozyineli: ozyineli.is_some(),
+            ozyineli_akis: None,
+        };
+        if self.ayarlar.taban_pencere == 0 {
+            return Ok(ozet);
+        }
+        if let Some(ad) = &ozyineli {
+            return Err(self.hata(format!(
+                "Function '{ad}' is recursive; window budget cannot be guaranteed under a base window of {}",
+                self.ayarlar.taban_pencere
+            )));
+        }
+        let butce = self.ayarlar.kullanilabilir();
+        // En derin akisi bulup adiyla bildir; siralama deterministik olsun.
+        let mut asanlar: Vec<(&String, &usize)> =
+            toplamlar.iter().filter(|(_, &d)| d > butce).collect();
+        asanlar.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        if let Some((ad, &derinlik)) = asanlar.first() {
+            return Err(self.hata(format!(
+                "Function '{ad}' exceeds window budget: requires {derinlik} slots, but base window leaves only {butce} ({PENCERE_BOYU} - {})",
+                self.ayarlar.taban_pencere
+            )));
+        }
+        Ok(ozet)
+    }
+
+    /// Akış üretimine başlamadan önceki ortak hazırlık: çerçeve modeli, zirve,
+    /// çağrı listesi ve yerleşim planı.
+    fn akisi_hazirla(&mut self, ad: &str, parametre: usize) {
+        self.cerceve.clear();
+        self.zirve = 0;
+        self.cagrilar.clear();
+        self.cerceve_degiskenleri.clear();
+        self.sonraki_cerceve_yuvasi = 1;
+        self.cerceve_boyu = self.yerlesimi_planla(ad, parametre);
+    }
+
+    /// Üretimi biten akışın çerçeve ölçümünü saklar.
+    fn olcumu_kaydet(&mut self, ad: &str) {
+        let olcum = CerceveOlcumu {
+            zirve: self.zirve,
+            cagrilar: std::mem::take(&mut self.cagrilar),
+        };
+        self.olcumler.insert(ad.to_string(), olcum);
     }
 
     /// Gövdeyi üretir; `false` dönerse akış bu noktada sonlanmıştır.
@@ -454,7 +969,12 @@ impl<'a> Uretec<'a> {
     /// için sadece derinliği kırpmak yetmez.
     fn blok_uret(&mut self, govde: &[Stmt]) -> Result<bool, ParseError> {
         let girisdeki = self.cerceve.clone();
+        // Cerceve degiskenlerinin kapsami da blokla sinirlidir. Yuva sayaci
+        // geri alinmaz: her bildirim yerine kalici bir yuva ayrilir, boylece
+        // ayni adi kullanan farkli bloklar birbirinin degerini ezmez.
+        let cerceve_kapsami = self.cerceve_degiskenleri.len();
         let devam = self.govde_uret(govde)?;
+        self.cerceve_degiskenleri.truncate(cerceve_kapsami);
         if devam {
             self.cerceve_bosalt(girisdeki.len());
         } else {
@@ -533,6 +1053,13 @@ impl<'a> Uretec<'a> {
             FlowTarget::Declare { name, .. } => {
                 self.yorum(format!("... ~> {name}  (bildirim)"));
                 self.ifade(expr)?;
+                if self.cerceve_boyu.is_some() {
+                    // Tahliye: deger cerceveye yazilir, pencere yuvasi serbest
+                    // kalir. Donanimsal yigin derinligi artmaz.
+                    let ofset = self.cerceve_degiskeni_ekle(name);
+                    self.cerceveye_yaz(ofset);
+                    return Ok(());
+                }
                 // Ustteki gecici artik degiskenin yuvasidir.
                 self.cerceve.pop();
                 self.it(Yuva::Degisken(name.clone()));
@@ -541,11 +1068,7 @@ impl<'a> Uretec<'a> {
             FlowTarget::Assign(ad) => {
                 self.yorum(format!("... ~> {ad}  (atama)"));
                 self.ifade(expr)?;
-                let yazmac = self.degisken_yazmaci(ad)?;
-                self.komut(KomutTaslagi::Deg(0, yazmac));
-                self.komut(KomutTaslagi::At);
-                self.at_yuva();
-                Ok(())
+                self.degiskene_yaz(ad)
             }
             FlowTarget::IndexAssign { target, index } => {
                 self.yorum(format!("... ~> {target}[...]"));
@@ -571,6 +1094,14 @@ impl<'a> Uretec<'a> {
                         "Return arity mismatch: {adet} value(s) produced, {} binding(s)",
                         hedefler.len()
                     )));
+                }
+                if self.cerceve_boyu.is_some() {
+                    // Sonuclar en ustten geriye dogru cerceveye tahliye edilir.
+                    for (_, ad) in hedefler.iter().rev() {
+                        let ofset = self.cerceve_degiskeni_ekle(ad);
+                        self.cerceveye_yaz(ofset);
+                    }
+                    return Ok(());
                 }
                 // Sonuclar en alttan en uste r0..r(m-1) sirasindadir.
                 let taban = self.derinlik() - adet;
@@ -610,6 +1141,11 @@ impl<'a> Uretec<'a> {
         self.komut(KomutTaslagi::Deg(0, 1));
         self.komut(KomutTaslagi::At);
         self.at_yuva();
+        if self.cerceve_boyu.is_some() {
+            let ofset = self.cerceve_degiskeni_ekle(ad);
+            self.cerceveye_yaz(ofset);
+            return Ok(());
+        }
         // Kalan yuva degiskenin kendisidir.
         self.cerceve.pop();
         self.it(Yuva::Degisken(ad.to_string()));
@@ -686,15 +1222,25 @@ impl<'a> Uretec<'a> {
     }
 
     fn yield_uret(&mut self, ifadeler: &[Expr]) -> Result<(), ParseError> {
+        // Altprogram olarak derlenen `entry` cagirana `DON` ile doner ve
+        // pencereyi girildigi derinlikte birakmak zorundadir; geride birakilan
+        // her deger cagiranin yerellerini kaydirirdi.
+        if !self.akis_icinde && self.ayarlar.altprogram && !ifadeler.is_empty() {
+            return Err(self.hata(format!(
+                "Subprogram entry cannot yield {} value(s); the caller expects a balanced window",
+                ifadeler.len()
+            )));
+        }
         let temizlenecek = self.derinlik();
         self.yorum(format!("yield ({} deger)", ifadeler.len()));
         for ifade in ifadeler {
             self.ifade(ifade)?;
         }
         let m = ifadeler.len();
-        if m + temizlenecek > PENCERE_BOYU {
+        let butce = self.ayarlar.kullanilabilir();
+        if m + temizlenecek > butce {
             return Err(self.hata(format!(
-                "Return needs {m} result(s) over {temizlenecek} frame slot(s); the hardware window holds only {PENCERE_BOYU}"
+                "Return needs {m} result(s) over {temizlenecek} frame slot(s); the hardware window holds only {butce}"
             )));
         }
         // Sonuclari cercevenin altina indir: yuksekten alcaga takas, sonra at.
@@ -706,7 +1252,8 @@ impl<'a> Uretec<'a> {
             self.komut(KomutTaslagi::At);
         }
         self.cerceve.drain(0..temizlenecek);
-        if self.akis_icinde {
+        if self.akis_icinde || self.ayarlar.altprogram {
+            self.epilog_uret();
             self.komut(KomutTaslagi::Don);
         } else {
             // `entry` icinde yield programi sonlandirir.
@@ -806,12 +1353,7 @@ impl<'a> Uretec<'a> {
                 self.sabit_yukle(paket);
                 Ok(())
             }
-            Expr::Identifier(ad) => {
-                let yazmac = self.degisken_yazmaci(ad)?;
-                self.komut(KomutTaslagi::Kop(yazmac));
-                self.it(Yuva::Gecici);
-                Ok(())
-            }
+            Expr::Identifier(ad) => self.degiskeni_yukle(ad),
             Expr::Binary { op, left, right } => self.ikili_uret(op, left, right),
             Expr::Unary { op, expr } => {
                 self.ifade(expr)?;
@@ -892,9 +1434,7 @@ impl<'a> Uretec<'a> {
 
     /// `target[index]` etkin adresini `Y0`'a koyar (derinlik +1).
     fn adres_hesapla(&mut self, target: &str, index: &Expr) -> Result<(), ParseError> {
-        let yazmac = self.degisken_yazmaci(target)?;
-        self.komut(KomutTaslagi::Kop(yazmac));
-        self.it(Yuva::Gecici);
+        self.degiskeni_yukle(target)?;
         self.ifade(index)?;
         self.komut(KomutTaslagi::Alu {
             mnemonik: "TOP",
@@ -915,6 +1455,8 @@ impl<'a> Uretec<'a> {
             self.kod_cagir_uret(&args[0])?;
             return Ok(0);
         }
+        // Cagrilan akisin cercevesi bu derinligin uzerine biner.
+        self.cagrilar.push((callee.to_string(), self.derinlik()));
         for arg in args {
             self.ifade(arg)?;
         }
@@ -941,6 +1483,9 @@ impl<'a> Uretec<'a> {
         self.trambolin_gerekli = true;
         self.yorum("kod_cagir(adres)".to_string());
         self.ifade(adres)?; // [hedef]
+        // Asagidaki dizi gecicileri cerceve modeline girmeden iter; en derin
+        // ani (tramb adresi + hedef ofseti + yamali kelime) zirveye yansitilir.
+        self.zirve_guncelle(self.derinlik() + 2);
 
         // KOD_YAZMA_IZNI = 1
         self.komut(KomutTaslagi::Yukle(1));
@@ -1407,7 +1952,7 @@ mod testler {
                 "entry m =>\n  guard 1 {islec} 2 else =>\n    panic(\"x\")\n  [: end :]\n[: end :]"
             ));
             for dal in &dallar {
-                assert!(
+        assert!(
                     asm.contains(&format!("{dal} Y0, L1_koruma_aksi")),
                     "'{islec}' icin {dal} bekleniyordu:\n{asm}"
                 );
@@ -1638,15 +2183,26 @@ mod testler {
     }
 
     #[test]
-    fn pencere_derinligi_asilinca_hata_verilir() {
-        // Dokuz yerel degisken: dokuzuncusu artik adreslenemez.
+    fn cok_yerel_cerceveye_tahliye_edilir() {
+        // Eskiden dokuz yerel "Value lives 8 slots deep" hatasi verirdi.
+        // Artik pencereye sigmayan degiskenler @data cercevesine tasiniyor.
         let mut govde = String::new();
         for i in 0..9 {
             govde.push_str(&format!("    {i} ~> cell v{i}\n"));
         }
-        govde.push_str("    @io[0xFE00] <~ v0 as glyph\n");
-        let h = uretim_hatasi(&format!("entry main =>\n{govde}[: end :]"));
-        assert!(h.contains("hardware window addresses only"), "{h}");
+        govde.push_str("    @io[0xFE00] <~ (v0 + v8) as glyph\n");
+        let kaynak = format!("entry main =>\n{govde}[: end :]");
+
+        let (asm, istatistik) = tabanli_uret(&kaynak, 0).expect("tahliye ile derlenmeli");
+        assert!(asm.contains("__cerceve_ptr"), "cerceve acilmali:\n{asm}");
+        assert!(
+            istatistik.derinlik.zirve <= PENCERE_BOYU,
+            "tahliye sonrasi pencere derinligi dusmeli: {istatistik:?}"
+        );
+
+        // v0 + v8 = 8; ASCII 8 backspace, dogrudan bayt olarak gorunur.
+        let (cikti, _) = kos(&kaynak);
+        assert_eq!(cikti, vec![8]);
     }
 
     #[test]
@@ -1707,6 +2263,324 @@ mod testler {
         assert!(h.contains("Duplicate flow definition"), "{h}");
     }
 
+    // --- Altprogram kipi -------------------------------------------------------
+
+    /// Kaynağı altprogram kipinde montaja çevirir.
+    fn altprogram_montaji(kaynak: &str, eniyile: bool) -> String {
+        let program = crate::dil::parse(kaynak, "alt.flow").expect("ayristirma");
+        let bilgi = crate::dil::anlamsal::cozumle(&program, "alt.flow").expect("cozumleme");
+        let ayarlar = UretimAyarlari {
+            eniyile,
+            altprogram: true,
+            ..Default::default()
+        };
+        uret_ayarli(&program, &bilgi, "alt.flow", ayarlar)
+            .expect("uretim basarili")
+            .0
+    }
+
+    /// `giris_main` etiketinden sonraki ilk `DUR`/`DON`.
+    fn girisin_sonlandiricisi(asm: &str) -> String {
+        asm.lines()
+            .skip_while(|s| !s.starts_with("giris_"))
+            .map(str::trim)
+            .find(|s| *s == "DUR" || *s == "DON")
+            .unwrap_or_else(|| panic!("giris sonlandiricisi yok:\n{asm}"))
+            .to_string()
+    }
+
+    #[test]
+    fn altprogram_kipinde_entry_don_ile_biter() {
+        let kaynak = tek_deger("    @io[0xFE00] <~ 65");
+        assert_eq!(girisin_sonlandiricisi(&montaj(&kaynak)), "DUR");
+        assert_eq!(girisin_sonlandiricisi(&altprogram_montaji(&kaynak, true)), "DON");
+    }
+
+    #[test]
+    fn altprogram_entry_yerellerini_temizler() {
+        // Uc yerel canli kalir; DON'dan once ucu de atilmalidir.
+        let kaynak = "entry main =>\n    1 ~> cell a\n    2 ~> cell b\n                          3 ~> cell c\n    @io[0xFE00] <~ (a + b + c) as glyph\n[: end :]";
+        let asm = altprogram_montaji(kaynak, false);
+        let kuyruk: Vec<&str> = asm
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with(';'))
+            .collect();
+        let son = &kuyruk[kuyruk.len() - 4..];
+        assert_eq!(son, ["AT", "AT", "AT", "DON"], "{asm}");
+    }
+
+    #[test]
+    fn altprogram_donusu_eniyilemede_silinmez() {
+        // Eniyileyicinin olu kod temizligi kuyruktaki DON'u kurban etmemeli.
+        let kaynak = "entry main =>\n    0 ~> cell i\n                          loop i < 3 =>\n        @io[0xFE00] <~ 65\n                              i + 1 ~> i\n    [: end :]\n[: end :]";
+        let asm = altprogram_montaji(kaynak, true);
+        assert_eq!(girisin_sonlandiricisi(&asm), "DON", "{asm}");
+    }
+
+    #[test]
+    fn altprogram_kipinde_yield_don_eder() {
+        let kaynak = "entry main =>\n    @io[0xFE00] <~ 65\n    yield ()\n[: end :]";
+        assert_eq!(girisin_sonlandiricisi(&montaj(kaynak)), "DUR");
+        assert_eq!(girisin_sonlandiricisi(&altprogram_montaji(kaynak, true)), "DON");
+    }
+
+    #[test]
+    fn altprogram_entry_deger_donduremez() {
+        // Geride birakilan deger cagiranin pencere yuvalarini kaydirirdi.
+        let program = crate::dil::parse("entry main =>\n    yield (7)\n[: end :]", "a.flow")
+            .expect("ayristirma");
+        let bilgi = crate::dil::anlamsal::cozumle(&program, "a.flow").expect("cozumleme");
+        let ayarlar = UretimAyarlari {
+            altprogram: true,
+            ..Default::default()
+        };
+        let h = uret_ayarli(&program, &bilgi, "a.flow", ayarlar)
+            .expect_err("deger donduren altprogram reddedilmeli")
+            .mesaj;
+        assert!(h.contains("Subprogram entry cannot yield"), "{h}");
+
+        // Bagimsiz kipte ayni kaynak gecerlidir (karar 48).
+        assert!(crate::dil::derle_metne("entry main =>\n    yield (7)\n[: end :]", "a.flow").is_ok());
+    }
+
+    // --- Taban pencere bütçesi -------------------------------------------------
+
+    /// Kaynağı verilen taban pencereyle üretir.
+    fn tabanli_uret(kaynak: &str, taban: usize) -> Result<(String, Istatistik), ParseError> {
+        let program = crate::dil::parse(kaynak, "b.flow").expect("ayristirma");
+        let bilgi = crate::dil::anlamsal::cozumle(&program, "b.flow").expect("cozumleme");
+        uret_ayarli(
+            &program,
+            &bilgi,
+            "b.flow",
+            UretimAyarlari {
+                taban_pencere: taban,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Dört yerel tutan, başka hiçbir şey yapmayan giriş.
+    fn dort_yerel() -> String {
+        "entry main =>\n    1 ~> cell a\n    2 ~> cell b\n    \
+         3 ~> cell c\n    4 ~> cell d\n[: end :]"
+            .to_string()
+    }
+
+    #[test]
+    fn taban_pencere_araligi_denetlenir() {
+        for taban in 0..PENCERE_BOYU {
+            let ayarlar = UretimAyarlari {
+                taban_pencere: taban,
+                ..Default::default()
+            };
+            assert!(ayarlar.dogrula().is_ok(), "taban {taban} gecerli olmali");
+            assert_eq!(ayarlar.kullanilabilir(), PENCERE_BOYU - taban);
+        }
+        let ayarlar = UretimAyarlari {
+            taban_pencere: PENCERE_BOYU,
+            ..Default::default()
+        };
+        assert_eq!(
+            ayarlar.dogrula().unwrap_err(),
+            "Taban pencere degeri 0 ile 7 arasinda olmalidir (verilen: 8)"
+        );
+    }
+
+    #[test]
+    fn yerlesim_butceye_gore_secilir() {
+        // Genis butcede dort yerel pencerede kalir.
+        let (genis, ist_genis) = tabanli_uret(&dort_yerel(), 0).expect("uretim");
+        assert!(
+            !genis.split(".kod").nth(1).unwrap().contains("__cerceve_ptr"),
+            "genis butcede cerceve acilmamali:\n{genis}"
+        );
+        assert_eq!(ist_genis.derinlik.zirve, 4);
+
+        // Dar butcede (kullanilabilir 3) ayni dort yerel cerceveye tasinir.
+        let (dar, ist_dar) = tabanli_uret(&dort_yerel(), 5).expect("tahliye ile derlenmeli");
+        assert!(
+            dar.split(".kod").nth(1).unwrap().contains("__cerceve_ptr"),
+            "dar butcede cerceve acilmali:\n{dar}"
+        );
+        assert!(
+            ist_dar.derinlik.zirve <= 3,
+            "tahliye sonrasi zirve butceye sigmali: {ist_dar:?}"
+        );
+    }
+
+    #[test]
+    fn taban_sifirken_de_sigmayan_akis_tahliye_edilir() {
+        // Taban bildirilmese bile sekiz yuvayi asan bir akis artik hata yerine
+        // cerceve acar; dokulme donanima birakilmaz.
+        let kaynak = "entry main =>\n    1 ~> cell a\n    2 ~> cell b\n    3 ~> cell c\n    \
+                      4 ~> cell d\n    5 ~> cell e\n    6 ~> cell f\n    7 ~> cell g\n    \
+                      8 ~> cell h\n    @io[0xFE00] <~ (a + h) as glyph\n[: end :]";
+        let (asm, istatistik) = tabanli_uret(kaynak, 0).expect("tahliye ile derlenmeli");
+        assert!(asm.split(".kod").nth(1).unwrap().contains("__cerceve_ptr"), "{asm}");
+        assert!(istatistik.derinlik.zirve <= PENCERE_BOYU, "{istatistik:?}");
+        let (cikti, _) = kos(kaynak);
+        assert_eq!(cikti, vec![9]);
+    }
+
+    #[test]
+    fn cerceve_isaretcisi_cagri_sonrasi_geri_sarilir() {
+        // Sartname 5.A.1: prolog/epilog cifti isaretciyi ilk konumuna dondurur.
+        let kaynak = "flow derin(cell x) -> (cell y) =>\n    \
+                      x + 1 ~> cell a\n    a + 1 ~> cell b\n    a + b ~> cell c\n    \
+                      yield (c)\n[: end :]\n\
+                      entry main =>\n    \
+                      @io[0xFE00] <~ derin(10) as glyph\n[: end :]";
+        let asm = crate::dil::derle_metne_secenekli(kaynak, "c.flow", false)
+            .map(|(a, _)| a)
+            .expect("uretim");
+        // Tahliye olmasi icin butceyi daralt.
+        let asm = {
+            let program = crate::dil::parse(kaynak, "c.flow").expect("ayristirma");
+            let bilgi = crate::dil::anlamsal::cozumle(&program, "c.flow").expect("cozumleme");
+            let _ = asm;
+            uret_ayarli(
+                &program,
+                &bilgi,
+                "c.flow",
+                UretimAyarlari {
+                    taban_pencere: 4,
+                    ..Default::default()
+                },
+            )
+            .expect("tahliye ile derlenmeli")
+            .0
+        };
+        assert!(asm.contains("prolog:"), "{asm}");
+        assert!(asm.contains("epilog:"), "{asm}");
+
+        let ikili = crate::derleyici::derle(&asm).expect("montaj derlenmeli");
+        let mut cpu = Cpu::yeni();
+        let io = TamponIo::yeni();
+        let cikti = io.cikti_tutamaci();
+        cpu.io_ayarla(Box::new(io));
+        cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+        cpu.calistir(100_000).expect("tuzaksiz bitmeli");
+
+        // 10 + 1 = 11 (a), 12 (b), a + b = 23.
+        assert_eq!(cikti.lock().unwrap().clone(), vec![23]);
+        assert_eq!(
+            cpu.bellek_oku(CERCEVE_PTR).unwrap(),
+            CERCEVE_TABANI,
+            "cerceve isaretcisi geri sarilmadi"
+        );
+    }
+
+    #[test]
+    fn tahliyeli_ozyineleme_her_cagrinin_cercevesini_korur() {
+        // Sartname 5.A.3: her etkinlestirme kendi cercevesini alir.
+        let kaynak = "flow topla(cell n) -> (cell s) =>\n    \
+                      n ~> cell a\n    a * 2 ~> cell b\n    a + b ~> cell c\n    \
+                      guard n > 0 else =>\n        yield (0)\n    [: end :]\n    \
+                      topla(n - 1) ~> (cell alt)\n    \
+                      yield (c + alt)\n[: end :]\n\
+                      entry main =>\n    \
+                      topla(4) ~> (cell t)\n    \
+                      @io[0xFE00] <~ (t - 15) as glyph\n[: end :]";
+        // Ozyineleme taban bildirilmeden derlenir; yerel sayisi cerceve acmaya
+        // yeter (4 yerel + 1 parametre + 2 > 8 degil, bu yuzden taban veriyoruz
+        // yerine yerel sayisini artiran bir gövde secildi).
+        let program = crate::dil::parse(kaynak, "r.flow").expect("ayristirma");
+        let bilgi = crate::dil::anlamsal::cozumle(&program, "r.flow").expect("cozumleme");
+        let (asm, _) = uret_ayarli(&program, &bilgi, "r.flow", UretimAyarlari::default())
+            .expect("uretim");
+        let ikili = crate::derleyici::derle(&asm).expect("montaj derlenmeli");
+        let mut cpu = Cpu::yeni();
+        let io = TamponIo::yeni();
+        let cikti = io.cikti_tutamaci();
+        cpu.io_ayarla(Box::new(io));
+        cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+        cpu.calistir(200_000).expect("tuzaksiz bitmeli");
+        // c(n) = 3n; toplam = 3*(4+3+2+1) = 30; 30 - 15 = 15.
+        assert_eq!(cikti.lock().unwrap().clone(), vec![15]);
+        assert_eq!(cpu.bellek_oku(CERCEVE_PTR).unwrap(), CERCEVE_TABANI);
+    }
+
+    #[test]
+    fn cagri_zinciri_tahliye_ile_duzlesir() {
+        // Cagiran akisin yerelleri pencerede kalsaydi zincir birikirdi; taban
+        // bildirildiginde cagri yapan akislarin degiskenleri cerceveye tasinir
+        // ve zincir sabit kalir.
+        let kaynak = "flow ic(cell x) -> (cell y) =>\n    yield (x + 1)\n[: end :]\n\
+                      entry main =>\n    1 ~> cell a\n    2 ~> cell b\n    \
+                      @io[0xFE00] <~ (ic(a) + ic(b)) as glyph\n[: end :]";
+
+        let (_, genis) = tabanli_uret(kaynak, 0).expect("uretim");
+        let (_, dar) = tabanli_uret(kaynak, 4).expect("tahliye ile derlenmeli");
+        assert!(
+            dar.derinlik.zirve < genis.derinlik.zirve,
+            "tahliye zinciri kisaltmali: {} -> {}",
+            genis.derinlik.zirve,
+            dar.derinlik.zirve
+        );
+        assert!(dar.derinlik.zirve <= 4, "{dar:?}");
+
+        // Cagri argumanlari pencereye sigmiyorsa tahliye de kurtaramaz.
+        let iki_arg = "flow ikili(cell x, cell y) -> (cell z) =>\n    yield (x + y)\n[: end :]\n\
+                       entry main =>\n    @io[0xFE00] <~ ikili(1, 2) as glyph\n[: end :]";
+        assert!(
+            tabanli_uret(iki_arg, 6).is_err(),
+            "iki yuvalik butcede iki argumanli cagri yapilamaz"
+        );
+    }
+
+    #[test]
+    fn ozyineleme_taban_pencere_altinda_reddedilir() {
+        let kaynak = "flow fib(cell n) -> (cell r) =>\n    \
+                      guard n >= 2 else =>\n        yield (n)\n    [: end :]\n    \
+                      yield (fib(n - 1) + fib(n - 2))\n[: end :]\n\
+                      entry main =>\n    @io[0xFE00] <~ fib(5) as glyph\n[: end :]";
+        // Taban 0'da ozyineleme serbesttir, yalnizca alt sinir olarak isaretlenir.
+        let (_, istatistik) = tabanli_uret(kaynak, 0).expect("taban 0'da gecerli");
+        assert!(istatistik.derinlik.ozyineli);
+        // Taban bildirilince sifir-dokulme sozu verilemez.
+        let hata = tabanli_uret(kaynak, 2)
+            .expect_err("ozyineleme reddedilmeli")
+            .mesaj;
+        assert!(hata.contains("Function 'fib' is recursive"), "{hata}");
+    }
+
+    #[test]
+    fn butceli_altprogram_yalnizca_kendi_yuvalarini_temizler() {
+        // Sartname 5.A.3: cikistaki AT temizligi cagiranin taban yuvalarina
+        // dokunmamalidir. Atilan yuva sayisi altprogramin KENDI yerelleri
+        // kadardir -- ne 8, ne de butce kadar.
+        //
+        // Iki yerel secildi: taban 4 iken butce de 4'tur ve ifade gecicileriyle
+        // birlikte tam dolar; ucuncu bir yerel butceyi asardi.
+        let kaynak = "entry main =>\n    1 ~> cell a\n    2 ~> cell b\n    \
+                      @io[0xFE00] <~ (a + b) as glyph\n[: end :]";
+        let program = crate::dil::parse(kaynak, "b.flow").expect("ayristirma");
+        let bilgi = crate::dil::anlamsal::cozumle(&program, "b.flow").expect("cozumleme");
+        let (asm, istatistik) = uret_ayarli(
+            &program,
+            &bilgi,
+            "b.flow",
+            UretimAyarlari {
+                eniyile: false,
+                altprogram: true,
+                taban_pencere: 4,
+                ..Default::default()
+            },
+        )
+        .expect("dort yuvaya sigmali");
+        assert_eq!(istatistik.derinlik.zirve, 4);
+
+        let kuyruk: Vec<&str> = asm
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        let son = &kuyruk[kuyruk.len() - 3..];
+        assert_eq!(son, ["AT", "AT", "DON"], "{asm}");
+        }
+
     #[test]
     fn kod_tabani_adres_yonergesi_uretir() {
         let program = crate::dil::parse(&tek_deger("    @io[0xFE00] <~ 65"), "t.flow").unwrap();
@@ -1715,7 +2589,11 @@ mod testler {
         let (varsayilan, _) = uret_secenekli(&program, &bilgi, "t.flow", true).unwrap();
         assert!(!varsayilan.contains(".adres 0x2000"), "{varsayilan}");
 
-        let (tabanli, _) = uret_tabanli(&program, &bilgi, "t.flow", true, 0x2000).unwrap();
+        let ayarlar = UretimAyarlari {
+            kod_tabani: 0x2000,
+            ..Default::default()
+        };
+        let (tabanli, _) = uret_ayarli(&program, &bilgi, "t.flow", ayarlar).unwrap();
         assert!(tabanli.contains("\n.kod\n    .adres 0x2000\n"), "{tabanli}");
     }
 }

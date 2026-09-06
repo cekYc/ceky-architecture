@@ -14,6 +14,8 @@
 //! verildiği için öyle korunmuştur; belgeler ve hata iletileri Türkçedir.
 //! Tek istisna, şartnamenin birebir dayattığı yığın penceresi hata iletisidir.
 
+pub use kod_uretec::UretimAyarlari;
+
 pub mod anlamsal;
 pub mod ast;
 pub mod eniyileme;
@@ -209,20 +211,26 @@ pub fn derle_dosyalari(
     yollar: &[PathBuf],
     eniyile: bool,
 ) -> Result<(String, kod_uretec::Istatistik), ParseError> {
-    derle_dosyalari_tabanli(yollar, eniyile, 0)
+    derle_dosyalari_ayarli(
+        yollar,
+        UretimAyarlari {
+            eniyile,
+            ..Default::default()
+        },
+    )
 }
 
-/// Kod bölümünü `kod_tabani` ofsetine yerleştirerek derler.
+/// Dosyaları verilen üretim ayarlarıyla derler.
 ///
-/// Kabuğun diskten yükleyip çalıştıracağı programlar, kabuğun kodunun üzerine
-/// binmemek için sıfırdan farklı bir tabanla derlenir.
-pub fn derle_dosyalari_tabanli(
+/// Kabuğun diskten yükleyip çalıştıracağı programlar hem kabuğun kodunun
+/// üzerine binmemek için sıfırdan farklı bir `kod_tabani` ile, hem de denetimi
+/// kabuğa geri verebilmek için `altprogram` açıkken derlenir.
+pub fn derle_dosyalari_ayarli(
     yollar: &[PathBuf],
-    eniyile: bool,
-    kod_tabani: u32,
+    ayarlar: UretimAyarlari,
 ) -> Result<(String, kod_uretec::Istatistik), ParseError> {
     let program = dosyalardan_program(yollar)?;
     let ad = yollar.last().map(|y| kisa_ad(y)).unwrap_or_default();
     let bilgi = anlamsal::cozumle(&program, &ad)?;
-    kod_uretec::uret_tabanli(&program, &bilgi, &ad, eniyile, kod_tabani)
+    kod_uretec::uret_ayarli(&program, &bilgi, &ad, ayarlar)
 }

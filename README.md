@@ -9,6 +9,10 @@ yalnızca `ceky izle` hata ayıklayıcısı içindir ve varsayılan `tui` özell
 bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 çekirdeği derler.
 
+> **[RAPOR.md](RAPOR.md)** — v1.0 teknik raporu: mimari özeti, derleyici
+> eniyilemeleri, kıyaslama bulguları ve 90 karar kaydının gruplanmış dizini.
+> Bu dosya kararların tam gerekçe metinlerini tutar; rapor onları özetler.
+
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
 cargo test                            # 247 birim testi + 1 doküman testi
@@ -46,7 +50,9 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `ornekler/kullanici_prog.ceky` | Diskten yüklenen bağımsız kullanıcı programı |
 | `ornekler/demo_stdlib.flow` | Standart kütüphanenin uçtan uca gösterimi |
 | `ornekler/sh.flow` | Etkileşimli işletim sistemi kabuğu |
-| `ornekler/selam.ceky` | Kabuğa `DON` ile geri dönen örnek altprogram |
+| `ornekler/selam.flow` | Kabuğa `DON` ile geri dönen örnek altprogram |
+| `ornekler/bench.flow` | Dökülme baskısını ölçen hız kıyaslama paketi |
+| `ornekler/collatz_opt.flow` | Taban pencere bütçesine derlenmiş, sıfır dökülen iş yükü |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
 | `src/bin/ceky.rs` | `ceky` komut satırı aracı |
@@ -57,7 +63,8 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 ```
 ceky derle        <kaynak.ceky|.asm> [-o <cikti.bin>]
 ceky derle-flow   <kaynak.flow>... [-o <cikti>] [--asm] [--no-opt]
-                  [--istatistik] [--kod-adres <adres>]
+                  [--istatistik] [--kod-adres <adres>] [--altprogram]
+                  [--taban-pencere <n>]
 ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
 ceky sok          <dosya>
 ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
@@ -71,8 +78,15 @@ dosya `CEKY` imzasıyla başlıyorsa ikili, aksi hâlde kaynak olarak işlenir.
 
 `--kod-adres` kod bölümünü verilen ofsete yerleştirir (`.kod` içine `.adres`
 yazar); kabuğun diskten yükleyeceği programlar kabuğun kodunun üzerine
-binmemek için böyle derlenir. `disk-olustur --veriyi-atla`, veri bölümü taşıyan
-programları reddetmek yerine yalnızca kodunu imaja yazar.
+binmemek için böyle derlenir. `--altprogram` (eş adı `--subprogram`) `entry`'yi
+`DUR` yerine `DON` ile bitirir, böylece program kabuğa geri döner.
+`--taban-pencere <n>` (eş adı `--base-window`) çağıranın pencerede tuttuğu
+yuva sayısını bildirir; üretilen kod `8 - n` yuvayı aşarsa derleme, sessizce
+dökülmek yerine hata verir (bkz.
+[Taban pencere bütçesi](#taban-pencere-bütçesi)).
+`--istatistik` çağrı zincirinin en derin anını da yazar.
+`disk-olustur --veriyi-atla`, veri bölümü taşıyan programları reddetmek yerine
+yalnızca kodunu imaja yazar.
 
 `kos` sırasında programın konsol çıkışı `stdout`'a, emülatörün durum satırları
 `stderr`'e gider; böylece program çıktısı boru hattında temiz kalır. Program
@@ -180,6 +194,9 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE06` | `KESME_MASKESI` | etkin IRQ maskesi | maskeyi değiştirir |
 | `0xFE07` | `BAGLAM_KAYDET` | daima 0 | kesme çerçevesini yazılan TCB adresine kaydeder |
 | `0xFE08` | `BAGLAM_YUKLE` | daima 0 | kesme çerçevesini yazılan TCB'den yükler |
+| `0xFE09` | `SAYAC_KOMUT` | son sıfırlamadan beri yürütülen komut sayısı | sayacı sıfırlar |
+| `0xFE0A` | `SAYAC_DOKULME` | pencereden RAM'e itilen sözcük sayısı | sayacı sıfırlar |
+| `0xFE0B` | `SAYAC_DOLMA` | RAM'den pencereye çekilen sözcük sayısı | sayacı sıfırlar |
 | `0xFE10` | `DISK_SEKTOR` | hedef sektör (LBA) | hedef sektörü seçer |
 | `0xFE11` | `DISK_RAM_HEDEF` | aktarım adresi | aktarımın RAM tarafını belirler |
 | `0xFE12` | `DISK_KOMUT` | daima 0 | 1 = diskten oku, 2 = diske yaz |
@@ -188,6 +205,30 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE15` | `KOD_YAZMA_IZNI` | izin bayrağı | 0 dışında bir değer kod bölgesine yazmayı açar |
 
 Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları etkisizdir.
+
+### Profilleme sayaçları
+
+`0xFE09`..`0xFE0B` üçü de kronometre gibidir: okumak son sıfırlamadan beri
+birikeni verir, **herhangi bir** değer yazmak sayacı sıfırlar. Böylece ölçüm
+penceresini programın kendisi seçer:
+
+```
+@io[0xFE0A] <~ 0        -- once dokulme/dolma
+@io[0xFE0B] <~ 0
+@io[0xFE09] <~ 0        -- komut sayaci en sona: digerlerinin sifirlanmasi
+fib(18) ~> (cell r)     --   olculen komut sayisina girmesin
+@io[0xFE09] ~> cell komut
+```
+
+`SAYAC_DOKULME` ve `SAYAC_DOLMA` yalnızca pencere taşması kaynaklıdır: `dok`
+ve `doldur` yordamları tek geçiş noktasıdır. `BAGLAM_KAYDET`/`BAGLAM_YUKLE`
+dökülme alanını toptan taşır ve sayaçlara girmez — sayaçlar yürüyen kodun
+pencereye yaptığı basıncı ölçer, bağlam aktarımını değil.
+
+`ZAMANLAYICI` (`0xFE03`) aksine `SAYAC_KOMUT` sıfırlanabilir; içeride ayrı bir
+sayaç tutulmaz, `dongu`'nun son sıfırlama anındaki değeri saklanır ve fark
+okunur. Her ikisi de yürütülmekte olan komutu sayar, dolayısıyla ölçüm kendi
+okuma komutunu da içerir.
 
 ### G/Ç soyutlaması
 
@@ -650,7 +691,7 @@ yazılmıştır; standart kütüphaneyi `include` ile çeker.
 ```bash
 ceky derle-flow ornekler/sh.flow -o sh.bin
 ceky derle-flow ornekler/demo_stdlib.flow --kod-adres 0x2000 -o DEMO.bin
-ceky derle ornekler/selam.ceky -o SELAM.bin
+ceky derle-flow ornekler/selam.flow --kod-adres 0x2000 --altprogram -o SELAM.bin
 ceky disk-olustur --cikis disk.img --veriyi-atla DEMO.bin SELAM.bin
 ceky kos sh.bin --disk disk.img
 ```
@@ -660,9 +701,9 @@ CEKY-OS hazir.
 ceky-os> ls
 [PROGRAMLAR]
   1. DEMO     (7 sektor)
-  2. SELAM    (1 sektor)
+  2. SELAM    (7 sektor)
 ceky-os> kos SELAM
-[SELAM: diskten yuklendim, kabuga donuyorum]
+[SELAM: .flow ile calisiyorum]
 ceky-os> bellek
 [BELLEK]
   arena     : 0x000040CC
@@ -743,10 +784,27 @@ sözcük tuttuğundan diskteki programlar `--kod-adres 0x2000` ile derlenir;
 `[YUKLEME OFSETI KABUGA CAKISIR]` diyerek reddeder, yoksa kabuk kendi kodunu
 DMA ile ezerdi.
 
-Program `DON` ile biterse denetim kabuğa döner ve istem yeniden basılır
-(`ornekler/selam.ceky`); `DUR` veya `CIKIS` ile biterse makine orada durur.
-`.flow` `entry`'leri her zaman `DUR` ile biter (karar 48), dolayısıyla kabuğa
-dönen bir altprogram bugün montajla yazılır.
+Program `DON` ile biterse denetim kabuğa döner ve istem yeniden basılır;
+`DUR` veya `CIKIS` ile biterse makine orada durur. `.flow` `entry`'si
+varsayılan olarak `DUR` ile biter (karar 48); `--altprogram` bunu `DON`'a
+çevirir, böylece kabuk altprogramları da saf `.flow` ile yazılabilir
+(`ornekler/selam.flow`).
+
+**Altprogram kipi.** `UretimAyarlari::altprogram` açıkken `entry` gövdesinin
+düştüğü yerde kod üreteci önce canlı yerelleri `AT` ile atar, sonra `DON` eder;
+`entry` içindeki `yield ()` de `DUR` yerine `DON` üretir. Temizlik zorunludur:
+çağıranın yerelleri pencerede altprogramın yerellerinin altında durur, geride
+bırakılan her yuva onları kaydırır. Aynı nedenle altprogram kipinde `entry`
+değer döndüremez (`Subprogram entry cannot yield ...`) — bağımsız kipte
+`yield (x)` hâlâ programı `DUR` ile bitirir.
+
+```
+$ ceky derle-flow --kod-adres 0x2000 --altprogram ornekler/selam.flow --asm
+...
+    CAGIR akis_print_pack
+    DON                       <-- --altprogram olmadan burada DUR olurdu
+akis_put_glyph:
+```
 
 Disk imajı yalnızca kod taşır. `.flow` kod üreteci her programa bir arena
 işaretçisi sözcüğü yaydığından `disk-olustur --veriyi-atla` gerekir: diskten
@@ -782,13 +840,318 @@ gerekir:
 $ printf 'kos SELAM\nls\ncikis\n' | ceky kos sh.bin --disk disk.img
 ...
 ceky-os> kos SELAM
-[SELAM: diskten yuklendim, kabuga donuyorum]
+[SELAM: .flow ile calisiyorum]
 ceky-os> ls
 [PROGRAMLAR]
 ...
 ceky-os> cikis
 Bitis: CIKIS kodu 0
 ```
+
+## Hız kıyaslama paketi (`ornekler/bench.flow`)
+
+Donanım telemetrisini okuyan, taban tabana zıt iki iş yükünü koşturan saf
+`.flow` paketi. Hem bağımsız hem de kabuk altında çalışır.
+
+```bash
+ceky derle-flow ornekler/bench.flow -o bench.bin
+ceky kos bench.bin --adim 20000000
+
+ceky derle-flow --kod-adres 0x2000 --altprogram ornekler/bench.flow -o BENCH.bin
+ceky disk-olustur --veriyi-atla --cikis disk.img BENCH.bin
+```
+
+```
+========================================
+   CEKY 31-BIT BENCHMARK SUITE
+========================================
+[1/2] Spill-Heavy: fib(18)
+  Sonuc    : 2584
+  Komut    : 133775
+  Dokulme  : 37485
+  Dolma    : 37485
+  Spill/Op : % 28.0
+
+[2/2] In-Window: collatz(1..500)
+  En Uzun  : 143 adim
+  Komut    : 1008188
+  Dokulme  : 0
+  Dolma    : 0
+  Spill/Op : % 0.0
+========================================
+BENCHMARK TAMAMLANDI (CIKIS: 0)
+```
+
+| İş yükü | Karakteristik |
+| --- | --- |
+| **Spill-Heavy** — özyinelemeli `fib(18)` | Her katman çağıranın yerellerini pencerede aşağı iter; 8 yuva sürekli aşılır. Komut başına ~%28 dökülme. |
+| **In-Window** — `collatz(1..500)` | Yalnızca döngüsel ALU işi; kendi çerçevesi 5 yuvada, tepe derinlik 7'de kalır. Sıfır dökülme. |
+
+`Dokulme == Dolma` eşitliği iş yükü bittiğinde yığın girdiği derinliğe döndüğü
+için beklenir; testler bunu doğruluyor. `Spill/Op`, `binde()` ile bindelik
+hesaplanıp bir ondalık haneyle basılır — çarpım 31 bite sığmazsa pay ve payda
+birlikte ölçeklenir.
+
+Program `CIKIS` yazmacına **yazmaz**: yazsaydı altprogram kipinde makineyi
+durdurup kabuğa dönemezdi. Bağımsız kipte gövde düşünce `DUR` çalışır ve
+emülatör zaten 0 ile sonlanır.
+
+### Pencere küresel bir kaynaktır
+
+Bir iş yükünün dökülüp dökülmediği, kendi derinliği kadar **çağıranın**
+derinliğine de bağlıdır. Aynı `BENCH.bin` kabuk altında koşturulduğunda 2.
+test de dökülür:
+
+```
+ceky-os> kos BENCH
+...
+[2/2] In-Window: collatz(1..500)
+  Dokulme  : 325348
+```
+
+Kabuğun kendi çerçevesi altta 4 yuva tuttuğu için, iş yükünün 7 yuvalık çağrı
+zinciri pencereyi taşırır (4 + 7 = 11 > 8). Ölçüm
+hatası değil, mimarinin kendisidir; `bench_kabuk_altinda_in_window_is_yuku_de_dokulur`
+testi bunu bilerek kilitler.
+
+Aynı duyarlılık kaynak düzeyinde de görüldü: `collatz_en_uzun` üst sınırı
+parametre olarak alırken yerel sayısı 6, tepe derinlik tam 8'di (yani sınırın
+üstünde pay yoktu) ve yalın bir çağıranın altında bile **113188** dökülme
+ölçüldü. Sınır sabite çevrilip yerel sayısı 5'e inince aynı ölçüm sıfıra
+düştü — tek bir yuvalık pay, iki uç arasındaki fark.
+
+## Taban pencere bütçesi
+
+Donanım penceresi 8 yuvadır ve **küresel** bir kaynaktır: bir altprogram
+çağrıldığında çağıranın yerelleri pencerenin altında durmaya devam eder.
+`--taban-pencere <n>` derleyiciye kaç yuvanın çağırana ait olduğunu söyler:
+
+```
+kullanilabilir = 8 - taban_pencere
+```
+
+`n` 0..7 aralığındadır; dışına çıkarsa derleme başlamadan reddedilir:
+
+```
+$ ceky derle-flow --taban-pencere 8 ornekler/selam.flow
+ceky: Taban pencere degeri 0 ile 7 arasinda olmalidir (verilen: 8)
+```
+
+`n = 0` (varsayılan) "tüm pencere benim" demektir. `n > 0` ise sıfır-dökülme
+sözü ister. Bütçeye sığmayan akışlar önce **otomatik çerçeve tahliyesine**
+sokulur (aşağıya bakın); tahliye de yetmiyorsa derleme hata verir:
+
+```
+$ ceky derle-flow --taban-pencere 5 ornekler/collatz_opt.flow
+ceky: collatz_opt.flow: giris 'main': Function 'main' exceeds window budget:
+      requires 4 slots, but base window leaves only 3 (8 - 5)
+```
+
+### Bütçe çağrı zinciri üzerinden hesaplanır
+
+Yalnızca akışın kendi yerellerine bakmak yanıltıcıdır. `F` bir `G` çağırdığında
+`F`'in çağrı anındaki çerçevesi pencerede kalır, dolayısıyla o noktadaki gerçek
+derinlik `çağrı_öncesi_derinlik + toplam(G)`'dir. Kod üreteci her akış için
+zirvesini ve çağrı yerlerini kaydeder, sonra çağrı grafiğini çözer:
+
+```
+toplam(F) = max( zirve(F), her çağrı için: çağrı_öncesi_derinlik + toplam(G) )
+```
+
+`--istatistik` bu sayıyı yazar:
+
+```
+Pencere: cagri zinciri 4 yuva + taban 4 = 8 / 8
+Pencere: cagri zinciri 11 yuva + taban 0 = 11 / 8  (dokulme olur)
+```
+
+Grafikte döngü varsa (özyineleme) derinlik çalışma zamanında belirlenir; geri
+kenar sıfır katkıyla kesilir, sonuç alt sınır olarak işaretlenir ve
+`taban_pencere > 0` iken özyineleme reddedilir:
+
+```
+Function 'fib' is recursive; window budget cannot be guaranteed under a base window of 2
+```
+
+Ölçülen çağrı zinciri derinlikleri (taban 0):
+
+| Program | Zincir |
+| --- | --- |
+| `tam_akis.flow` | 5 |
+| `divmod.flow` | 6 |
+| `collatz_opt.flow` | 4 |
+| `demo_stdlib.flow` / `selam.flow` | 11 |
+| `sh.flow` | 17 |
+| `bench.flow` | 18 (özyineleme: alt sınır) |
+
+Stdlib'in `print_int` gibi yordamları tek başına 11 yuvalık zincir kurar; bu
+yüzden dar bir bütçede standart kütüphane kullanılamaz.
+
+### Kabuğun taban penceresi ölçüldü: 4
+
+Şartname tabanı "4-5 yuva" varsayıyordu. Ölçüm önce **7** verdi: kabuğun
+`main`'i `ws`, `uzunluk`, `tanindi`; `komut_kos`'u `ws`, `t`, `yukleme`, `i`
+tutuyordu. Bu, altprograma **tek** yuva bırakır — tek yerelli bir program bile
+dökülür.
+
+İki küçük değişiklik tabanı 4'e indirdi:
+
+* `read_line`'ın dönüşü bağlanmıyor; boş satır tamponun ilk glifinden anlaşılıyor
+  (`uzunluk` düştü).
+* DMA döngüsü `sektorleri_yukle` akışına taşındı ve yükleme ofseti dizinden
+  yeniden okunuyor (`i` ve `yukleme` düştü).
+
+Ölçüm, `L` yerelli bir sonda altprogramla yapıldı; dökülmenin `L = 4`'te
+başlaması tabanın 4 olduğunu gösterir.
+
+### Sıfır dökülme: `ornekler/collatz_opt.flow`
+
+`bench.flow`'daki Collatz iş yükünün çağrı zinciri 7 yuvadır; kabuğun 4 yuvalık
+tabanıyla 11 eder ve kabuk altında **325 348** sözcük döker. `collatz_opt.flow`
+aynı algoritmayı çalıştırır ama bütün durumu `@data` arenasındaki bir çerçeve
+dizisinde tutar:
+
+```bash
+ceky derle-flow --kod-adres 0x2000 --altprogram --taban-pencere 4 \
+    ornekler/collatz_opt.flow -o COLLATZ.bin
+ceky disk-olustur --veriyi-atla --cikis disk.img COLLATZ.bin
+ceky kos sh.bin --disk disk.img
+```
+
+```
+ceky-os> kos COLLATZ
+.
+ceky-os> cikis
+```
+
+`collatz_opt_kabuk_altinda_hic_dokulmez` testi çerçeveyi `@data`'dan okur:
+`SAYAC_DOKULME = 0`, `SAYAC_DOLMA = 0`, en uzun zincir 143.
+
+Dört yuva çok dardır ve program bunu her satırında gösterir:
+
+* Standart kütüphane dahil edilemez (zinciri 11 yuva).
+* İş yükü ayrı bir akışa bile konulamaz: çerçeve işaretçisini argüman olarak
+  geçirmek bir yuva, akışın kendi geçicileri üç yuva eder; toplam beş olur.
+  Bu yüzden döngü doğrudan `entry` gövdesindedir.
+* Sonuçlar basılmaz, çerçevede bırakılır: bir sayıyı onluk basmak tek başına
+  dört yuvadan fazlasını ister.
+
+## Otomatik çerçeve tahliyesi
+
+Pencere yuvaları tükendiğinde derleyici pes etmez: değişkenleri `@data`
+diyarındaki bir **etkinleştirme çerçevesine** taşır. Donanımsal dökülmenin
+yerini deterministik, derleme zamanında planlanmış bir yerleşim alır.
+
+### Çerçeve işaretçisi ve protokol
+
+| Adres | İçerik |
+| --- | --- |
+| `0x0204` | `__cerceve_ptr` — tahsis tepesi, başlangıç `0x3000` |
+| `0x3000`..`0x4000` | Çerçeve yığını (arenanın altında) |
+| `0x4000`.. | `alloc` arenası |
+
+`__cerceve_ptr` kullanılmasa bile **daima** üretilir: diskten yüklenen bir
+program yalnız kodunu taşır ve işaretçiyi kendisini çalıştıran imajdan
+devralır — arena işaretçisiyle aynı gerekçe (karar 63).
+
+Çerçeve açan bir akış prolog ve epilog üretir; açmayan akış hiçbir ek komut
+taşımaz.
+
+```
+    ; prolog: 5 sozcukluk cerceve ayir
+    YUKLE __cerceve_ptr        ; Y0 = &FP
+    AL [Y0 +0] -> PUSH         ; Y0 = bu cercevenin tabani, Y1 = &FP
+    YAZ Y0 -> [Y0 +0]          ; eski isaretci cercevenin tabanina yedeklenir
+    TOPLA_S Y0, +5             ; tahsis tepesini ilerlet
+    YAZ Y0 -> [Y1 +0]
+    AT
+    AT
+```
+
+```
+    ; epilog: cerceveyi birak
+    YUKLE __cerceve_ptr
+    AL [Y0 +0] -> PUSH         ; Y0 = tahsis tepesi
+    AL [Y0 -5] -> Y0           ; tabandaki eski isaretci
+    YAZ Y0 -> [Y1 +0]          ; O(1) geri sarma
+    AT
+    AT
+```
+
+Değişkenler tahsis tepesine göre **negatif** ofsetle adreslenir (`ofset -
+boyut`), çünkü işaretçi gövde boyunca tepeyi gösterir. Erişim şablonları:
+
+```
+    ; okuma: x
+    YUKLE __cerceve_ptr
+    AL [Y0 +0] -> Y0
+    AL [Y0 -4] -> Y0
+
+    ; yazma: deger Y0'da
+    YUKLE __cerceve_ptr
+    AL [Y0 +0] -> Y0
+    YAZ Y1 -> [Y0 -4]
+    AT
+    AT
+```
+
+Yazma yığın derinliğini **artırmaz**: değer çerçeveye gider ve yuva hemen
+serbest kalır.
+
+### Yerleşim kararı
+
+Bir akış şu iki durumdan birinde çerçeve açar:
+
+1. Kendi değişkenleri pencereye sığmıyor: `parametre + yerel + 2 > bütçe`
+   (2 yuva iki terimli ALU işlemlerine ayrılmıştır).
+2. Akış başka bir akış çağırıyor **ve** bir taban pencere bildirilmiş.
+
+İkinci kural şart: pencerede kalan her değişken çağrılanın çerçevesinin
+altında canlı kalır, dolayısıyla tek başına sığan akışlar bile zinciri
+büyütür. Ölçüldü — karma yerleşimle (parametreler pencerede, taşan yereller
+çerçevede) `print_hex` taban 4'te 5 yuva istiyordu; çağrı yapan akışların
+**bütün** değişkenleri (parametreler dâhil) taşınınca zincir 4'te sabitlendi.
+Parametreler prologdan hemen sonra pencereden çerçeveye kopyalanır.
+
+Yaprak akışlar (çağrı yapmayan, sığan) pencerede kalır: `put_glyph` ve
+`hex_hane` hâlâ tek komutluk `KOP` ile çalışır.
+
+### Büyük kanıt: stdlib dar pencerede sıfır dökülme
+
+```bash
+ceky derle-flow --kod-adres 0x2000 --altprogram --taban-pencere 4 \
+    kutuphane/stdlib.flow ornekler/demo_stdlib.flow --istatistik -o DEMO.bin
+```
+
+```
+Pencere: 'print_pack' butce 4 yuva | 4 degisken bellege tahliye edildi
+Pencere: 'pack_null_var' butce 4 yuva | 3 degisken bellege tahliye edildi
+Pencere: 'print_str' butce 4 yuva | 4 degisken bellege tahliye edildi
+Pencere: 'print_hex' butce 4 yuva | 2 degisken bellege tahliye edildi
+Pencere: 'print_int' butce 4 yuva | 4 degisken bellege tahliye edildi
+Pencere: 'read_line' butce 4 yuva | 4 degisken bellege tahliye edildi
+Pencere: cagri zinciri 4 yuva + taban 4 = 8 / 8
+Pencere: sifir dokulme garantisi
+```
+
+Kabuk altında koşturulduğunda çıktı aynıdır ve `SAYAC_DOKULME` **sıfır**dır.
+`stdlib_kabuk_altinda_cerceveyle_hic_dokulmez` testi ölçümü altprogramın kod
+alanına girdiği anda sıfırlayarak yapar; `stdlib_cercevesiz_ayni_kabuk_altinda_dokulur`
+aynı programın taban bildirilmeden derlenmiş hâlinin döküldüğünü kilitler.
+
+Bu, önceki turdaki `collatz_opt.flow`'un elle yaptığı işin derleyiciye
+taşınmış hâlidir: orada değişkenler kaynakta `@data` dizisine elle
+konulmuştu, burada aynı yerleşimi kod üreteci planlıyor.
+
+### Sınırlar
+
+* Çerçeve erişimi üç komuttur (`YUKLE`/`AL`/`AL`), pencere erişimi bir
+  (`KOP`). Tahliye hızdan ödün verir; bu yüzden yalnızca gerektiğinde açılır.
+* Çağrı argümanları pencereden geçmek zorundadır: iki argümanlı bir çağrı en
+  az iki yuva ister. Bütçe 3'ün altına indiğinde tahliye de kurtaramaz ve
+  derleme hata verir.
+* Özyineleme, taban bildirildiğinde hâlâ reddedilir (karar 80); taban 0'da
+  tahliyeli özyineleme çalışır ve her etkinleştirme kendi çerçevesini alır.
 
 ## Şartname belirsizliklerinde verilen kararlar
 
@@ -1128,6 +1491,136 @@ Bitis: CIKIS kodu 0
     sıfırla doldurulur ve `ad_paketle` boş karakterleri **sona** yazar, bu
     yüzden dolu bir girdinin ilk ad sözcüğü sıfır olamaz. Ayrı bir "geçerli"
     bayrağı eklemek disk biçimini değiştirirdi.
+
+68. **Altprogram kipi anahtar sözcük değil, üretim ayarı oldu.** `entry`'nin
+    `DUR` mü `DON` mu edeceği kaynağın değil, programın nasıl paketlendiğinin
+    özelliğidir: aynı `.flow` dosyası hem bağımsız hem de kabuk altprogramı
+    olarak derlenebilmelidir. Bir anahtar sözcük (`entry sub main`) AST
+    sözleşmesini de değiştirirdi. Ayar `UretimAyarlari`'na girdi; `eniyile` ve
+    `kod_tabani` da oraya taşındı, böylece `uret_*`/`derle_dosyalari_*`
+    imzaları her yeni seçenekte uzamıyor.
+
+69. **Altprogram `DON`'dan önce yerellerini `AT` ile temizler.** Kabuk
+    altprogramı `CAGIR` ile çağırır ve kendi yerelleri pencerede onun
+    yerellerinin **altında** kalır; geride bırakılan her yuva çağıranın
+    değişkenlerini kaydırır. Bir mutasyon denemesi bunu doğruladı: temizlik
+    kaldırıldığında çağıran kendi `7, 9` değerleri yerine altprogramın artığı
+    `11, 22`'yi okuyor (`altprogram_yerelleri_cagiranin_penceresini_bozmaz`).
+
+70. **Altprogram kipinde `entry` değer döndüremez.** `yield (x)` bağımsız
+    kipte programı `DUR` ile bitirir (karar 48); altprogram kipinde ise `x`
+    pencerede kalacağı için çağıranı bozardı. Sessizce atmak yerine üretim
+    hatası veriliyor: `Subprogram entry cannot yield N value(s)`. `yield ()`
+    ise geçerlidir ve `DON` üretir.
+
+71. **`ornekler/selam.ceky` kaldırıldı.** Montaj sürümü yalnızca `.flow`
+    `entry`'si `DON` edemediği için vardı; `--altprogram` bu boşluğu
+    kapattığından kabuk altprogramı artık saf `.flow`
+    (`ornekler/selam.flow`). Kabuk testlerinin sektör sayısı beklentileri de
+    sabit yazılmak yerine ikilinin uzunluğundan hesaplanıyor.
+
+72. **`SAYAC_KOMUT` ayrı bir sayaç değil, `dongu`'nun bir kesitidir.** Sıcak
+    yolda ikinci bir artırma yapmak yerine son sıfırlama anındaki `dongu`
+    saklanıyor ve fark okunuyor. Davranış aynı, komut başına maliyet sıfır.
+
+73. **Dökülme sayaçları yalnızca pencere basıncını sayar.** `dok`/`doldur`
+    tek geçiş noktasıdır; `BAGLAM_KAYDET`/`BAGLAM_YUKLE` dökülme alanını
+    toptan taşıdığı hâlde sayaçlara girmez. Ölçülmek istenen, yürüyen kodun
+    8 yuvalık pencereye yaptığı baskıdır; bağlam aktarımı onu maskelerdi.
+
+74. **Sayaçlar `yurutmeyi_sifirla` ile temizlenir.** Hata ayıklayıcının `r`
+    tuşu ve yeniden yükleme, komut sayacını zaten sıfırlıyordu; telemetrinin
+    de aynı anlamı taşıması için üçü birlikte sıfırlanıyor.
+
+75. **Kıyaslama `CIKIS` yazmıyor.** Şartnamedeki rapor satırı `(CIKIS: 0)`
+    diyor, ama `CIKIS` yazmak altprogram kipinde makineyi durdurur ve kabuğa
+    dönüşü imkânsız kılardı. Satır metin olarak basılıyor; bağımsız kipte
+    gövde `DUR` ile bitiyor ve emülatörün çıkış kodu gerçekten 0 oluyor.
+
+76. **Collatz üst sınırı parametre değil sabit.** Parametreli sürümde yerel
+    sayısı 6, tepe derinlik tam 8 oluyordu; sınırda pay kalmadığı için yalın
+    bir çağıranın altında bile 113188 dökülme ölçüldü. Sabit, yerel sayısını
+    5'e ve tepeyi 7'ye indirip ölçümü sıfıra çekti. Şartnamedeki "4 yerel"
+    hedefine en yakın, algoritmayı bozmayan biçim bu.
+
+77. **Kıyaslama `1..500` koşuyor.** Şartnamenin §2 metni "1'den 5000'e"
+    diyor, §3'teki beklenen çıktı ise `collatz(1..500)` ve `143 adim`. İkisi
+    çelişiyor; doğrulanabilir olan ikincisi seçildi (1..500 için en uzun
+    zincir gerçekten 143 adımdır, n = 327). 5000'e kadar da taşma olmazdı
+    (tepe değer 1.570.824 < 2^30), yalnızca süre uzardı.
+
+78. **Bütçe denetimi çağrı zinciri üzerinden yapılıyor.** Şartname bütçeyi
+    fonksiyon başına ("yerel sayısı + 2") tanımlıyordu. Öyle uygulandığında
+    `collatz_opt` "4 + 4 = 8/8, dökülme yok" raporluyor ama çalışırken 89 063
+    kez döküyordu: `entry`'nin çerçeve işaretçisi, çağrılan akışın çerçevesinin
+    altında duruyor. Fonksiyon başına denetim sıfır-dökülme sözünü tutamaz, bu
+    yüzden kod üreteci çağrı yerlerini de kaydedip grafiği çözüyor.
+
+79. **`taban_pencere == 0` bütçeyi zorlamaz.** Dökülme bu mimaride bir hata
+    değil, donanımın hizmetidir. Bütçe denetimini varsayılan olarak açmak
+    `sh.flow` (zincir 17) ve `bench.flow` (18) gibi geçerli programları
+    reddederdi. Sıfırdan büyük bir taban bildirmek ise açık bir sıfır-dökülme
+    talebidir; asıl denetim orada devreye girer.
+
+80. **Özyineleme, taban bildirildiğinde hata.** Çağrı grafiğindeki döngünün
+    derinliği çalışma zamanında belirlenir; hiçbir statik bütçe onu
+    sınırlayamaz. Taban 0'da özyineleme serbesttir ve `--istatistik` çıktısı
+    "alt sınır" diye işaretlenir.
+
+81. **`yazmac()` donanım sınırında kaldı, bütçe ayrı denetleniyor.** İkisini
+    birleştirmek dar bir bütçede "adreslenemiyor" diyordu; oysa sorun
+    adresleme değil bütçedir. `Yk` alanı 3 bit olduğu için 8 sınırı her
+    hâlükârda geçerli; bütçe aşımı üretim bittiğinde şartnamedeki mesajla
+    bildiriliyor.
+
+82. **Kabuğun taban penceresi 7'den 4'e indirildi.** Şartname "4-5 yuva"
+    varsayıyordu, ölçüm 7 verdi — altprograma tek yuva kalıyordu ve §5.B'nin
+    istediği sıfır-dökülme aritmetik olarak imkânsızdı. `sh.flow`'da iki
+    değişiklik (`read_line`'ın dönüşünü bağlamamak, DMA döngüsünü ayrı akışa
+    almak) tabanı 4'e indirdi. Bu, her altprogramın işine yarar.
+
+83. **`--taban-pencere 5` reddediliyor, `4` kabul ediliyor.** Şartnamenin
+    §5.B'si `collatz_opt`'u 5 ile derlemeyi söylüyor; ölçülen taban 4 olduğu
+    ve iş yükü 4 yuva istediği için 5 (kullanılabilir 3) doğru biçimde
+    reddediliyor. Doğrulama gerçek tabanla, yani 4 ile yapılıyor.
+
+84. **`collatz_opt` sonuçlarını basmıyor.** Dört yuvalık bütçede onluk
+    yazdırma bile sığmıyor (bir sayıyı basmak dörtten fazla yuva ister).
+    Program ölçümleri `@data` çerçevesinde bırakıyor; test çerçeveyi arena
+    işaretçisinden geriye sayarak okuyor, adres sabit yazılmıyor.
+
+85. **Bütçe aşımı artık önce tahliyeyle karşılanıyor.** Şartname bunu istedi
+    ve yan etkisi şu: `Value lives 8 slots deep` hatası pratikte ortadan
+    kalktı — dokuz yerelli bir akış artık hata vermiyor, çerçeve açıyor.
+    Donanım sınırı (`Yk` alanı 3 bit) yerinde duruyor, yalnızca ona
+    dayanmıyoruz.
+
+86. **Çerçeve açan akışta parametreler de taşınıyor.** Şartname §2.2
+    parametrelerin pencerede kalmasını söylüyordu. Öyle uygulandığında
+    `print_hex` taban 4'te 5 yuva istiyor ve §5.B'nin sıfır-dökülme kanıtı
+    çöküyordu: pencerede kalan her değişken çağrılanın çerçevesinin altında
+    canlı kalır. Çerçeve açan akış "hepsi ya da hiçbiri" davranıyor; ölçüm
+    zinciri 11'den 4'e indirdi.
+
+87. **Çağrı yapan akışlar, sığsalar bile tahliye ediliyor.** Yalnızca "kendi
+    değişkenleri sığmıyor" ölçütü zinciri görmüyor. Taban bildirildiğinde
+    çağrı yapan her akış çerçeve açar; yaprak akışlar (`put_glyph`,
+    `hex_hane`) pencerede kalıp hızlı yolda kalmaya devam eder.
+
+88. **Çerçeve, tahsis tepesine göre negatif ofsetle adreslenir.** Değişken
+    ofsetleri gövde üretilmeden önce bilinmek zorunda; bu yüzden bildirim
+    sayısı anlamsal çözümlemede önceden çıkarılıyor (`akis_olcusu`) ve çerçeve
+    boyutu akışa girmeden sabitleniyor.
+
+89. **Her bildirim yerine kalıcı bir çerçeve yuvası ayrılıyor.** Blok
+    kapsamları ad çözümlemesinde geri alınıyor ama yuva sayacı geri
+    alınmıyor: aynı adı kullanan farklı bloklar birbirinin değerini ezmesin
+    diye. Döngü içindeki bildirim tek yuva kullanır ve her yineleme değeri
+    tazeler.
+
+90. **`__cerceve_ptr` kullanılmasa da üretiliyor.** Diskten yüklenen program
+    yalnız kodunu taşır; işaretçiyi kendisini çalıştıran imajdan devralması
+    gerekir. Arena işaretçisiyle aynı gerekçe (karar 63).
 
 ## Yığın penceresi
 

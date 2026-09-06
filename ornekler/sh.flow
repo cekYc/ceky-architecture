@@ -264,6 +264,20 @@ flow komut_bellek() =>
     print_nl()
 [: end :]
 
+-- 'adet' sektoru 'lba'dan baslayarak kod bolgesindeki 'yukleme' ofsetine
+-- aktarir. Ayri bir akis olmasinin nedeni pencere butcesidir: dongunun sayaci
+-- komut_kos'ta yasasaydi kod_cagir cagrisi sirasinda da yuva isgal ederdi ve
+-- altprograma kalan taban pencere bir yuva daralirdi.
+flow sektorleri_yukle(cell lba, cell adet, cell yukleme) =>
+    @io[0xFE15] <~ 1
+    0 ~> cell i
+    loop i < adet =>
+        sektor_oku(lba + i, 0x40000000 | (yukleme + (i * 64)))
+        i + 1 ~> i
+    [: end :]
+    @io[0xFE15] <~ 0
+[: end :]
+
 -- Diskteki programi kod bolgesine yukleyip alt yordam olarak cagirir.
 --
 -- Uretilen kod konum bagimlidir; program kabugun uzerine binmesin diye
@@ -278,21 +292,14 @@ flow komut_kos(cell ws) =>
         yield ()
     [: end :]
 
-    ws[t + 7] ~> cell yukleme
-    guard yukleme >= 0x1000 else =>
+    guard ws[t + 7] >= 0x1000 else =>
         yaz4("[YUK" as pack, "LEME" as pack, " OFS" as pack, "ETI " as pack)
         yaz4("KABU" as pack, "GA C" as pack, "AKIS" as pack, "IR]" as pack)
         print_nl()
         yield ()
     [: end :]
 
-    @io[0xFE15] <~ 1
-    0 ~> cell i
-    loop i < ws[t + 5] =>
-        sektor_oku(ws[t + 4] + i, 0x40000000 | (yukleme + (i * 64)))
-        i + 1 ~> i
-    [: end :]
-    @io[0xFE15] <~ 0
+    sektorleri_yukle(ws[t + 4], ws[t + 5], ws[t + 7])
 
     guard @io[0xFE13] == 0 else =>
         yaz4("[DIS" as pack, "K HA" as pack, "TASI" as pack, "]" as pack)
@@ -300,7 +307,7 @@ flow komut_kos(cell ws) =>
         yield ()
     [: end :]
 
-    kod_cagir(yukleme + ws[t + 6])
+    kod_cagir(ws[t + 7] + ws[t + 6])
 [: end :]
 
 -- ===========================================================================
@@ -316,10 +323,13 @@ entry main =>
     -- Donguden yalnizca 'cikis' komutu CIKIS yazmacini yazarak cikar.
     loop 1 == 1 =>
         yaz4("ceky" as pack, "-os>" as pack, " " as pack, "" as pack)
-        read_line(ws + 64, 79) ~> (cell uzunluk)
+        -- Donen adet baglanmaz: bos satir, tamponun ilk glifinin sonlandirici
+        -- olmasindan anlasilir. Bir yerel eksigi, altprograma kalan taban
+        -- pencereyi bir yuva genisletir.
+        read_line(ws + 64, 79)
         print_nl()
 
-        guard uzunluk == 0 else =>
+        guard ws[64] == 0 else =>
             satiri_ayir(ws + 64, ws + 144, ws + 160)
             0 ~> cell tanindi
 

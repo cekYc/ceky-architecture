@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 
 use crate::cevre::TamponIo;
+use crate::dil::UretimAyarlari;
 use crate::disk_imaji::imaj_olustur_secenekli;
 use crate::ikili::Ikili;
 use crate::{CalismaDurumu, Cpu, DiskAygiti};
@@ -17,36 +18,62 @@ use crate::{CalismaDurumu, Cpu, DiskAygiti};
 /// Diskten yüklenen programların kod tabanı; kabuğun kodunun üstünde durur.
 const DISK_KOD_TABANI: u32 = 0x2000;
 
-/// `.flow` kaynaklarını derleyip ikiliye çevirir.
-fn flow_ikili(yollar: &[&str], kod_tabani: u32) -> Ikili {
+/// `.flow` kaynaklarını verilen ayarlarla derleyip ikiliye çevirir.
+fn flow_ikili(yollar: &[&str], ayarlar: UretimAyarlari) -> Ikili {
     let yollar: Vec<PathBuf> = yollar.iter().map(PathBuf::from).collect();
-    let (montaj, _) = crate::dil::derle_dosyalari_tabanli(&yollar, true, kod_tabani)
+    let (montaj, _) = crate::dil::derle_dosyalari_ayarli(&yollar, ayarlar)
         .unwrap_or_else(|h| panic!("derleme basarili olmali: {h}"));
     crate::derleyici::derle(&montaj)
         .unwrap_or_else(|h| panic!("uretilen montaj derlenmeli: {h}\n{montaj}"))
 }
 
-/// `.ceky` kaynağını ikiliye çevirir.
-fn ceky_ikili(yol: &str) -> Ikili {
-    let kaynak = std::fs::read_to_string(yol).unwrap_or_else(|e| panic!("{yol} okunmali: {e}"));
-    crate::derleyici::derle(&kaynak).unwrap_or_else(|h| panic!("{yol} derlenmeli: {h}"))
+/// Kabuğun altında koşacak bir programın ayarları: kabuğun üstüne yerleşir ve
+/// `DON` ile denetimi geri verir.
+fn altprogram_ayarlari() -> UretimAyarlari {
+    UretimAyarlari {
+        kod_tabani: DISK_KOD_TABANI,
+        altprogram: true,
+        ..Default::default()
+    }
 }
 
 /// Kabuğun ikilisi.
 fn kabuk() -> Ikili {
-    flow_ikili(&["ornekler/sh.flow"], 0)
+    flow_ikili(&["ornekler/sh.flow"], UretimAyarlari::default())
 }
 
-/// Testlerin kullandığı disk: DEMO kendi `CIKIS`'ini yazıp makineyi durdurur,
-/// SELAM ise `DON` ile kabuğa geri döner.
+/// Testlerin kullandığı disk: DEMO bağımsız program olarak derlendiği için
+/// kendi `CIKIS`'ini yazıp makineyi durdurur; SELAM ise `--altprogram` ile
+/// derlendiği için `DON` ederek kabuğa geri döner.
 fn disk() -> DiskAygiti {
     diski_kur(&[
-        (
-            "DEMO".to_string(),
-            flow_ikili(&["ornekler/demo_stdlib.flow"], DISK_KOD_TABANI),
-        ),
-        ("SELAM".to_string(), ceky_ikili("ornekler/selam.ceky")),
+        ("DEMO".to_string(), demo_ikili()),
+        ("SELAM".to_string(), selam_ikili()),
     ])
+}
+
+/// Bağımsız program: kendi `CIKIS`'ini yazar.
+fn demo_ikili() -> Ikili {
+    flow_ikili(
+        &["ornekler/demo_stdlib.flow"],
+        UretimAyarlari {
+            kod_tabani: DISK_KOD_TABANI,
+            ..Default::default()
+        },
+    )
+}
+
+/// Saf `.flow` ile yazılmış, kabuğa dönen altprogram.
+fn selam_ikili() -> Ikili {
+    flow_ikili(&["ornekler/selam.flow"], altprogram_ayarlari())
+}
+
+/// `selam.flow`'un konsola bastığı metin.
+const SELAM_METNI: &str = "[SELAM: .flow ile calisiyorum]";
+
+/// Programın kaç sektör tuttuğu; beklenen `ls` çıktısı buradan kurulur.
+fn sektor_adedi(ikili: &Ikili) -> usize {
+    ikili.kod.len().div_ceil(crate::cevre::SEKTOR_BOYU)
 }
 
 fn diski_kur(programlar: &[(String, Ikili)]) -> DiskAygiti {
@@ -85,8 +112,11 @@ fn sartname_senaryosu_ls_kos_demo_cikis() {
     // 1) Kabuk acilir ve istem basar.
     assert!(metin.starts_with("CEKY-OS hazir.\nceky-os> "), "{metin}");
     // 2) ls, diskteki programlari sartnamedeki bicimde listeler.
-    assert!(metin.contains("[PROGRAMLAR]\n  1. DEMO     (7 sektor)\n"), "{metin}");
-    assert!(metin.contains("  2. SELAM    (1 sektor)\n"), "{metin}");
+    let demo_satiri = format!("  1. DEMO     ({} sektor)\n", sektor_adedi(&demo_ikili()));
+    assert!(metin.contains("[PROGRAMLAR]\n"), "{metin}");
+    assert!(metin.contains(&demo_satiri), "{metin}");
+    let selam_satiri = format!("  2. SELAM    ({} sektor)\n", sektor_adedi(&selam_ikili()));
+    assert!(metin.contains(&selam_satiri), "{metin}");
     // 3) Diskten yuklenen programin ciktisi konsolda gorunur.
     assert!(metin.contains("CEKY\n7F00ABCD\n0\n123456\n-9876\n"), "{metin}");
     // 4) Kabuk 0 koduyla sonlanir. DEMO kendi CIKIS'ini yazdigi icin makineyi
@@ -96,25 +126,48 @@ fn sartname_senaryosu_ls_kos_demo_cikis() {
 
 #[test]
 fn donen_program_sonrasi_kabuk_devam_eder() {
-    // SELAM, DUR/CIKIS yerine DON ile bittigi icin denetim kabuga geri gelir.
+    // SELAM `--altprogram` ile derlendigi icin DUR/CIKIS yerine DON eder ve
+    // denetim kabuga geri gelir.
     let (metin, kod) = kabugu_kos("kos SELAM\nls\ncikis\n");
-    assert!(
-        metin.contains("[SELAM: diskten yuklendim, kabuga donuyorum]\n"),
-        "{metin}"
-    );
+    assert!(metin.contains(&format!("{SELAM_METNI}\n")), "{metin}");
     // Programdan sonra istem yeniden basilmis ve ls islenmis olmali.
-    let sonrasi = metin.split("kabuga donuyorum]\n").nth(1).unwrap_or("");
+    let sonrasi = metin.split(SELAM_METNI).nth(1).unwrap_or("");
     assert!(sonrasi.contains("[PROGRAMLAR]"), "kabuk devam etmedi: {metin}");
     assert_eq!(kod, Some(0), "kabuk kendi 'cikis' komutuyla kapanmali");
+}
+
+#[test]
+fn altprogram_kipi_olmadan_kabuk_kilitlenir() {
+    // Ayni kaynak bagimsiz kipte derlenirse `entry` DUR ile biter: program
+    // ciktisini basar ama makine orada durur, kabuk devam edemez.
+    let bagimsiz = flow_ikili(
+        &["ornekler/selam.flow"],
+        UretimAyarlari {
+            kod_tabani: DISK_KOD_TABANI,
+            ..Default::default()
+        },
+    );
+    let disk = diski_kur(&[("SELAM".to_string(), bagimsiz)]);
+    let (metin, _) = kabugu_diskle_kos("kos SELAM\nls\ncikis\n", disk);
+    assert!(metin.contains(SELAM_METNI), "{metin}");
+    let sonrasi = metin.split(SELAM_METNI).nth(1).unwrap_or("");
+    assert!(
+        !sonrasi.contains("[PROGRAMLAR]"),
+        "DUR ile biten program kabugu durdurmaliydi: {metin}"
+    );
 }
 
 // --- ls / liste ---------------------------------------------------------------
 
 #[test]
 fn ls_bos_diskte_yalnizca_basligi_basar() {
-    let disk = diski_kur(&[("SELAM".to_string(), ceky_ikili("ornekler/selam.ceky"))]);
+    let disk = diski_kur(&[("SELAM".to_string(), selam_ikili())]);
     let (metin, _) = kabugu_diskle_kos("ls\ncikis\n", disk);
-    assert!(metin.contains("[PROGRAMLAR]\n  1. SELAM    (1 sektor)\n"), "{metin}");
+    let satir = format!(
+        "[PROGRAMLAR]\n  1. SELAM    ({} sektor)\n",
+        sektor_adedi(&selam_ikili())
+    );
+    assert!(metin.contains(&satir), "{metin}");
     assert!(!metin.contains("  2. "), "tek girdi olmali: {metin}");
 }
 
@@ -147,7 +200,7 @@ fn kos_kabuga_cakisan_yukleme_ofsetini_reddeder() {
     // Kod tabani 0 olan program kabugun kendi kodunun uzerine binerdi.
     let disk = diski_kur(&[(
         "SIFIR".to_string(),
-        flow_ikili(&["ornekler/demo_stdlib.flow"], 0),
+        flow_ikili(&["ornekler/demo_stdlib.flow"], UretimAyarlari::default()),
     )]);
     let (metin, kod) = kabugu_diskle_kos("kos SIFIR\ncikis\n", disk);
     assert!(metin.contains("[YUKLEME OFSETI KABUGA CAKISIR]\n"), "{metin}");
@@ -158,7 +211,7 @@ fn kos_kabuga_cakisan_yukleme_ofsetini_reddeder() {
 #[test]
 fn kos_fazla_bosluga_dayanir() {
     let (metin, _) = kabugu_kos("   kos    SELAM   \ncikis\n");
-    assert!(metin.contains("[SELAM: diskten yuklendim"), "{metin}");
+    assert!(metin.contains(SELAM_METNI), "{metin}");
 }
 
 // --- yardim / bellek ----------------------------------------------------------
@@ -234,7 +287,10 @@ fn diskli_kos(kaynak: &str, disk: DiskAygiti) -> (String, Option<u32>) {
     ));
     std::fs::write(&gecici, kaynak).expect("gecici kaynak yazilir");
     let sonuc = std::panic::catch_unwind(|| {
-        flow_ikili(&[gecici.to_str().expect("utf-8 yol")], 0)
+        flow_ikili(
+            &[gecici.to_str().expect("utf-8 yol")],
+            UretimAyarlari::default(),
+        )
     });
     let _ = std::fs::remove_file(&gecici);
     let ikili = sonuc.unwrap_or_else(|_| panic!("kaynak derlenmeli"));
@@ -250,25 +306,440 @@ fn diskli_kos(kaynak: &str, disk: DiskAygiti) -> (String, Option<u32>) {
     (metin, cpu.cikis_kodu())
 }
 
+/// SELAM'i 0x2000'e yukleyen `.flow` parcasi; sektor adedi ikiliden gelir.
+fn selami_yukle_kaynagi(adet: usize) -> String {
+    format!(
+        "    @io[0xFE15] <~ 1\n    \
+         0 ~> cell i\n    \
+         loop i < {adet} =>\n        \
+         @io[0xFE10] <~ (1 + i)\n        \
+         @io[0xFE11] <~ (0x40002000 + (i * 64))\n        \
+         @io[0xFE12] <~ 1\n        \
+         i + 1 ~> i\n    \
+         [: end :]\n    \
+         @io[0xFE15] <~ 0\n"
+    )
+}
+
 #[test]
 fn kod_cagir_diskten_yuklenen_programa_dalip_geri_doner() {
-    // SELAM tek sektordur ve 0x2000 tabani icin derlenmistir.
-    let disk = diski_kur(&[("SELAM".to_string(), ceky_ikili("ornekler/selam.ceky"))]);
-    let kaynak = "include \"kutuphane/stdlib.flow\"\n                  entry main =>\n                      print_pack(\"ONCE\" as pack)\n                      print_nl()\n                      @io[0xFE15] <~ 1\n                      @io[0xFE10] <~ 1\n                      @io[0xFE11] <~ 0x40002000\n                      @io[0xFE12] <~ 1\n                      @io[0xFE15] <~ 0\n                      kod_cagir(0x2000)\n                      print_pack(\"SONR\" as pack)\n                      print_nl()\n                      @io[0xFE04] <~ 0\n[: end :]\n";
-    let (metin, kod) = diskli_kos(kaynak, disk);
-    assert_eq!(
-        metin,
-        "ONCE\n[SELAM: diskten yuklendim, kabuga donuyorum]\nSONR\n"
+    let selam = selam_ikili();
+    let disk = diski_kur(&[("SELAM".to_string(), selam.clone())]);
+    let kaynak = format!(
+        "include \"kutuphane/stdlib.flow\"\n\
+         entry main =>\n    \
+         print_pack(\"ONCE\" as pack)\n    \
+         print_nl()\n\
+         {}    \
+         kod_cagir(0x2000)\n    \
+         print_pack(\"SONR\" as pack)\n    \
+         print_nl()\n    \
+         @io[0xFE04] <~ 0\n[: end :]\n",
+        selami_yukle_kaynagi(sektor_adedi(&selam))
     );
+    let (metin, kod) = diskli_kos(&kaynak, disk);
+    assert_eq!(metin, format!("ONCE\n{SELAM_METNI}\nSONR\n"));
     assert_eq!(kod, Some(0), "kod_cagir sonrasi akis devam etmeli");
 }
 
 #[test]
 fn kod_cagir_ust_uste_cagrilabilir() {
     // Trambolin her cagrida yeniden yamalanir; ikinci cagri da calismali.
-    let disk = diski_kur(&[("SELAM".to_string(), ceky_ikili("ornekler/selam.ceky"))]);
-    let kaynak = "entry main =>\n                      @io[0xFE15] <~ 1\n                      @io[0xFE10] <~ 1\n                      @io[0xFE11] <~ 0x40002000\n                      @io[0xFE12] <~ 1\n                      @io[0xFE15] <~ 0\n                      kod_cagir(0x2000)\n                      kod_cagir(0x2000)\n                      @io[0xFE04] <~ 0\n[: end :]\n";
-    let (metin, kod) = diskli_kos(kaynak, disk);
-    assert_eq!(metin.matches("[SELAM:").count(), 2, "{metin}");
+    let selam = selam_ikili();
+    let disk = diski_kur(&[("SELAM".to_string(), selam.clone())]);
+    let kaynak = format!(
+        "entry main =>\n\
+         {}    \
+         kod_cagir(0x2000)\n    \
+         kod_cagir(0x2000)\n    \
+         @io[0xFE04] <~ 0\n[: end :]\n",
+        selami_yukle_kaynagi(sektor_adedi(&selam))
+    );
+    let (metin, kod) = diskli_kos(&kaynak, disk);
+    assert_eq!(metin.matches(SELAM_METNI).count(), 2, "{metin}");
     assert_eq!(kod, Some(0));
+}
+
+#[test]
+fn altprogram_yerelleri_cagiranin_penceresini_bozmaz() {
+    // Altprogram uc yerel birakarak biter; DON'dan onceki AT temizligi
+    // olmasa cagiranin yerelleri kayar ve yanlis deger basilirdi.
+    let gecici = std::env::temp_dir().join(format!("ceky_altyerel_{}.flow", std::process::id()));
+    std::fs::write(
+        &gecici,
+        "include \"kutuphane/stdlib.flow\"\n         entry main =>\n             11 ~> cell a\n             22 ~> cell b\n             33 ~> cell c\n             print_int(a + b + c)\n             print_nl()\n[: end :]\n",
+    )
+    .expect("gecici kaynak yazilir");
+    let alt = flow_ikili(
+        &[gecici.to_str().expect("utf-8 yol")],
+        altprogram_ayarlari(),
+    );
+    let _ = std::fs::remove_file(&gecici);
+
+    let disk = diski_kur(&[("SELAM".to_string(), alt.clone())]);
+    let kaynak = format!(
+        "include \"kutuphane/stdlib.flow\"\n\
+         entry main =>\n    \
+         7 ~> cell x\n    \
+         9 ~> cell y\n\
+         {}    \
+         kod_cagir(0x2000)\n    \
+         print_int(x)\n    \
+         print_int(y)\n    \
+         print_nl()\n    \
+         @io[0xFE04] <~ 0\n[: end :]\n",
+        selami_yukle_kaynagi(sektor_adedi(&alt))
+    );
+    let (metin, kod) = diskli_kos(&kaynak, disk);
+    assert_eq!(metin, "66\n79\n", "cagiranin yerelleri bozuldu: {metin}");
+    assert_eq!(kod, Some(0));
+}
+
+// --- Kıyaslama paketi (ornekler/bench.flow) -----------------------------------
+//
+// Bağımsız koşular da burada duruyor: derleme/disk/emülatör boru hattını kuran
+// yardımcılar bu modülde.
+
+/// `.flow` ikilisini diske gerek duymadan koşturur.
+fn ikiliyi_kos(ikili: &Ikili, azami_adim: u64) -> (String, Option<u32>) {
+    let mut cpu = Cpu::yeni();
+    let io = TamponIo::yeni();
+    let cikti = io.cikti_tutamaci();
+    cpu.io_ayarla(Box::new(io));
+    cpu.ikiliyi_yukle(ikili).expect("ikili yuklenmeli");
+    let durum = cpu
+        .calistir(azami_adim)
+        .unwrap_or_else(|t| panic!("tuzak: {t}"));
+    assert!(
+        matches!(durum, CalismaDurumu::Durdu(_)),
+        "program durmadi: {durum:?}"
+    );
+    let metin = String::from_utf8(cikti.lock().unwrap().clone()).expect("ASCII cikti");
+    (metin, cpu.cikis_kodu())
+}
+
+/// Rapordaki `  <etiket> ... : <sayi>` satırından sayıyı çeker.
+fn olcum(blok: &str, etiket: &str) -> i64 {
+    let satir = blok
+        .lines()
+        .find(|l| l.trim_start().starts_with(etiket))
+        .unwrap_or_else(|| panic!("'{etiket}' satiri yok:\n{blok}"));
+    let (_, deger) = satir.rsplit_once(':').expect("iki nokta");
+    deger
+        .trim()
+        .trim_end_matches(" adim")
+        .parse()
+        .unwrap_or_else(|e| panic!("'{satir}' sayiya cevrilemedi: {e}"))
+}
+
+/// Raporu iki teste ayırır.
+fn bloklar(metin: &str) -> (String, String) {
+    let (bir, iki) = metin
+        .split_once("[2/2]")
+        .unwrap_or_else(|| panic!("ikinci test blogu yok:\n{metin}"));
+    (bir.to_string(), iki.to_string())
+}
+
+#[test]
+fn bench_bagimsiz_rapor_uretir() {
+    let (metin, _) = ikiliyi_kos(&flow_ikili(&["ornekler/bench.flow"], UretimAyarlari::default()), 30_000_000);
+
+    assert!(metin.starts_with(&format!("{}\n   CEKY 31-BIT BENCHMARK SUITE\n", "=".repeat(40))), "{metin}");
+    assert!(metin.contains("[1/2] Spill-Heavy: fib(18)\n"), "{metin}");
+    assert!(metin.contains("[2/2] In-Window: collatz(1..500)\n"), "{metin}");
+    assert!(metin.ends_with("BENCHMARK TAMAMLANDI (CIKIS: 0)\n"), "{metin}");
+
+    let (bir, iki) = bloklar(&metin);
+    // Sartnamedeki dogrulanabilir degerler.
+    assert_eq!(olcum(&bir, "Sonuc"), 2584, "fib(18)");
+    assert_eq!(olcum(&iki, "En Uzun"), 143, "1..500 icin en uzun Collatz zinciri");
+}
+
+#[test]
+fn bench_fib_dokulme_dolma_dengesini_korur() {
+    let (metin, _) = ikiliyi_kos(&flow_ikili(&["ornekler/bench.flow"], UretimAyarlari::default()), 30_000_000);
+    let (bir, _) = bloklar(&metin);
+
+    let dokulme = olcum(&bir, "Dokulme");
+    let dolma = olcum(&bir, "Dolma");
+    assert!(dokulme > 1000, "ozyinelemeli fib pencereyi tasirmali: {dokulme}");
+    // Yigin cagri oncesindeki derinligine dondugu icin her dokulen sozcuk
+    // geri cekilmis olmalidir.
+    assert_eq!(dokulme, dolma, "dokulme/dolma dengesi bozuldu:\n{bir}");
+
+    let komut = olcum(&bir, "Komut");
+    assert!(komut > dokulme, "komut sayisi dokulmeden buyuk olmali");
+}
+
+#[test]
+fn bench_collatz_bagimsiz_kosuda_dokulmez() {
+    let (metin, _) = ikiliyi_kos(&flow_ikili(&["ornekler/bench.flow"], UretimAyarlari::default()), 30_000_000);
+    let (_, iki) = bloklar(&metin);
+
+    assert_eq!(olcum(&iki, "Dokulme"), 0, "in-window is yuku dokulmemeli:\n{iki}");
+    assert_eq!(olcum(&iki, "Dolma"), 0, "{iki}");
+    assert!(iki.contains("Spill/Op : % 0.0"), "{iki}");
+}
+
+#[test]
+fn bench_olcumler_toplam_komut_sayisinin_altinda_kalir() {
+    // Sayac sifirlanmasaydi ikinci olcum birincisini de icerir ve iki olcumun
+    // toplami makinenin toplam komut sayisini asardi.
+    let ikili = flow_ikili(&["ornekler/bench.flow"], UretimAyarlari::default());
+    let (metin, _) = ikiliyi_kos(&ikili, 30_000_000);
+    let (bir, iki) = bloklar(&metin);
+
+    let mut cpu = Cpu::yeni();
+    cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+    cpu.calistir(30_000_000).expect("tuzaksiz bitmeli");
+    let toplam = cpu.dongu() as i64;
+
+    let birinci = olcum(&bir, "Komut");
+    let ikinci = olcum(&iki, "Komut");
+    assert!(birinci > 0 && ikinci > 0);
+    assert!(
+        birinci + ikinci < toplam,
+        "olcumler birikmis gorunuyor: {birinci} + {ikinci} >= {toplam}"
+    );
+}
+
+#[test]
+fn sayac_sifirlamasi_flow_katmanindan_gorunur() {
+    // Ayni is yuku iki kez olculur; arada SAYAC_KOMUT sifirlanir. Sifirlama
+    // calismasaydi ikinci olcum birincinin yaklasik iki kati olurdu.
+    let gecici = std::env::temp_dir().join(format!("ceky_sayac_{}.flow", std::process::id()));
+    std::fs::write(
+        &gecici,
+        "include \"kutuphane/stdlib.flow\"\n\
+         flow yuk() =>\n    \
+         0 ~> cell i\n    \
+         loop i < 200 =>\n        i + 1 ~> i\n    [: end :]\n[: end :]\n\
+         entry main =>\n    \
+         @io[0xFE09] <~ 0\n    \
+         yuk()\n    \
+         @io[0xFE09] ~> cell a\n    \
+         @io[0xFE09] <~ 0\n    \
+         yuk()\n    \
+         @io[0xFE09] ~> cell b\n    \
+         print_int(a)\n    \
+         print_nl()\n    \
+         print_int(b)\n    \
+         print_nl()\n[: end :]\n",
+    )
+    .expect("gecici kaynak yazilir");
+    let ikili = flow_ikili(
+        &[gecici.to_str().expect("utf-8 yol")],
+        UretimAyarlari::default(),
+    );
+    let _ = std::fs::remove_file(&gecici);
+
+    let (metin, _) = ikiliyi_kos(&ikili, 1_000_000);
+    let sayilar: Vec<i64> = metin
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.parse().expect("sayi"))
+        .collect();
+    assert_eq!(sayilar.len(), 2, "{metin}");
+    let (a, b) = (sayilar[0], sayilar[1]);
+    assert!(a > 200, "is yuku olculmus olmali: {a}");
+    // Ikinci olcum, arada birkac komut fark disinda birincinin aynisi olmali.
+    assert!(
+        (a - b).abs() <= 8,
+        "sayac sifirlanmamis gorunuyor: {a} -> {b}"
+    );
+}
+
+#[test]
+fn bench_kabuk_altinda_kosup_geri_doner() {
+    // Sartname 4: kos BENCH bitince istem guvenle geri gelmelidir.
+    let bench = flow_ikili(&["ornekler/bench.flow"], altprogram_ayarlari());
+    let disk = diski_kur(&[("BENCH".to_string(), bench)]);
+    let (metin, kod) = kabugu_diskle_kos("kos BENCH\nls\nbellek\ncikis\n", disk);
+
+    assert!(metin.contains("CEKY 31-BIT BENCHMARK SUITE"), "{metin}");
+    assert!(metin.contains("BENCHMARK TAMAMLANDI (CIKIS: 0)\n"), "{metin}");
+
+    // Sartname 5.2: kabugun penceresi kaymamis olmali.
+    let sonrasi = metin
+        .split("BENCHMARK TAMAMLANDI (CIKIS: 0)")
+        .nth(1)
+        .unwrap_or("");
+    assert!(sonrasi.contains("[PROGRAMLAR]\n  1. BENCH"), "ls bozuldu: {metin}");
+    assert!(sonrasi.contains("arena     : 0x000040CC\n"), "arena kaydi: {metin}");
+    assert_eq!(kod, Some(0), "kabuk kendi 'cikis' komutuyla kapanmali");
+}
+
+#[test]
+fn bench_kabuk_altinda_in_window_is_yuku_de_dokulur() {
+    // Pencere kuresel bir kaynaktir: kabugun kendi cercevesi (~5 yuva) altta
+    // durdugu icin bagimsiz kosuda sifir dokulen is yuku burada dokulur.
+    // Bu bir gerileme degil, mimarinin olculen davranisidir.
+    let bench = flow_ikili(&["ornekler/bench.flow"], altprogram_ayarlari());
+    let disk = diski_kur(&[("BENCH".to_string(), bench)]);
+    let (metin, _) = kabugu_diskle_kos("kos BENCH\ncikis\n", disk);
+    let (_, iki) = bloklar(&metin);
+
+    assert_eq!(olcum(&iki, "En Uzun"), 143, "sonuc yine dogru olmali");
+    assert!(
+        olcum(&iki, "Dokulme") > 0,
+        "derin cagiran altinda dokulme beklenir:\n{iki}"
+    );
+}
+
+// --- Taban pencere bütçesi (ornekler/collatz_opt.flow) ------------------------
+
+/// Kabuğun altprograma bıraktığı taban yuva sayısı.
+///
+/// `main`'in `ws`'i ve `tanindi`'si + `komut_kos`'un `ws`'i ve `t`'si.
+/// `src/dil/kod_uretec.rs` bu değeri `--taban-pencere` ile alır.
+const KABUK_TABAN_PENCERESI: usize = 4;
+
+/// Kabuğun altında koşan, bütçeye derlenmiş bir programın ayarları.
+fn butceli_altprogram_ayarlari() -> UretimAyarlari {
+    UretimAyarlari {
+        kod_tabani: DISK_KOD_TABANI,
+        altprogram: true,
+        taban_pencere: KABUK_TABAN_PENCERESI,
+        ..Default::default()
+    }
+}
+
+/// Kabuğu koşturur ve programın `@data` çerçevesini de geri verir.
+///
+/// Çerçeve `alloc` ile arenadan alındığı için tabanı arena işaretçisinden
+/// geriye sayılarak bulunur; adres sabit yazılmaz.
+fn kabugu_kosup_cerceve_oku(
+    komutlar: &str,
+    disk: DiskAygiti,
+    cerceve_boyu: u32,
+) -> (String, Vec<u32>) {
+    let ikili = kabuk();
+    let mut cpu = Cpu::yeni();
+    let io = TamponIo::girdiyle(komutlar.as_bytes());
+    let cikti = io.cikti_tutamaci();
+    cpu.io_ayarla(Box::new(io));
+    cpu.disk_tak(Some(disk));
+    cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+    cpu.calistir(40_000_000).expect("tuzaksiz bitmeli");
+
+    let arena = cpu.bellek_oku(crate::dil::kod_uretec::VERI_TABANI).expect("arena");
+    let taban = arena - cerceve_boyu;
+    let cerceve = (0..cerceve_boyu)
+        .map(|i| cpu.bellek_oku(taban + i).expect("cerceve sozcugu"))
+        .collect();
+    let metin = String::from_utf8(cikti.lock().unwrap().clone()).expect("ASCII");
+    (metin, cerceve)
+}
+
+#[test]
+fn collatz_opt_kabuk_altinda_hic_dokulmez() {
+    // Sartname 5.B: ayni is yuku butcesiz surumde 325348 sozcuk dokuyor.
+    let ikili = flow_ikili(&["ornekler/collatz_opt.flow"], butceli_altprogram_ayarlari());
+    let disk = diski_kur(&[("COLLATZ".to_string(), ikili)]);
+    let (metin, f) = kabugu_kosup_cerceve_oku("kos COLLATZ\ncikis\n", disk, 8);
+
+    assert!(metin.contains("kos COLLATZ\n.\n"), "program calismadi: {metin}");
+    assert_eq!(f[0], 143, "1..500 icin en uzun Collatz zinciri");
+    assert_eq!(f[5], 0, "SAYAC_DOKULME sifir olmali (olculen: {})", f[5]);
+    assert_eq!(f[6], 0, "SAYAC_DOLMA sifir olmali (olculen: {})", f[6]);
+    assert!(f[7] > 100_000, "is yuku gercekten kosmus olmali: {}", f[7]);
+}
+
+#[test]
+fn butcesiz_surum_ayni_kabuk_altinda_dokulur() {
+    // Karsilastirma noktasi: bench.flow'daki collatz cagri zinciri 7 yuvadir,
+    // kabugun 4 yuvalik tabaniyla toplam 11 eder ve dokulme kacinilmazdir.
+    let bench = flow_ikili(&["ornekler/bench.flow"], altprogram_ayarlari());
+    let disk = diski_kur(&[("BENCH".to_string(), bench)]);
+    let (metin, _) = kabugu_diskle_kos("kos BENCH\ncikis\n", disk);
+    let (_, iki) = bloklar(&metin);
+    assert!(
+        olcum(&iki, "Dokulme") > 100_000,
+        "butcesiz surum dokulmeliydi:\n{iki}"
+    );
+}
+
+#[test]
+fn collatz_opt_butce_asilirsa_derlenmez() {
+    // Bir yuva daha dar bir taban, ayni kaynagi reddeder.
+    let ayarlar = UretimAyarlari {
+        taban_pencere: KABUK_TABAN_PENCERESI + 1,
+        ..butceli_altprogram_ayarlari()
+    };
+    let hata = crate::dil::derle_dosyalari_ayarli(&[PathBuf::from("ornekler/collatz_opt.flow")], ayarlar)
+        .expect_err("bir yuva dar butce reddedilmeli")
+        .mesaj;
+    assert!(hata.contains("exceeds window budget"), "{hata}");
+    assert!(hata.contains("leaves only 3"), "{hata}");
+}
+
+// --- Otomatik çerçeve tahliyesi ------------------------------------------------
+
+/// Kabuğu koşturur; altprogramın kod alanına girdiği anda telemetri
+/// sayaçlarını sıfırlar, böylece ölçüm yalnızca altprogramı kapsar.
+///
+/// Kabuğun kendi çağrı zinciri 17 yuvadır ve açılışta dökülür; sayaç
+/// sıfırlanmasaydı ölçüm onu da sayardı.
+fn altprogrami_olcerek_kos(komutlar: &str, disk: DiskAygiti) -> (String, u64, u64) {
+    let ikili = kabuk();
+    let mut cpu = Cpu::yeni();
+    let io = TamponIo::girdiyle(komutlar.as_bytes());
+    let cikti = io.cikti_tutamaci();
+    cpu.io_ayarla(Box::new(io));
+    cpu.disk_tak(Some(disk));
+    cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+
+    let alt_taban = crate::KOD_BITI | DISK_KOD_TABANI;
+    let mut girdi = false;
+    for _ in 0..40_000_000u64 {
+        if cpu.calisiyor {
+            cpu.adimi_calistir().expect("tuzaksiz yurumeli");
+        } else {
+            break;
+        }
+        if !girdi && cpu.sk >= alt_taban {
+            cpu.bellek_yaz(crate::cevre::MMIO_SAYAC_DOKULME, 0).unwrap();
+            cpu.bellek_yaz(crate::cevre::MMIO_SAYAC_DOLMA, 0).unwrap();
+            girdi = true;
+        }
+    }
+    assert!(girdi, "altprogram hic calismadi");
+    let metin = String::from_utf8(cikti.lock().unwrap().clone()).expect("ASCII");
+    (metin, cpu.sayac_dokulme(), cpu.sayac_dolma())
+}
+
+#[test]
+fn stdlib_kabuk_altinda_cerceveyle_hic_dokulmez() {
+    // Sartname 5.B: zengin bir stdlib programi dar taban pencerede sifir
+    // donanimsal dokulmeyle kosmali.
+    let demo = flow_ikili(
+        &["kutuphane/stdlib.flow", "ornekler/demo_stdlib.flow"],
+        butceli_altprogram_ayarlari(),
+    );
+    let disk = diski_kur(&[("DEMO".to_string(), demo)]);
+    let (metin, dokulme, dolma) = altprogrami_olcerek_kos("kos DEMO\ncikis\n", disk);
+
+    assert!(
+        metin.contains("CEKY\n7F00ABCD\n0\n123456\n-9876\n"),
+        "cikti bozuldu: {metin}"
+    );
+    assert_eq!(dokulme, 0, "SAYAC_DOKULME sifir olmali");
+    assert_eq!(dolma, 0, "SAYAC_DOLMA sifir olmali");
+}
+
+#[test]
+fn stdlib_cercevesiz_ayni_kabuk_altinda_dokulur() {
+    // Karsilastirma: taban bildirilmeden derlenen ayni program pencereyi tasar.
+    let demo = flow_ikili(
+        &["kutuphane/stdlib.flow", "ornekler/demo_stdlib.flow"],
+        UretimAyarlari {
+            kod_tabani: DISK_KOD_TABANI,
+            altprogram: true,
+            ..Default::default()
+        },
+    );
+    let disk = diski_kur(&[("DEMO".to_string(), demo)]);
+    let (metin, dokulme, _) = altprogrami_olcerek_kos("kos DEMO\ncikis\n", disk);
+    assert!(metin.contains("123456\n-9876\n"), "{metin}");
+    assert!(dokulme > 0, "cercevesiz surum dokulmeliydi");
 }

@@ -57,11 +57,114 @@ pub fn gomulu_akislar() -> Vec<(&'static str, AkisImzasi)> {
     )]
 }
 
+/// Bir değişkenin nerede yaşadığı.
+///
+/// Donanım penceresi 8 yuvadır; `--taban-pencere` ile daralttığında bir akışın
+/// bütün değişkenleri oraya sığmayabilir. Sığmadığında değişkenler donanımsal
+/// dökülmeye terk edilmek yerine `@data` diyarındaki etkinleştirme
+/// çerçevesine taşınır.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Yerlesim {
+    /// Donanım penceresinde, `cerceve` modelindeki bir `Yk` yuvasında.
+    Pencere,
+    /// `@data` çerçevesinde, taban + `ofset` adresinde (`ofset >= 1`).
+    Cerceve(usize),
+}
+
+/// Bir akışın yerleşim planı için gereken ölçüler.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AkisOlcusu {
+    /// Gövdedeki değişken bildirimi sayısı; iç bloklar dâhildir.
+    ///
+    /// Her bildirim yerine bir çerçeve yuvası ayrılır. Aynı bildirim döngü
+    /// içinde tekrar çalışsa da tek yuva kullanır: her yineleme değeri tazeler.
+    pub yerel: usize,
+    /// Gövde başka bir akış çağırıyor mu.
+    ///
+    /// Çağrı varsa, pencerede kalan her değişken çağrılanın çerçevesinin
+    /// altında canlı kalır ve zincir birikir; bu yüzden çağrı yapan akışların
+    /// değişkenleri çerçeveye taşınır.
+    pub cagri_var: bool,
+}
+
+/// Gövdenin yerleşim ölçüsünü çıkarır.
+pub fn akis_olcusu(govde: &[Stmt]) -> AkisOlcusu {
+    let mut olcu = AkisOlcusu::default();
+    olc_govde(govde, &mut olcu);
+    olcu
+}
+
+fn olc_govde(govde: &[Stmt], olcu: &mut AkisOlcusu) {
+    for deyim in govde {
+        match deyim {
+            Stmt::FlowAssign { expr, target } => {
+                olc_ifade(expr, olcu);
+                match target {
+                    FlowTarget::Declare { .. } => olcu.yerel += 1,
+                    FlowTarget::MultiDeclare(hedefler) => olcu.yerel += hedefler.len(),
+                    FlowTarget::Assign(_) => {}
+                    FlowTarget::IndexAssign { index, .. } => olc_ifade(index, olcu),
+                }
+            }
+            Stmt::Alloc { size, .. } => {
+                olcu.yerel += 1;
+                olc_ifade(size, olcu);
+            }
+            Stmt::Loop { condition, body } => {
+                olc_ifade(condition, olcu);
+                olc_govde(body, olcu);
+            }
+            Stmt::Guard {
+                condition,
+                else_body,
+            } => {
+                olc_ifade(condition, olcu);
+                olc_govde(else_body, olcu);
+            }
+            Stmt::IoOut { reg, value } => {
+                olc_ifade(reg, olcu);
+                olc_ifade(value, olcu);
+            }
+            Stmt::Yield(ifadeler) => {
+                for ifade in ifadeler {
+                    olc_ifade(ifade, olcu);
+                }
+            }
+            Stmt::Expression(ifade) => olc_ifade(ifade, olcu),
+            Stmt::Panic(_) => {}
+        }
+    }
+}
+
+fn olc_ifade(ifade: &Expr, olcu: &mut AkisOlcusu) {
+    match ifade {
+        Expr::Call { args, .. } => {
+            olcu.cagri_var = true;
+            for arg in args {
+                olc_ifade(arg, olcu);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            olc_ifade(left, olcu);
+            olc_ifade(right, olcu);
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => olc_ifade(expr, olcu),
+        Expr::Index { index, .. } => olc_ifade(index, olcu),
+        Expr::RealmAccess { offset, .. } => olc_ifade(offset, olcu),
+        Expr::LiteralInt(_)
+        | Expr::LiteralGlyph(_)
+        | Expr::LiteralPack(_)
+        | Expr::Identifier(_) => {}
+    }
+}
+
 /// Çözümleme sonucu; kod üreteci bunu girdi olarak alır.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bilgi {
     /// Akış adı → imzası.
     pub akislar: HashMap<String, AkisImzasi>,
+    /// Akış/giriş adı → yerleşim planı için ölçüsü.
+    pub olculer: HashMap<String, AkisOlcusu>,
     /// Programın tek giriş noktasının adı.
     pub giris: String,
 }
@@ -203,8 +306,21 @@ impl<'a> Cozumleyici<'a> {
             }
         }
 
+        let mut olculer = HashMap::new();
+        for decl in &program.declarations {
+            match decl {
+                Decl::Flow(akis) => {
+                    olculer.insert(akis.name.clone(), akis_olcusu(&akis.body));
+                }
+                Decl::Entry(g) => {
+                    olculer.insert(g.name.clone(), akis_olcusu(&g.body));
+                }
+            }
+        }
+
         Ok(Bilgi {
             akislar: self.akislar,
+            olculer,
             giris,
         })
     }

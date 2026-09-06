@@ -1,0 +1,28 @@
+-- selam.flow -- kabugun (sh.flow) alt yordam olarak cagirdigi ornek program.
+--
+-- Kabugun "kos" komutu programi DMA ile kod bolgesine yukleyip CAGIR ile
+-- calistirir; bu yuzden program DUR/CIKIS yerine DON ile bitmelidir. Bunu
+-- --altprogram bayragi saglar: entry govdesi dusup geldiginde kod ureteci
+-- yerelleri AT ile temizleyip DON basar.
+--
+-- Uretilen kod konum bagimlidir (ATLA/CAGIR hedefi mutlak kod ofsetidir),
+-- bu yuzden kabugun kodunun uzerine binmeyecek bir taban verilir.
+--
+--   ceky derle-flow --kod-adres 0x2000 --altprogram ornekler/selam.flow -o SELAM.bin
+--   ceky disk-olustur --cikis disk.img --veriyi-atla SELAM.bin
+--
+-- Program bilerek hicbir cikis yapisi (CIKIS yazmaci, panic) icermez:
+-- govdenin sonuna ulasmak dogrudan kabuga donmek demektir.
+
+include "kutuphane/stdlib.flow"
+
+entry main =>
+    print_pack("[SEL" as pack)
+    print_pack("AM: " as pack)
+    print_pack(".flo" as pack)
+    print_pack("w il" as pack)
+    print_pack("e ca" as pack)
+    print_pack("lisi" as pack)
+    print_pack("yoru" as pack)
+    print_pack("m]\n" as pack)
+[: end :]

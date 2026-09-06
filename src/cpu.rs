@@ -7,8 +7,8 @@ use crate::cevre::{
     DURUM_RX_HAZIR, DURUM_TX_HAZIR, IRQ_ZAMANLAYICI, MMIO_BAGLAM_KAYDET, MMIO_BAGLAM_YUKLE,
     MMIO_CIKIS, MMIO_DISK_KAPASITE, MMIO_DISK_KOMUT, MMIO_DISK_RAM_HEDEF, MMIO_DISK_SEKTOR,
     MMIO_DISK_DURUM, MMIO_KESME_MASKESI, MMIO_KOD_YAZMA_IZNI, MMIO_KONSOL_DURUM, MMIO_KONSOL_OKU,
-    MMIO_KONSOL_YAZ, MMIO_TABANI, MMIO_TAVANI, MMIO_ZAMANLAYICI, MMIO_ZAMANLAYICI_ESIK,
-    SEKTOR_BOYU,
+    MMIO_KONSOL_YAZ, MMIO_SAYAC_DOKULME, MMIO_SAYAC_DOLMA, MMIO_SAYAC_KOMUT, MMIO_TABANI,
+    MMIO_TAVANI, MMIO_ZAMANLAYICI, MMIO_ZAMANLAYICI_ESIK, SEKTOR_BOYU,
 };
 use crate::komut::*;
 use crate::{
@@ -278,6 +278,12 @@ pub struct Cpu {
     io: Box<dyn IoArayuzu>,
     /// Yürütülen toplam komut sayısı; `ZAMANLAYICI` yazmacını besler.
     dongu: u64,
+    /// `SAYAC_KOMUT`'un son sıfırlandığı `dongu` değeri.
+    komut_sayac_tabani: u64,
+    /// `SAYAC_DOKULME`: son sıfırlamadan beri dökülen sözcük sayısı.
+    sayac_dokulme: u64,
+    /// `SAYAC_DOLMA`: son sıfırlamadan beri geri çekilen sözcük sayısı.
+    sayac_dolma: u64,
     /// `CIKIS` yazmacına yazılmışsa programın istediği çıkış kodu.
     cikis_kodu: Option<u32>,
     kesme_kapasitesi: usize,
@@ -360,6 +366,9 @@ impl Cpu {
             komut_sk: KOD_BITI,
             io: Box::new(BosIo),
             dongu: 0,
+            komut_sayac_tabani: 0,
+            sayac_dokulme: 0,
+            sayac_dolma: 0,
             cikis_kodu: None,
             kesme_kapasitesi: VARSAYILAN_KESME_KAPASITESI,
             disk: None,
@@ -729,6 +738,11 @@ impl Cpu {
                 DURUM_TX_HAZIR | rx
             }
             MMIO_ZAMANLAYICI => (self.dongu as u32) & KELIME_MASKESI,
+            MMIO_SAYAC_KOMUT => {
+                (self.dongu.wrapping_sub(self.komut_sayac_tabani) as u32) & KELIME_MASKESI
+            }
+            MMIO_SAYAC_DOKULME => (self.sayac_dokulme as u32) & KELIME_MASKESI,
+            MMIO_SAYAC_DOLMA => (self.sayac_dolma as u32) & KELIME_MASKESI,
             MMIO_ZAMANLAYICI_ESIK => self.zamanlayici_sayaci & KELIME_MASKESI,
             MMIO_KESME_MASKESI => self.kesme_maskesi & KELIME_MASKESI,
             MMIO_DISK_SEKTOR => self.disk_sektor & KELIME_MASKESI,
@@ -763,6 +777,10 @@ impl Cpu {
             MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef = deger,
             MMIO_DISK_KOMUT => return self.disk_komutu(deger),
             MMIO_KOD_YAZMA_IZNI => self.kod_yazma_izni = deger != 0,
+            // Yazilan deger onemsizdir; kronometre sifirlanir.
+            MMIO_SAYAC_KOMUT => self.komut_sayac_tabani = self.dongu,
+            MMIO_SAYAC_DOKULME => self.sayac_dokulme = 0,
+            MMIO_SAYAC_DOLMA => self.sayac_dolma = 0,
             // KONSOL_OKU, KONSOL_DURUM, ZAMANLAYICI ve ayrılmış adresler etkisiz.
             _ => {}
         }
@@ -787,6 +805,21 @@ impl Cpu {
     #[inline]
     pub fn dokulme_sayisi(&self) -> usize {
         self.dokulme_sayisi
+    }
+
+    /// `SAYAC_DOKULME`: son sıfırlamadan beri RAM'e itilen sözcük sayısı.
+    ///
+    /// Bağlam kaydetme/yükleme (`BAGLAM_*`) dökülme alanını toptan taşır ve bu
+    /// sayaca girmez: sayaçlar yürüyen kodun pencereye yaptığı basıncı ölçer.
+    #[inline]
+    pub fn sayac_dokulme(&self) -> u64 {
+        self.sayac_dokulme
+    }
+
+    /// `SAYAC_DOLMA`: son sıfırlamadan beri RAM'den geri çekilen sözcük sayısı.
+    #[inline]
+    pub fn sayac_dolma(&self) -> u64 {
+        self.sayac_dolma
     }
 
     /// Pencere ve dökülme alanı birlikte: mantıksal yığın derinliği.
@@ -940,6 +973,7 @@ impl Cpu {
         let indeks = self.dokulme_tabani as usize + self.dokulme_sayisi;
         self.bellek[indeks] = deger & KELIME_MASKESI;
         self.dokulme_sayisi += 1;
+        self.sayac_dokulme = self.sayac_dokulme.wrapping_add(1);
         Ok(())
     }
 
@@ -948,6 +982,7 @@ impl Cpu {
     /// Çağıranın `dokulme_sayisi > 0` olduğunu garanti etmesi gerekir.
     fn doldur(&mut self) -> u32 {
         self.dokulme_sayisi -= 1;
+        self.sayac_dolma = self.sayac_dolma.wrapping_add(1);
         let indeks = self.dokulme_tabani as usize + self.dokulme_sayisi;
         self.bellek[indeks] & KELIME_MASKESI
     }
@@ -1107,6 +1142,9 @@ impl Cpu {
         self.dokulme_sayisi = 0;
         self.donus_yigini.clear();
         self.dongu = 0;
+        self.komut_sayac_tabani = 0;
+        self.sayac_dokulme = 0;
+        self.sayac_dolma = 0;
         self.cikis_kodu = None;
         self.calisiyor = true;
         self.kesme_etkin = false;
@@ -1428,6 +1466,90 @@ mod testler {
         assert_eq!(c.derinlik(), 8);
         assert_eq!(c.dokulme_sayisi(), 1);
         assert_eq!(c.y_oku(7).unwrap(), 2, "en derin pencere elemani geri geldi");
+    }
+
+    // --- Profilleme sayaçları --------------------------------------------------
+
+    #[test]
+    fn dokulme_sayaci_tam_olarak_tasan_kadar_artar() {
+        // 8 yuva pencerede kalir; 18 itmenin 10'u RAM'e doner.
+        let mut c = Cpu::yeni();
+        for i in 1..=18u32 {
+            c.push(i).unwrap();
+        }
+        assert_eq!(c.dokulme_sayisi(), 10);
+        assert_eq!(c.sayac_dokulme(), 10, "SAYAC_DOKULME tasan sozcuk kadar artmali");
+        assert_eq!(c.sayac_dolma(), 0, "henuz geri cekme yok");
+        assert_eq!(c.bellek_oku(MMIO_SAYAC_DOKULME).unwrap(), 10);
+        assert_eq!(c.bellek_oku(MMIO_SAYAC_DOLMA).unwrap(), 0);
+    }
+
+    #[test]
+    fn dokulme_ve_dolma_yigin_bosalinca_esitlenir() {
+        // Sartname 5.1: fonksiyon bittiginde yigin dengede olmali.
+        let mut c = Cpu::yeni();
+        for i in 1..=25u32 {
+            c.push(i).unwrap();
+        }
+        while c.toplam_derinlik() > 0 {
+            c.pop().unwrap();
+        }
+        assert_eq!(c.dokulme_sayisi(), 0);
+        assert_eq!(
+            c.sayac_dokulme(),
+            c.sayac_dolma(),
+            "dokulen her sozcuk geri cekilmeli"
+        );
+        assert_eq!(c.sayac_dokulme(), 17);
+    }
+
+    #[test]
+    fn sayaclar_yazilinca_sifirlanir() {
+        let mut c = Cpu::yeni();
+        for i in 1..=12u32 {
+            c.push(i).unwrap();
+        }
+        assert_eq!(c.sayac_dokulme(), 4);
+        c.bellek_yaz(MMIO_SAYAC_DOKULME, 0).unwrap();
+        assert_eq!(c.sayac_dokulme(), 0, "yazmak kronometreyi sifirlar");
+        assert_eq!(c.dokulme_sayisi(), 4, "gercek dokulme alani etkilenmemeli");
+
+        // Yazilan degerin kendisi onemsizdir.
+        c.push(13).unwrap();
+        assert_eq!(c.sayac_dokulme(), 1);
+        c.bellek_yaz(MMIO_SAYAC_DOKULME, 0x7FFF).unwrap();
+        assert_eq!(c.sayac_dokulme(), 0);
+    }
+
+    #[test]
+    fn komut_sayaci_sifirlanip_yeniden_sayar() {
+        // KOP komutu her adimda bir kelime iter.
+        let kop = OP_KOP << OPCODE_KAYDIRMA;
+        let mut c = cpu_ile(&[kop, kop, kop, DUR]);
+        c.push(5).unwrap();
+        c.adimi_calistir().unwrap();
+        c.adimi_calistir().unwrap();
+        assert_eq!(c.bellek_oku(MMIO_SAYAC_KOMUT).unwrap(), 2);
+        // ZAMANLAYICI sifirlanamaz, SAYAC_KOMUT sifirlanabilir.
+        c.bellek_yaz(MMIO_SAYAC_KOMUT, 0).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_SAYAC_KOMUT).unwrap(), 0);
+        assert_eq!(c.bellek_oku(MMIO_ZAMANLAYICI).unwrap(), 2, "dongu sayaci durmaz");
+        c.adimi_calistir().unwrap();
+        assert_eq!(c.bellek_oku(MMIO_SAYAC_KOMUT).unwrap(), 1);
+        assert_eq!(c.bellek_oku(MMIO_ZAMANLAYICI).unwrap(), 3);
+    }
+
+    #[test]
+    fn sayaclar_yurutme_sifirlamasinda_temizlenir() {
+        let mut c = Cpu::yeni();
+        for i in 1..=12u32 {
+            c.push(i).unwrap();
+        }
+        assert!(c.sayac_dokulme() > 0);
+        c.yurutmeyi_sifirla();
+        assert_eq!(c.sayac_dokulme(), 0);
+        assert_eq!(c.sayac_dolma(), 0);
+        assert_eq!(c.bellek_oku(MMIO_SAYAC_KOMUT).unwrap(), 0);
     }
 
     #[test]

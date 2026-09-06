@@ -16,6 +16,9 @@
 //! | `0xFE06` | `KESME_MASKESI` | etkin IRQ maskesi | maskeyi değiştirir |
 //! | `0xFE07` | `BAGLAM_KAYDET` | daima 0 | kesme çerçevesini yazılan TCB adresine kaydeder |
 //! | `0xFE08` | `BAGLAM_YUKLE` | daima 0 | kesme çerçevesini yazılan TCB'den yükler |
+//! | `0xFE09` | `SAYAC_KOMUT` | son sıfırlamadan beri yürütülen komut sayısı | sayacı sıfırlar |
+//! | `0xFE0A` | `SAYAC_DOKULME` | pencereden RAM'e dökülen sözcük sayısı | sayacı sıfırlar |
+//! | `0xFE0B` | `SAYAC_DOLMA` | RAM'den pencereye çekilen sözcük sayısı | sayacı sıfırlar |
 //! | `0xFE10` | `DISK_SEKTOR` | hedef sektör (LBA) | hedef sektörü seçer |
 //! | `0xFE11` | `DISK_RAM_HEDEF` | aktarım adresi | aktarım adresini belirler |
 //! | `0xFE12` | `DISK_KOMUT` | daima 0 | 1 = diskten oku, 2 = diske yaz |
@@ -57,6 +60,20 @@ pub const MMIO_KESME_MASKESI: u32 = 0x0000_FE06;
 pub const MMIO_BAGLAM_KAYDET: u32 = 0x0000_FE07;
 /// Kesme dönüş çerçevesini yazılan TCB adresinden yükler.
 pub const MMIO_BAGLAM_YUKLE: u32 = 0x0000_FE08;
+
+// --- Profilleme sayaçları ----------------------------------------------------
+//
+// Üçü de kronometre gibidir: okumak son sıfırlamadan beri biriken değeri verir,
+// herhangi bir değer yazmak sayacı sıfırlar. `ZAMANLAYICI` (0xFE03) aksine
+// `SAYAC_KOMUT` yazılımdan sıfırlanabildiği için ölçüm penceresi programın
+// kendi seçimidir.
+
+/// Son sıfırlamadan beri yürütülen komut sayısı (alt 31 bit).
+pub const MMIO_SAYAC_KOMUT: u32 = 0x0000_FE09;
+/// Pencere taştığı için RAM'e itilen (spill) toplam sözcük sayısı.
+pub const MMIO_SAYAC_DOKULME: u32 = 0x0000_FE0A;
+/// Yığın küçülürken RAM'den geri çekilen (fill) toplam sözcük sayısı.
+pub const MMIO_SAYAC_DOLMA: u32 = 0x0000_FE0B;
 
 // --- Sanal blok depolama -----------------------------------------------------
 

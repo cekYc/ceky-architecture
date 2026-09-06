@@ -21,7 +21,8 @@ ceky - 31-bit pencereli yigin islemcisi montaj araci
 Kullanim:
   ceky derle        <kaynak.ceky|.asm> [-o <cikti.bin>]
   ceky derle-flow   <kaynak.flow>... [-o <cikti>] [--asm] [--no-opt]
-                    [--istatistik] [--kod-adres <adres>]
+                    [--istatistik] [--kod-adres <adres>] [--altprogram]
+                    [--taban-pencere <n>]
   ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
   ceky sok          <dosya>
   ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
@@ -41,7 +42,13 @@ Komutlar:
                  --istatistik kazanci stderr'e ozetler. --kod-adres kod
                  bolumunu verilen ofsete yerlestirir; kabugun diskten
                  yukleyecegi programlar kabugun uzerine binmemek icin
-                 boyle derlenir.
+                 boyle derlenir. --altprogram (es adi: --subprogram) entry'yi
+                 DUR yerine DON ile bitirir, boylece program kabuga geri
+                 doner.
+                 --taban-pencere <n>   Cagiran cercevenin isgal ettigi taban
+                 yuva sayisi [varsayilan: 0, aralik: 0..7]. Es adi:
+                 --base-window. Uretilen kod 8-n yuvayi asarsa derleme
+                 sessizce dokulmek yerine hata verir.
   kos            Programi yukleyip calistirir ve bitis durumunu yazar.
                  --disk verilirse sanal blok depolama aygiti baglanir.
   sok            Programin komutlarini okunabilir montaj metnine cevirir.
@@ -165,6 +172,8 @@ fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut eniyile = true;
     let mut istatistik_yaz = false;
     let mut kod_tabani = 0u32;
+    let mut altprogram = false;
+    let mut taban_pencere = 0usize;
     let mut i = 0;
     while i < argumanlar.len() {
         match argumanlar[i].as_str() {
@@ -194,6 +203,17 @@ fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
                 kod_tabani = sayi_coz(deger)?;
                 i += 2;
             }
+            "--altprogram" | "--subprogram" => {
+                altprogram = true;
+                i += 1;
+            }
+            "--taban-pencere" | "--base-window" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--taban-pencere bir yuva sayisi ister")?;
+                taban_pencere = sayi_coz(deger)? as usize;
+                i += 2;
+            }
             baska if baska.starts_with('-') => {
                 return Err(format!("beklenmeyen arguman: '{baska}'"))
             }
@@ -209,8 +229,15 @@ fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
 
     // Sozcukleme -> ayristirma (include cozumu) -> anlamsal cozumleme ->
     // kod uretimi -> eniyileme.
-    let (montaj, istatistik) = dil::derle_dosyalari_tabanli(&kaynaklar, eniyile, kod_tabani)
-        .map_err(|h| h.to_string())?;
+    let ayarlar = dil::UretimAyarlari {
+        eniyile,
+        kod_tabani,
+        altprogram,
+        taban_pencere,
+    };
+    ayarlar.dogrula()?;
+    let (montaj, istatistik) =
+        dil::derle_dosyalari_ayarli(&kaynaklar, ayarlar).map_err(|h| h.to_string())?;
     if istatistik_yaz {
         eprintln!(
             "Eniyileme: {} komut -> {} komut (%{:.1} kazanc)",
@@ -218,6 +245,29 @@ fn derle_flow_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
             istatistik.sonra,
             istatistik.kazanc_yuzdesi()
         );
+        for (ad, tahliye) in &istatistik.tahliyeler {
+            eprintln!(
+                "Pencere: '{ad}' butce {} yuva | {tahliye} degisken bellege tahliye edildi",
+                8usize.saturating_sub(taban_pencere)
+            );
+        }
+        let derinlik = istatistik.derinlik;
+        let toplam = derinlik.zirve + taban_pencere;
+        eprintln!(
+            "Pencere: cagri zinciri {} yuva + taban {} = {} / 8{}{}",
+            derinlik.zirve,
+            taban_pencere,
+            toplam,
+            if toplam > 8 { "  (dokulme olur)" } else { "" },
+            if derinlik.ozyineli {
+                "  (ozyineleme: alt sinir)"
+            } else {
+                ""
+            }
+        );
+        if taban_pencere > 0 && !derinlik.ozyineli && derinlik.zirve + taban_pencere <= 8 {
+            eprintln!("Pencere: sifir dokulme garantisi");
+        }
     }
 
     if yalnizca_asm {

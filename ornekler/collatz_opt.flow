@@ -1,0 +1,77 @@
+-- collatz_opt.flow -- taban pencere butcesine sigan Collatz olcumu.
+--
+-- ornekler/bench.flow icindeki collatz_en_uzun 5 yerel tutar; cagri zinciri
+-- boyunca 7 yuvaya cikar. Bagimsiz kosuda bu sorun degildir (8 yuvanin tamami
+-- programindir), ama kabuk (ornekler/sh.flow) altinda calisirken kabugun
+-- kendi cercevesi pencerenin tabaninda 4 yuva tutar; toplam 11'e cikar ve her
+-- dongu adiminda donanim dokulmesi olur (olculen deger: 325348 sozcuk).
+--
+-- Bu surum ayni algoritmayi calistirir, ama butun degiskenleri pencerede
+-- degil @data arenasindaki bir cerceve dizisinde tutar. Pencerede yalnizca
+-- cerceve isaretcisi ve ifade gecicileri kalir.
+--
+--   ceky derle-flow --kod-adres 0x2000 --altprogram --taban-pencere 4 \\
+--       ornekler/collatz_opt.flow -o COLLATZ.bin
+--   ceky disk-olustur --veriyi-atla --cikis disk.img COLLATZ.bin
+--
+-- --taban-pencere 4, "tabanda 4 yuva cagiranin" demektir: derleyici cagri
+-- zinciri boyunca 4 yuvayi asan her akisi reddeder, dolayisiyla sifir dokulme
+-- derleme zamaninda garanti edilir.
+--
+-- DORT YUVA NE KADAR DARDIR?
+--
+--   * Standart kutuphane dahil edilemez: print_int gibi yordamlarin cagri
+--     zinciri 11 yuvaya cikar.
+--   * Is yuku ayri bir akisa bile konulamaz. Cerceve isaretcisini argüman
+--     olarak gecirmek bir yuva, akisin kendi gecicileri uc yuva eder; toplam
+--     bes olur ve butceyi asar. Bu yuzden dongu dogrudan entry govdesindedir.
+--   * Sonuclar bu nedenle basilmaz, @data cercevesinde birakilir: sayiyi
+--     onluk basmak da tek basina dort yuvadan fazlasini ister.
+--
+-- Cerceve duzeni (f):
+--   f[0] en uzun zincir   f[4] parite kalani
+--   f[1] n (dis dongu)    f[5] SAYAC_DOKULME anlik degeri
+--   f[2] v (ic dongu)     f[6] SAYAC_DOLMA anlik degeri
+--   f[3] k (adim sayaci)  f[7] SAYAC_KOMUT anlik degeri
+
+entry main =>
+    alloc f[8] in @data
+
+    -- Sayaclar is yukunden hemen once sifirlanir; SAYAC_KOMUT en sona kalir
+    -- ki digerlerinin sifirlanmasi olculen komut sayisina girmesin.
+    @io[0xFE0A] <~ 0
+    @io[0xFE0B] <~ 0
+    @io[0xFE09] <~ 0
+
+    -- --- 1..500 icin en uzun Collatz zinciri ---------------------------------
+    0 ~> f[0]
+    1 ~> f[1]
+    loop f[1] <= 500 =>
+        f[1] ~> f[2]
+        0 ~> f[3]
+        loop f[2] != 1 =>
+            (f[2] % 2) ~> f[4]
+            guard f[4] == 0 else =>
+                (3 * f[2]) + 1 ~> f[2]
+            [: end :]
+            guard f[4] != 0 else =>
+                f[2] / 2 ~> f[2]
+            [: end :]
+            f[3] + 1 ~> f[3]
+        [: end :]
+        guard f[3] <= f[0] else =>
+            f[3] ~> f[0]
+        [: end :]
+        f[1] + 1 ~> f[1]
+    [: end :]
+
+    -- --- Telemetri anlik degerleri -------------------------------------------
+    @io[0xFE09] ~> f[7]
+    @io[0xFE0A] ~> f[5]
+    @io[0xFE0B] ~> f[6]
+
+    -- Calistigini gosteren tek karakterlik isaret; sonuclar cercevede kalir ve
+    -- olcumu yapan taraf (test ya da hata ayiklayici) @data'dan okur.
+    @io[0xFE00] <~ 46
+    @io[0xFE00] <~ 10
+[: end :]
