@@ -23,7 +23,7 @@ Kullanim:
   ceky derle-flow   <kaynak.flow>... [-o <cikti>] [--asm] [--no-opt]
                     [--istatistik] [--kod-adres <adres>] [--altprogram]
                     [--taban-pencere <n>]
-  ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
+  ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>] [--grafik]
   ceky sok          <dosya>
   ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
   ceky disk-olustur --cikis <imaj.img> [--veriyi-atla] <program>...
@@ -51,6 +51,11 @@ Komutlar:
                  sessizce dokulmek yerine hata verir.
   kos            Programi yukleyip calistirir ve bitis durumunu yazar.
                  --disk verilirse sanal blok depolama aygiti baglanir.
+                 --grafik verilirse VPU'nun taradigi kare 320x240 bir
+                 pencerede gosterilir; bayrak yoksa emulator penceresiz
+                 calisir ve VPU yazmaclari mantiksal olarak islemeye devam
+                 eder. Pencere yalnizca `grafik` ozelligiyle derlenmisse
+                 acilir.
   sok            Programin komutlarini okunabilir montaj metnine cevirir.
   izle           Canli TUI hata ayiklayici: adim adim yurutur, yigin
                  penceresini, MMIO durumunu ve konsol ciktisini gosterir.
@@ -320,6 +325,7 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut yol: Option<PathBuf> = None;
     let mut disk_yolu: Option<PathBuf> = None;
     let mut azami_adim = VARSAYILAN_ADIM;
+    let mut grafik = false;
     let mut i = 0;
     while i < argumanlar.len() {
         match argumanlar[i].as_str() {
@@ -331,6 +337,10 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
                     .parse()
                     .map_err(|_| format!("--adim icin gecersiz sayi: '{deger}'"))?;
                 i += 2;
+            }
+            "--grafik" => {
+                grafik = true;
+                i += 1;
             }
             "--disk" => {
                 let deger = argumanlar
@@ -364,7 +374,7 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     cpu.ikiliyi_yukle(&ikili)
         .map_err(|t| format!("program yuklenemedi: {t}"))?;
 
-    match cpu.calistir(azami_adim) {
+    match calistir_secenekli(&mut cpu, azami_adim, grafik) {
         Ok(CalismaDurumu::Durdu(adim)) => match cpu.cikis_kodu() {
             Some(kod) => eprintln!("Bitis: CIKIS kodu {kod} ({adim} komut yurutuldu)"),
             None => eprintln!("Bitis: DUR ({adim} komut yurutuldu)"),
@@ -384,6 +394,32 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         Some(kod) => ExitCode::from((kod & 0xFF) as u8),
         None => ExitCode::SUCCESS,
     })
+}
+
+/// Programı, `--grafik` verildiyse pencereyle birlikte çalıştırır.
+///
+/// `grafik` özelliği olmadan derlenmiş bir ikilide bayrak uyarıyla yok sayılır:
+/// VPU yazmaçları yine çalışır, yalnızca pencere açılmaz.
+fn calistir_secenekli(
+    cpu: &mut Cpu,
+    azami_adim: u64,
+    grafik: bool,
+) -> Result<CalismaDurumu, yigin31::cpu::CpuTrap> {
+    if !grafik {
+        return cpu.calistir(azami_adim);
+    }
+    #[cfg(feature = "grafik")]
+    {
+        yigin31::grafik::pencerede_kos(cpu, azami_adim)
+    }
+    #[cfg(not(feature = "grafik"))]
+    {
+        eprintln!(
+            "ceky: --grafik icin 'grafik' ozelligi gerekli \
+             (cargo run --features grafik); penceresiz devam ediliyor"
+        );
+        cpu.calistir(azami_adim)
+    }
 }
 
 fn sok_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {

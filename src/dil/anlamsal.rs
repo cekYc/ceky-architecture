@@ -85,6 +85,12 @@ pub struct AkisOlcusu {
     /// altında canlı kalır ve zincir birikir; bu yüzden çağrı yapan akışların
     /// değişkenleri çerçeveye taşınır.
     pub cagri_var: bool,
+    /// Gövdedeki en büyük çağrı argüman sayısı.
+    ///
+    /// Argümanlar değişkenlerin **üstüne** itilir; altı argümanlı bir çağrı
+    /// altı yuva ister. Yerleşim planı bunu ifade payıyla birlikte hesaba
+    /// katmazsa değişkenler sekizinci yuvanın ötesine düşer ve adreslenemez.
+    pub azami_arguman: usize,
 }
 
 /// Gövdenin yerleşim ölçüsünü çıkarır.
@@ -140,6 +146,7 @@ fn olc_ifade(ifade: &Expr, olcu: &mut AkisOlcusu) {
     match ifade {
         Expr::Call { args, .. } => {
             olcu.cagri_var = true;
+            olcu.azami_arguman = olcu.azami_arguman.max(args.len());
             for arg in args {
                 olc_ifade(arg, olcu);
             }

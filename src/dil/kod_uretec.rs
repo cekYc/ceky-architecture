@@ -544,11 +544,15 @@ impl<'a> Uretec<'a> {
         }
         let butce = self.ayarlar.kullanilabilir();
         // İki bağımsız gerekçe:
-        //   1) Akışın kendi değişkenleri pencereye sığmıyor.
+        //   1) Akışın kendi değişkenleri, üstlerine binen en geniş çağrının
+        //      argümanlarıyla birlikte pencereye sığmıyor. Argümanlar
+        //      değişkenlerin üstüne itilir, dolayısıyla altı argümanlı bir
+        //      çağrı ifade payından daha fazla yer ister.
         //   2) Akış başka bir akış çağırıyor. Pencerede kalan her değişken
         //      çağrılanın çerçevesinin altında canlı kalır; zincir birikir ve
         //      tek başına sığan akışlar bile bütçeyi aşar.
-        let sigmiyor = degisken + IFADE_PAYI > butce;
+        let tepe_ihtiyac = IFADE_PAYI.max(olcu.azami_arguman);
+        let sigmiyor = degisken + tepe_ihtiyac > butce;
         let zincir_riski = olcu.cagri_var && self.ayarlar.taban_pencere > 0;
         if !sigmiyor && !zincir_riski {
             return None;

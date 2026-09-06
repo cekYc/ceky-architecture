@@ -25,9 +25,24 @@
 //! | `0xFE13` | `DISK_DURUM` | 0 boşta, 1 meşgul, 2 hata | etkisiz |
 //! | `0xFE14` | `DISK_KAPASITE` | disk sektör sayısı (disk yoksa 0) | etkisiz |
 //! | `0xFE15` | `KOD_YAZMA_IZNI` | izin bayrağı | 0 dışında bir değer kod bölgesine yazmayı açar |
+//! | `0xFE30` | `VPU_KONTROL` | denetim bitleri | bit 0 etkin, bit 1 IRQ2, bit 2 takas strobe |
+//! | `0xFE31` | `VPU_DURUM` | bit 0 V-Blank, bit 1 dolgu meşgul | etkisiz |
+//! | `0xFE32` | `VPU_FB_TABAN` | taranan tamponun adresi | tamponu doğrudan seçer |
+//! | `0xFE33` | `VPU_GENISLIK` | 320 | etkisiz |
+//! | `0xFE34` | `VPU_YUKSEKLIK` | 240 | etkisiz |
+//! | `0xFE35` | `VPU_KARE_SAYAC` | taranan kare sayısı | sayacı sıfırlar |
+//! | `0xFE36` | `BLIT_RENK` | dolgu rengi | dolgu rengini kurar |
+//! | `0xFE37` | `BLIT_HEDEF` | dolgu hedefi | dolgu hedefini kurar |
+//! | `0xFE38` | `BLIT_UZUNLUK` | daima 0 | dolguyu başlatır (yazıldığı an biter) |
+//! | `0xFE39` | `VPU_FPS_LIMIT` | hedef kare hızı | hızı kurar (0 = sınırsız) |
+//! | `0xFE40` | `FARE_X` | imlecin yatay konumu | etkisiz |
+//! | `0xFE41` | `FARE_Y` | imlecin dikey konumu | etkisiz |
+//! | `0xFE42` | `FARE_DURUM` | bit 0 sol, bit 1 sağ düğme | etkisiz |
 //!
 //! Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları
 //! etkisizdir.
+
+pub mod vpu;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -89,6 +104,58 @@ pub const MMIO_DISK_DURUM: u32 = 0x0000_FE13;
 pub const MMIO_DISK_KAPASITE: u32 = 0x0000_FE14;
 /// Sıfırdan farklı bir değer kod bölgesine yazmayı açar.
 pub const MMIO_KOD_YAZMA_IZNI: u32 = 0x0000_FE15;
+
+// --- Sanal grafik donanımı ---------------------------------------------------
+
+/// VPU denetim bitleri (etkin / IRQ2 / takas strobe).
+pub const MMIO_VPU_KONTROL: u32 = 0x0000_FE30;
+/// VPU durum bitleri (V-Blank / dolgu meşgul).
+pub const MMIO_VPU_DURUM: u32 = 0x0000_FE31;
+/// Ekrana taranan tamponun taban adresi.
+pub const MMIO_VPU_FB_TABAN: u32 = 0x0000_FE32;
+/// Ekran genişliği (salt okunur).
+pub const MMIO_VPU_GENISLIK: u32 = 0x0000_FE33;
+/// Ekran yüksekliği (salt okunur).
+pub const MMIO_VPU_YUKSEKLIK: u32 = 0x0000_FE34;
+/// Taranan kare sayısı; yazmak sıfırlar.
+pub const MMIO_VPU_KARE_SAYAC: u32 = 0x0000_FE35;
+/// Donanımsal dolgunun kullanacağı 31-bit piksel değeri.
+pub const MMIO_BLIT_RENK: u32 = 0x0000_FE36;
+/// Donanımsal dolgunun başlayacağı `@data` adresi.
+pub const MMIO_BLIT_HEDEF: u32 = 0x0000_FE37;
+/// Doldurulacak sözcük adedi; yazıldığı an dolgu tamamlanır.
+pub const MMIO_BLIT_UZUNLUK: u32 = 0x0000_FE38;
+/// Hedef tazeleme hızı; 0 sınırsız demektir.
+pub const MMIO_VPU_FPS_LIMIT: u32 = 0x0000_FE39;
+
+// --- İşaretleme aygıtı -------------------------------------------------------
+
+/// İmlecin yatay konumu (0..`EKRAN_GENISLIK`-1).
+pub const MMIO_FARE_X: u32 = 0x0000_FE40;
+/// İmlecin dikey konumu (0..`EKRAN_YUKSEKLIK`-1).
+pub const MMIO_FARE_Y: u32 = 0x0000_FE41;
+/// Düğme maskesi: bit 0 sol, bit 1 sağ.
+pub const MMIO_FARE_DURUM: u32 = 0x0000_FE42;
+
+/// `FARE_DURUM` bit 0: sol düğme basılı.
+pub const FARE_SOL: u32 = 1 << 0;
+/// `FARE_DURUM` bit 1: sağ düğme basılı.
+pub const FARE_SAG: u32 = 1 << 1;
+
+/// İşaretleme aygıtının durumu.
+///
+/// Yazmaçlar programa **salt okunurdur**: konum ve düğmeler dışarıdan gelir.
+/// Pencereli kipte `crate::grafik` her karede günceller; testler
+/// [`crate::cpu::Cpu::fare_ayarla`] ile doğrudan sürer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fare {
+    /// Yatay konum.
+    pub x: u32,
+    /// Dikey konum.
+    pub y: u32,
+    /// Basılı düğmelerin maskesi.
+    pub dugmeler: u32,
+}
 
 /// `DISK_KOMUT`: sektörü diskten RAM'e oku.
 pub const DISK_KOMUT_OKU: u32 = 1;
@@ -324,6 +391,8 @@ pub const DURUM_RX_HAZIR: u32 = 1 << 1;
 pub const IRQ_ZAMANLAYICI: u32 = 1 << 0;
 /// IRQ1 hattı: konsoldan yeni bayt geldi.
 pub const IRQ_UART_RX: u32 = 1 << 1;
+/// IRQ2 hattı: VPU dikey boşluğa (V-Blank) girdi.
+pub const IRQ_VSYNC: u32 = 1 << 2;
 
 /// Adresin çevre birimi penceresine düşüp düşmediğini söyler.
 ///

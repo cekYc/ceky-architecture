@@ -46,6 +46,10 @@ mod kabuk_testleri;
 pub mod komut;
 pub mod montaj;
 pub mod ornek_program;
+#[cfg(feature = "grafik")]
+pub mod grafik;
+#[cfg(test)]
+mod grafik_testleri;
 #[cfg(feature = "tui")]
 pub mod tui;
 

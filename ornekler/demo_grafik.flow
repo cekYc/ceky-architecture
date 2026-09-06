@@ -1,0 +1,57 @@
+-- demo_grafik.flow -- VPU dogrulama ve gosterim programi.
+--
+-- Ciftt tamponlu bir animasyon kosar: her karede arka tampon donanimsal
+-- dolguyla temizlenir, uzerine bir kutu cizilir ve tampon takas edilir.
+--
+-- Penceresiz (baslik satirlari stdout'a):
+--   ceky derle-flow kutuphane/grafik.flow ornekler/demo_grafik.flow -o demo.bin
+--   ceky kos demo.bin --adim 30000000
+--
+-- Pencereli:
+--   cargo run --features grafik -- kos --grafik demo.bin --adim 30000000
+--
+-- Program sonlu sayida kare cizip biter; boylece penceresiz kosuda da
+-- deterministik olarak sonlanir ve testlerden gecebilir.
+
+include "kutuphane/grafik.flow"
+
+-- Kutu her karede iki piksel kayar, kenara varinca geri doner.
+--
+-- Boyutlar olcume gore secildi: bu mimaride bir piksel yazmak ~24 komuttur
+-- (adres hesabi + YAZ + dongu). 60x60 bir kutu kare basina ~86 bin komut
+-- eder; 320x240'in tamami elle boyansaydi 1.8 milyon komut gerekirdi. Arka
+-- plan bu yuzden donanimsal dolguyla (BLIT) temizlenir.
+
+-- Tek bir kareyi cizer ve sunar.
+--
+-- Tampon bir kez okunur ve hem temizlemede hem cizimde ayni deger kullanilir:
+-- takas V-Blank'te gerceklestigi icin kare ortasinda yeniden okumak, iki
+-- islemin farkli tamponlara gitmesine yol acabilirdi.
+flow kare_ciz(cell x) =>
+    arka_tampon() ~> (cell tampon)
+    ekran_temizle(tampon, renk_rgb(16, 32, 64))
+    renk_rgb(1000, 500, 50) ~> (cell turuncu)
+    kutu_doldur(tampon, x, 90, 60, 60, turuncu)
+    kareyi_sun()
+[: end :]
+
+entry main =>
+    vpu_ac()
+
+    110 ~> cell x
+    2 ~> cell yon
+    0 ~> cell kare
+    loop kare < 120 =>
+        kare_ciz(x)
+
+        x + yon ~> x
+        guard x < 250 else =>
+            0 - 2 ~> yon
+        [: end :]
+        guard x > 10 else =>
+            2 ~> yon
+        [: end :]
+
+        kare + 1 ~> kare
+    [: end :]
+[: end :]

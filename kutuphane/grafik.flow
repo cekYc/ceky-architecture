@@ -1,0 +1,185 @@
+-- grafik.flow -- CEKY-31 sanal grafik donanimi (VPU) surucusu.
+--
+-- 31-bit piksel sozcugu (10-10-10-Z):
+--
+--    30   29         20 19         10 9           0
+--   +---+--------------+--------------+--------------+
+--   | Z |   Mavi (B)   |   Yesil (G)  |  Kirmizi (R) |
+--   +---+--------------+--------------+--------------+
+--
+-- Her bilesen 10 bittir (0..1023). Bit 30 katman maskesidir.
+--
+-- Cozunurluk 320 x 240 = 76800 sozcuk. Iki tampon @data icinde ardisiktir:
+--   0x10000 .. 0x22BFF  on tampon  (VPU tarar)
+--   0x22C00 .. 0x357FF  arka tampon (program cizer)
+--
+-- VPU yazmaclari (@io):
+--   0xFE30 VPU_KONTROL   bit0 etkin, bit1 IRQ2 izni, bit2 takas strobe
+--   0xFE31 VPU_DURUM     bit0 V-Blank
+--   0xFE32 VPU_FB_TABAN  taranan tamponun adresi
+--   0xFE33/0xFE34        genislik / yukseklik (salt okunur)
+--   0xFE35 VPU_KARE_SAYAC
+--   0xFE36/0xFE37/0xFE38 BLIT renk / hedef / uzunluk
+--   0xFE39 VPU_FPS_LIMIT
+--
+-- NOT: Sartnamedeki ornek kod `@data[adres] <~ deger` ve `and` kullaniyor;
+-- ikisi de dilde yok. Mutlak adrese yazma, adresi bir `cell` icinde tutup
+-- `deger ~> tampon[ofset]` diyerek yapilir; bilesik kosullar art arda iki
+-- `guard` ile yazilir. Uretilen kod ayni.
+
+-- ===========================================================================
+-- A. Renk
+-- ===========================================================================
+
+-- 10-bit bilesenleri 31-bit piksel sozcugune paketler.
+flow renk_rgb(cell r, cell g, cell b) -> (cell renk) =>
+    yield (((b & 0x3FF) << 20) | ((g & 0x3FF) << 10) | (r & 0x3FF))
+[: end :]
+
+-- Katman biti kurulu renk: arayuz/imlec katmanina ait piksel.
+flow renk_katman(cell r, cell g, cell b) -> (cell renk) =>
+    yield (renk_rgb(r, g, b) | 0x40000000)
+[: end :]
+
+-- ===========================================================================
+-- B. Denetim
+-- ===========================================================================
+
+-- VPU'yu etkinlestirir (V-Blank kesmesi kapali).
+flow vpu_ac() =>
+    @io[0xFE30] <~ 1
+[: end :]
+
+-- VPU'yu etkinlestirir ve V-Blank'te IRQ2 firlatmasini ister.
+flow vpu_ac_kesmeli() =>
+    @io[0xFE30] <~ 3
+[: end :]
+
+-- Programin cizmesi gereken tampon: VPU'nun taramadigi olan.
+flow arka_tampon() -> (cell tampon) =>
+    guard @io[0xFE32] == 0x10000 else =>
+        yield (0x10000)
+    [: end :]
+    yield (0x22C00)
+[: end :]
+
+-- Takas istegi birakir; istek bir sonraki V-Blank'te islenir.
+flow tampon_takas() =>
+    @io[0xFE30] <~ 5
+[: end :]
+
+-- Takasi tetikler ve gerceklesene kadar bekler.
+--
+-- Istek biti V-Blank'te donanim tarafindan temizlenir; boylece bekleme,
+-- bir adim suren V-Blank durumunu yoklamaktan daha guvenilirdir.
+flow kareyi_sun() =>
+    tampon_takas()
+    loop (@io[0xFE30] & 4) != 0 =>
+        0 ~> cell bos
+    [: end :]
+[: end :]
+
+-- ===========================================================================
+-- C. Cizim
+-- ===========================================================================
+
+-- Donanimsal hizli temizleme: 76800 sozcuk tek yazmada dolar.
+flow ekran_temizle(cell tampon, cell renk) =>
+    @io[0xFE36] <~ renk
+    @io[0xFE37] <~ tampon
+    @io[0xFE38] <~ 76800
+[: end :]
+
+-- Tekil piksel; ekran disina tasan koordinatlar sessizce kirpilir.
+flow piksel(cell tampon, cell x, cell y, cell renk) =>
+    guard x >= 0 else =>
+        yield ()
+    [: end :]
+    guard x < 320 else =>
+        yield ()
+    [: end :]
+    guard y >= 0 else =>
+        yield ()
+    [: end :]
+    guard y < 240 else =>
+        yield ()
+    [: end :]
+    renk ~> tampon[(y * 320) + x]
+[: end :]
+
+-- Kirpilmis yatay cizgi: satir tabanindan bas..son sutunlarini boyar.
+--
+-- Yazilimsal yol. Bir ekran satiri @data'da bitisiktir, dolayisiyla ayni isi
+-- donanimsal dolgu da yapabilir; olcum ikisi arasindaki farki gosterdi:
+--
+--   yazilim : ~24 komut / piksel  (adres hesabi + YAZ + dongu)
+--   blitter : ~15 komut / SATIR   (uc MMIO yazmasi, uzunluktan bagimsiz)
+--
+-- 130 piksellik bir satirda bu 3120 komuta karsi 15 komut demektir. Bu yuzden
+-- satir_doldur donanimi kullanir; bu akis, dolgunun kirpilamadigi ya da
+-- donanimin devre disi oldugu durumlar icin yazilimsal karsilik olarak durur.
+--
+-- Dort parametre ve tek yerel: bes degisken + iki yuvalik ifade payi tam
+-- sekize sigar, dolayisiyla akis pencerede kalir ve her piksel tek `KOP` ile
+-- adreslenir. Bir degisken daha eklemek onu cerceve tahliyesine sokar.
+flow yatay_cizgi(cell satir, cell bas, cell son, cell renk) =>
+    bas ~> cell cx
+    loop cx < son =>
+        renk ~> satir[cx]
+        cx + 1 ~> cx
+    [: end :]
+[: end :]
+
+-- Yatay dolgu; kirpmayi bir kez yapip donanimsal dolguyu tetikler.
+--
+-- Kirpma piksel basina degil satir basina yapilir: piksel() cagirmak her
+-- sozcuk icin dort guard ve bir cagri demektir.
+--
+-- Kirpma yerel degisken acmadan, parametrelerin uzerine yazilarak yapilir.
+-- Nedeni olculdu: bes parametre + iki yerel dokuz yuva eder ve akisi cerceve
+-- tahliyesine sokar; o hâlde bir satir 272 komuta cikiyordu. Yerelsiz surumde
+-- akis pencerede kalir.
+flow satir_doldur(cell tampon, cell x, cell y, cell w, cell renk) =>
+    guard y >= 0 else =>
+        yield ()
+    [: end :]
+    guard y < 240 else =>
+        yield ()
+    [: end :]
+    guard x >= 0 else =>
+        w + x ~> w
+        0 ~> x
+    [: end :]
+    guard x + w <= 320 else =>
+        320 - x ~> w
+    [: end :]
+    guard w <= 0 else =>
+        @io[0xFE36] <~ renk
+        @io[0xFE37] <~ tampon + (y * 320) + x
+        @io[0xFE38] <~ w
+    [: end :]
+[: end :]
+
+-- Dikey cizgi: tabandan baslayarak `adet` satir boyunca birer piksel.
+--
+-- Bir sutun @data'da bitisik degildir (320 sozcuk atlar), dolayisiyla donanim
+-- dolgusu kullanilamaz. Taban adres cagiranda hesaplanir; boylece akis uc
+-- parametre ve tek yerelle pencerede kalir ve piksel basina ~14 komut eder.
+-- Ayni isi 1 piksel genisliginde kutu_doldur ile yapmak satir basina 191
+-- komuttu.
+flow dikey_cizgi(cell taban, cell adet, cell renk) =>
+    0 ~> cell i
+    loop i < adet =>
+        renk ~> taban[i * 320]
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Dolu dikdortgen.
+flow kutu_doldur(cell tampon, cell x, cell y, cell w, cell h, cell renk) =>
+    y ~> cell cy
+    loop cy < y + h =>
+        satir_doldur(tampon, x, cy, w, renk)
+        cy + 1 ~> cy
+    [: end :]
+[: end :]

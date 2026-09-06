@@ -1,0 +1,413 @@
+-- masa.flow -- CEKY-31 icin pencereli masaustu ortami.
+--
+-- 320x240 cift tamponlu ekranda pencereleri arkadan one dogru boyar
+-- (painter's algorithm), baslik cubugu isabet testiyle surukleme durum
+-- makinesini isletir ve butun durumunu tek bir @data blogunda tutar.
+--
+--   ceky derle-flow kutuphane/grafik.flow ornekler/masa.flow -o masa.bin
+--   cargo run --release --features grafik -- kos --grafik masa.bin --adim 200000000
+--
+-- ---------------------------------------------------------------------------
+-- CALISMA ALANI (ws[128])
+-- ---------------------------------------------------------------------------
+-- Dil henuz yapi (struct) tanimlamiyor; pencereler ardisik 16 sozcukluk
+-- kayitlar halinde saklanir. Butun durum tek bir blokta durdugu icin hicbir
+-- akis buyuk veri yigina acmaz: her yordam taban adresi argüman olarak alir.
+--
+--   ws + id*16 + 0   DURUM        0 kapali, 1 gorunur
+--             + 1   X
+--             + 2   Y
+--             + 3   GENISLIK
+--             + 4   YUKSEKLIK
+--             + 5   BASLIK_RENK
+--             + 6   GOVDE_RENK
+--             + 7   BASLIK_P1    paketli baslik (ilk 4 glif)
+--             + 8   BASLIK_P2    paketli baslik (sonraki 4 glif)
+--             + 9..15            rezerve (istemci alani)
+--
+--   ws[64..67]   Z tablosu: [0] en arka, [3] en on (odak)
+--   ws[70]       DURUM       0 bosta, 1 surukleniyor
+--   ws[71]       AKTIF_PID
+--   ws[72]       TUTMA_OFSET_X
+--   ws[73]       TUTMA_OFSET_Y
+--   ws[74]       ESKI_FARE_TIK
+--   ws[80..86]   5x7 imlec satirlari
+--   ws[90..126]  4x6 glif tablosu (0 bosluk, 1..26 A..Z, 27..36 0..9)
+
+include "kutuphane/grafik.flow"
+
+-- ===========================================================================
+-- A. Calisma alani erisimi
+-- ===========================================================================
+
+-- Pencere kaydinin taban ofseti.
+flow pencere_ofseti(cell id) -> (cell ofset) =>
+    yield (id * 16)
+[: end :]
+
+-- Z tablosundaki z. sirada duran pencerenin indeksi.
+flow z_oku(cell ws, cell z) -> (cell id) =>
+    yield (ws[64 + z])
+[: end :]
+
+-- Pencereyi Z tablosunun tepesine tasir; pencere verisi yerinde kalir.
+--
+-- Tablo dort sozcuktur, dolayisiyla odak degisimi sabit maliyetlidir.
+flow z_sirasi_one_al(cell ws, cell hedef_id) =>
+    -- Hedefin siradaki yerini bul.
+    0 ~> cell z
+    0 ~> cell bulundu
+    loop z < 4 =>
+        guard ws[64 + z] != hedef_id else =>
+            z ~> bulundu
+        [: end :]
+        z + 1 ~> z
+    [: end :]
+    -- Onundekileri bir sola kaydir, hedefi sona koy.
+    bulundu ~> z
+    loop z < 3 =>
+        ws[65 + z] ~> ws[64 + z]
+        z + 1 ~> z
+    [: end :]
+    hedef_id ~> ws[67]
+[: end :]
+
+-- ===========================================================================
+-- B. Isabet testi ve girdi
+-- ===========================================================================
+
+-- Fare pencerenin sinirlari icinde mi.
+flow pencerede_mi(cell ws, cell ofset, cell mx, cell my) -> (cell icinde) =>
+    guard mx >= ws[ofset + 1] else =>
+        yield (0)
+    [: end :]
+    guard mx < ws[ofset + 1] + ws[ofset + 3] else =>
+        yield (0)
+    [: end :]
+    guard my >= ws[ofset + 2] else =>
+        yield (0)
+    [: end :]
+    guard my < ws[ofset + 2] + ws[ofset + 4] else =>
+        yield (0)
+    [: end :]
+    yield (1)
+[: end :]
+
+-- Onden arkaya tarayarak farenin uzerinde durdugu pencereyi bulur.
+--
+-- `pid` bulunamazsa -1; `baslikta` tiklama baslik cubuguna denk geliyorsa 1.
+flow pencere_isabet_denetle(cell ws, cell mx, cell my) -> (cell pid, cell baslikta) =>
+    3 ~> cell z
+    loop z >= 0 =>
+        ws[64 + z] ~> cell id
+        (id * 16) ~> cell ofset
+        guard ws[ofset] == 0 else =>
+            guard pencerede_mi(ws, ofset, mx, my) == 0 else =>
+                0 ~> cell bas
+                guard my >= ws[ofset + 2] + 12 else =>
+                    1 ~> bas
+                [: end :]
+                yield (id, bas)
+            [: end :]
+        [: end :]
+        z - 1 ~> z
+    [: end :]
+    yield (0 - 1, 0)
+[: end :]
+
+-- Bir karelik girdiyi isler: odak, kapatma, surukleme baslatma ve tasima.
+--
+-- Tiklama kenar tetiklemelidir: ws[74] onceki karenin sol tus bitini tutar,
+-- boylece basili tutmak her karede yeni bir tiklama sayilmaz.
+flow girdi_isle(cell ws, cell mx, cell my, cell sol_tik) =>
+    -- 1) Surukleme suruyorsa pencereyi tasi.
+    guard ws[70] == 0 else =>
+        guard sol_tik != 0 else =>
+            0 ~> ws[70]
+        [: end :]
+        guard sol_tik == 0 else =>
+            (ws[71] * 16) ~> cell ofset
+            (mx - ws[72]) ~> ws[ofset + 1]
+            (my - ws[73]) ~> ws[ofset + 2]
+        [: end :]
+        sol_tik ~> ws[74]
+        yield ()
+    [: end :]
+
+    -- 2) Yeni bir basma var mi (kenar tetikleme).
+    guard sol_tik != 0 else =>
+        0 ~> ws[74]
+        yield ()
+    [: end :]
+    guard ws[74] == 0 else =>
+        yield ()
+    [: end :]
+    1 ~> ws[74]
+
+    pencere_isabet_denetle(ws, mx, my) ~> (cell pid, cell baslikta)
+    guard pid >= 0 else =>
+        yield ()
+    [: end :]
+
+    (pid * 16) ~> cell ofset
+    -- 3) Baslik cubugunun sagindaki kapatma dugmesi.
+    guard baslikta == 0 else =>
+        guard mx < ws[ofset + 1] + ws[ofset + 3] - 12 else =>
+            0 ~> ws[ofset]
+            yield ()
+        [: end :]
+    [: end :]
+
+    -- 4) Odak her durumda one gelir.
+    z_sirasi_one_al(ws, pid)
+
+    -- 5) Yalnizca baslik cubugu surukleme baslatir.
+    guard baslikta == 0 else =>
+        1 ~> ws[70]
+        pid ~> ws[71]
+        (mx - ws[ofset + 1]) ~> ws[72]
+        (my - ws[ofset + 2]) ~> ws[73]
+    [: end :]
+[: end :]
+
+-- ===========================================================================
+-- C. Metin
+-- ===========================================================================
+
+-- ASCII kodunu glif tablosu indeksine cevirir; taninmayan kod bosluktur.
+flow glif_indeksi(cell kod) -> (cell i) =>
+    guard kod < 65 else =>
+        guard kod > 90 else =>
+            yield (kod - 64)
+        [: end :]
+    [: end :]
+    guard kod < 48 else =>
+        guard kod > 57 else =>
+            yield (kod - 21)
+        [: end :]
+    [: end :]
+    yield (0)
+[: end :]
+
+-- Tek glifi 4x6 kutuya basar.
+flow ciz_glif(cell tampon, cell ws, cell x, cell y, cell kod, cell renk) =>
+    ws[90 + glif_indeksi(kod)] ~> cell desen
+    0 ~> cell i
+    loop i < 24 =>
+        guard ((desen >> i) & 1) == 0 else =>
+            piksel(tampon, x + (i % 4), y + (i / 4), renk)
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Paketli bir sozcugun dort glifini yan yana basar.
+--
+-- Paket duzeni stdlib ile aynidir: glif i, 7*i bitinden baslar; 0 sonlandirir.
+flow ciz_paket(cell tampon, cell ws, cell x, cell y, cell paket, cell renk) =>
+    0 ~> cell i
+    loop i < 4 =>
+        ((paket >> (i * 7)) & 0x7F) ~> cell kod
+        guard kod != 0 else =>
+            yield ()
+        [: end :]
+        ciz_glif(tampon, ws, x + (i * 5), y, kod, renk)
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- ===========================================================================
+-- D. Cizim
+-- ===========================================================================
+
+-- Bir pencerenin govdesini, baslik cubugunu, kapatma dugmesini, basligini ve
+-- cercevesini cizer. Aktif pencere parlak baslik alir.
+flow ciz_pencere(cell tampon, cell ws, cell id, cell aktif) =>
+    (id * 16) ~> cell o
+    guard ws[o] != 0 else =>
+        yield ()
+    [: end :]
+
+    -- Govde
+    kutu_doldur(tampon, ws[o + 1], ws[o + 2], ws[o + 3], ws[o + 4], ws[o + 6])
+
+    -- Baslik cubugu: aktifse pencerenin kendi rengi, pasifse mat kursuni.
+    renk_rgb(360, 380, 420) ~> cell baslik
+    guard aktif == 0 else =>
+        ws[o + 5] ~> baslik
+    [: end :]
+    kutu_doldur(tampon, ws[o + 1], ws[o + 2], ws[o + 3], 12, baslik)
+
+    -- Kapatma dugmesi (8x8, sag ust)
+    renk_rgb(950, 200, 180) ~> cell kirmizi
+    kutu_doldur(tampon, ws[o + 1] + ws[o + 3] - 10, ws[o + 2] + 2, 8, 8, kirmizi)
+
+    -- Baslik metni
+    renk_rgb(1000, 1000, 1000) ~> cell beyaz
+    ciz_paket(tampon, ws, ws[o + 1] + 3, ws[o + 2] + 3, ws[o + 7], beyaz)
+    ciz_paket(tampon, ws, ws[o + 1] + 23, ws[o + 2] + 3, ws[o + 8], beyaz)
+
+    -- Dis cerceve (1 piksel acik gri). Yatay kenarlar donanimsal dolguyla,
+    -- dikeyler sutun bitisik olmadigi icin dikey_cizgi ile cizilir.
+    renk_rgb(700, 720, 760) ~> cell gri
+    satir_doldur(tampon, ws[o + 1], ws[o + 2], ws[o + 3], gri)
+    satir_doldur(tampon, ws[o + 1], ws[o + 2] + ws[o + 4] - 1, ws[o + 3], gri)
+    dikey_cizgi(tampon + (ws[o + 2] * 320) + ws[o + 1], ws[o + 4], gri)
+    dikey_cizgi(tampon + (ws[o + 2] * 320) + ws[o + 1] + ws[o + 3] - 1, ws[o + 4], gri)
+[: end :]
+
+-- Yazilimsal fare imleci: 5x7 ok, katman biti (Z) kurulu.
+--
+-- Z biti kurulu pikseller arayuz katmanina aittir; pencere cizimlerinden
+-- etkilenmezler ve ekranin en ust katmanidir.
+flow ciz_imlec(cell tampon, cell ws, cell mx, cell my) =>
+    renk_katman(1000, 1000, 1000) ~> cell beyaz
+    0 ~> cell r
+    loop r < 7 =>
+        ws[80 + r] ~> cell satir
+        0 ~> cell c
+        loop c < 5 =>
+            guard ((satir >> c) & 1) == 0 else =>
+                piksel(tampon, mx + c, my + r, beyaz)
+            [: end :]
+            c + 1 ~> c
+        [: end :]
+        r + 1 ~> r
+    [: end :]
+[: end :]
+
+-- Bir kareyi arkadan one dogru boyar.
+flow ciz_masa(cell tampon, cell ws) =>
+    renk_rgb(60, 90, 150) ~> cell zemin
+    ekran_temizle(tampon, zemin)
+
+    0 ~> cell z
+    loop z < 4 =>
+        0 ~> cell aktif
+        guard z != 3 else =>
+            1 ~> aktif
+        [: end :]
+        ciz_pencere(tampon, ws, ws[64 + z], aktif)
+        z + 1 ~> z
+    [: end :]
+
+    ciz_imlec(tampon, ws, @io[0xFE40], @io[0xFE41])
+[: end :]
+
+-- ===========================================================================
+-- E. Kurulum
+-- ===========================================================================
+
+-- Tek bir pencere kaydini doldurur.
+flow pencere_kur(cell ws, cell id, cell x, cell y, cell w, cell h) =>
+    (id * 16) ~> cell o
+    1 ~> ws[o]
+    x ~> ws[o + 1]
+    y ~> ws[o + 2]
+    w ~> ws[o + 3]
+    h ~> ws[o + 4]
+[: end :]
+
+-- Pencerenin renklerini ve basligini yazar.
+flow pencere_susle(cell ws, cell id, cell baslik, cell govde, cell p1, cell p2) =>
+    (id * 16) ~> cell o
+    baslik ~> ws[o + 5]
+    govde ~> ws[o + 6]
+    p1 ~> ws[o + 7]
+    p2 ~> ws[o + 8]
+[: end :]
+
+flow masa_baslat(cell ws) =>
+    -- Butun kayitlari sifirla.
+    0 ~> cell i
+    loop i < 128 =>
+        0 ~> ws[i]
+        i + 1 ~> i
+    [: end :]
+
+    -- Z tablosu: basta kimlikler sirasiyla.
+    0 ~> ws[64]
+    1 ~> ws[65]
+    2 ~> ws[66]
+    3 ~> ws[67]
+
+    -- 4x6 glif tablosu: bit (satir * 4 + sutun); 24 bit tek sozcuge siar.
+    -- Sira: 0 = bosluk, 1..26 = A..Z, 27..36 = 0..9
+    0x000000 ~> ws[90]   -- bosluk
+    0x99F996 ~> ws[91]   -- A
+    0x799797 ~> ws[92]   -- B
+    0xE1111E ~> ws[93]   -- C
+    0x799997 ~> ws[94]   -- D
+    0xF1171F ~> ws[95]   -- E
+    0x11171F ~> ws[96]   -- F
+    0xE99D1E ~> ws[97]   -- G
+    0x999F99 ~> ws[98]   -- H
+    0x722227 ~> ws[99]   -- I
+    0x69888C ~> ws[100]   -- J
+    0x953359 ~> ws[101]   -- K
+    0xF11111 ~> ws[102]   -- L
+    0x999FF9 ~> ws[103]   -- M
+    0x99DFB9 ~> ws[104]   -- N
+    0x699996 ~> ws[105]   -- O
+    0x117997 ~> ws[106]   -- P
+    0xA59996 ~> ws[107]   -- Q
+    0x957997 ~> ws[108]   -- R
+    0x78861E ~> ws[109]   -- S
+    0x22222F ~> ws[110]   -- T
+    0x699999 ~> ws[111]   -- U
+    0x669999 ~> ws[112]   -- V
+    0x9FF999 ~> ws[113]   -- W
+    0x996699 ~> ws[114]   -- X
+    0x222699 ~> ws[115]   -- Y
+    0xF1248F ~> ws[116]   -- Z
+    0x69BD96 ~> ws[117]   -- 0
+    0x722232 ~> ws[118]   -- 1
+    0xF24896 ~> ws[119]   -- 2
+    0x698687 ~> ws[120]   -- 3
+    0x44F564 ~> ws[121]   -- 4
+    0x69871F ~> ws[122]   -- 5
+    0x699716 ~> ws[123]   -- 6
+    0x22448F ~> ws[124]   -- 7
+    0x699696 ~> ws[125]   -- 8
+    0x68E996 ~> ws[126]   -- 9
+
+    -- 5x7 imlec (ok); her satir 5 bit
+    0x01 ~> ws[80]
+    0x03 ~> ws[81]
+    0x07 ~> ws[82]
+    0x0F ~> ws[83]
+    0x1F ~> ws[84]
+    0x03 ~> ws[85]
+    0x05 ~> ws[86]
+
+    -- Iki ornek pencere.
+    pencere_kur(ws, 0, 24, 40, 130, 90)
+    pencere_susle(ws, 0, renk_rgb(200, 500, 900), renk_rgb(180, 200, 240),
+                  ("KONS" as pack) as cell, ("OL" as pack) as cell)
+    pencere_kur(ws, 1, 150, 110, 140, 100)
+    pencere_susle(ws, 1, renk_rgb(900, 400, 200), renk_rgb(240, 220, 190),
+                  ("HESA" as pack) as cell, ("P" as pack) as cell)
+
+    -- Ust ustelik: 1 numarali pencere odakta.
+    z_sirasi_one_al(ws, 1)
+[: end :]
+
+-- ===========================================================================
+-- F. Giris
+-- ===========================================================================
+
+entry main =>
+    alloc ws[128] in @data
+    vpu_ac()
+    masa_baslat(ws)
+
+    -- Sonlu kare: penceresiz kosuda da deterministik olarak sonlanir.
+    0 ~> cell kare
+    loop kare < 300 =>
+        girdi_isle(ws, @io[0xFE40], @io[0xFE41], @io[0xFE42] & 1)
+        arka_tampon() ~> (cell tampon)
+        ciz_masa(tampon, ws)
+        kareyi_sun()
+        kare + 1 ~> kare
+    [: end :]
+[: end :]

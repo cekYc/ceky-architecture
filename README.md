@@ -34,7 +34,9 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `src/montaj.rs` | R/I/M/B biçimleri için makine kodu kodlayıcıları |
 | `src/derleyici.rs` | `.ceky` / `.asm` metnini ikiliye çeviren iki geçişli derleyici |
 | `src/ikili.rs` | Çalıştırılabilir dosya biçimi ve emülatöre yüklenmesi |
-| `src/cevre.rs` | MMIO adres haritası, IRQ hatları, `IoArayuzu`, G/Ç cihazları ve sanal disk |
+| `src/cevre/mod.rs` | MMIO adres haritası, IRQ hatları, `IoArayuzu`, G/Ç cihazları ve sanal disk |
+| `src/cevre/vpu.rs` | Sanal grafik donanımı: 31-bit piksel, çift tampon, hücre doldurucu |
+| `src/grafik.rs` | `minifb` pencere sürücüsü (yalnızca `grafik` özelliğiyle) |
 | `src/disk_imaji.rs` | Derlenmiş programlardan önyüklenebilir disk imajı üretir |
 | `src/tui.rs` | `ceky izle` canlı hata ayıklayıcısı (yalnızca `tui` özelliğiyle) |
 | `src/dil/lexer.rs` | Yüksek seviyeli dilin sözcükleyicisi (jetonlar, konum bilgisi) |
@@ -44,6 +46,7 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `src/dil/kod_uretec.rs` | AST'den `.ceky` montaj metni üreten arka yüz |
 | `src/dil/eniyileme.rs` | Komut düzeyinde peephole eniyileme geçişi |
 | `kutuphane/stdlib.flow` | `.flow` standart kütüphanesi (G/Ç ve biçimlendirme) |
+| `kutuphane/grafik.flow` | VPU sürücüsü: renk, çift tampon, çizim |
 | `src/kabuk_testleri.rs` | `sh.flow` kabuğunun uçtan uca testleri |
 | `ornekler/mini_os.ceky` | Zaman dilimli iki görevli mini çekirdek |
 | `ornekler/yukleyici_os.ceky` | Diskten program yükleyen çekirdek |
@@ -53,6 +56,8 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `ornekler/selam.flow` | Kabuğa `DON` ile geri dönen örnek altprogram |
 | `ornekler/bench.flow` | Dökülme baskısını ölçen hız kıyaslama paketi |
 | `ornekler/collatz_opt.flow` | Taban pencere bütçesine derlenmiş, sıfır dökülen iş yükü |
+| `ornekler/demo_grafik.flow` | Çift tamponlu VPU animasyonu |
+| `ornekler/masa.flow` | Pencereli masaüstü: painter's algorithm, sürükleme, odak |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
 | `src/bin/ceky.rs` | `ceky` komut satırı aracı |
@@ -65,7 +70,7 @@ ceky derle        <kaynak.ceky|.asm> [-o <cikti.bin>]
 ceky derle-flow   <kaynak.flow>... [-o <cikti>] [--asm] [--no-opt]
                   [--istatistik] [--kod-adres <adres>] [--altprogram]
                   [--taban-pencere <n>]
-ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>]
+ceky kos          <dosya> [--adim <n>] [--disk <imaj.img>] [--grafik]
 ceky sok          <dosya>
 ceky izle         <dosya> [--disk <imaj.img>] [--hiz <ms>]
 ceky disk-olustur --cikis <imaj.img> [--veriyi-atla] <program>...
@@ -203,6 +208,19 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE13` | `DISK_DURUM` | 0 boşta, 1 meşgul, 2 hata | etkisiz |
 | `0xFE14` | `DISK_KAPASITE` | sektör sayısı (disk yoksa 0) | etkisiz |
 | `0xFE15` | `KOD_YAZMA_IZNI` | izin bayrağı | 0 dışında bir değer kod bölgesine yazmayı açar |
+| `0xFE30` | `VPU_KONTROL` | denetim bitleri | bit 0 etkin, bit 1 IRQ2, bit 2 takas strobe |
+| `0xFE31` | `VPU_DURUM` | bit 0 V-Blank, bit 1 dolgu meşgul | etkisiz |
+| `0xFE32` | `VPU_FB_TABAN` | taranan tamponun adresi | tamponu doğrudan seçer |
+| `0xFE33` | `VPU_GENISLIK` | 320 | etkisiz |
+| `0xFE34` | `VPU_YUKSEKLIK` | 240 | etkisiz |
+| `0xFE35` | `VPU_KARE_SAYAC` | taranan kare sayısı | sayacı sıfırlar |
+| `0xFE36` | `BLIT_RENK` | dolgu rengi | dolgu rengini kurar |
+| `0xFE37` | `BLIT_HEDEF` | dolgu hedefi | dolgu hedefini kurar |
+| `0xFE38` | `BLIT_UZUNLUK` | daima 0 | dolguyu başlatır (yazıldığı an biter) |
+| `0xFE39` | `VPU_FPS_LIMIT` | hedef kare hızı | hızı kurar (0 = sınırsız) |
+| `0xFE40` | `FARE_X` | imlecin yatay konumu | etkisiz |
+| `0xFE41` | `FARE_Y` | imlecin dikey konumu | etkisiz |
+| `0xFE42` | `FARE_DURUM` | bit 0 sol, bit 1 sağ düğme | etkisiz |
 
 Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları etkisizdir.
 
@@ -271,6 +289,7 @@ taşımıyorsa vektör "kurulmamış" sayılır.
 | 4 | İstisna | Yığın taşması (dökülme alanı veya dönüş yığını) |
 | 16 | IRQ0 | Zamanlayıcı periyodu doldu |
 | 17 | IRQ1 | Konsoldan yeni bayt geldi |
+| 18 | IRQ2 | VPU dikey boşluğa (V-Blank) girdi |
 | 32 | Yazılım | `SISTEM` komutu |
 
 ### Yeni komutlar
@@ -1153,6 +1172,185 @@ konulmuştu, burada aynı yerleşimi kod üreteci planlıyor.
 * Özyineleme, taban bildirildiğinde hâlâ reddedilir (karar 80); taban 0'da
   tahliyeli özyineleme çalışır ve her etkinleştirme kendi çerçevesini alır.
 
+## Sanal grafik donanımı (VPU)
+
+Bayt dizilimi ve 24/32-bit hizalama olmadan, mimarinin kendi sözcüğüne sadık
+bir görüntü birimi.
+
+### 31-bit piksel (10-10-10-Z)
+
+```text
+ 30   29         20 19         10 9           0
++---+--------------+--------------+--------------+
+| Z |   Mavi (B)   |   Yesil (G)  |  Kirmizi (R) |
++---+--------------+--------------+--------------+
+```
+
+Her bileşen 10 bittir (0..1023); bit 30 katman maskesidir. Ana makineye
+basılırken bileşenler iki bit sağa kayar ve `0x00RRGGBB` olur — katman biti
+düşer, çünkü ana makine biçiminde karşılığı yoktur.
+
+`kutuphane/grafik.flow`'un `renk_rgb`'si ile `cevre::vpu::renk_kur` aynı
+sözcüğü üretir; `renk_rgb_sartnamedeki_bit_duzenini_uretir` testi iki
+uygulamayı birbirine karşı doğrular.
+
+### Çift tampon
+
+Çözünürlük sabit `320 x 240 = 76 800` sözcüktür.
+
+| Tampon | Aralık |
+| --- | --- |
+| Ön (VPU tarar) | `0x0001_0000`..`0x0002_2BFF` |
+| Arka (program çizer) | `0x0002_2C00`..`0x0003_57FF` |
+
+Takas `O(1)`'dir: yalnızca `VPU_FB_TABAN` değişir. `VPU_KONTROL` bit 2 bir
+strobe'dur — takası **isteğe** kaydeder, istek bir sonraki V-Blank'te işlenir.
+Böylece ekran ortasında tampon değişmez (tearing olmaz).
+
+Çerçeve tamponları veri bölgesinin `0x10000` üstünde durduğu için varsayılan
+veri bölgesi `1 << 18` sözcüğe çıkarıldı (karar 94).
+
+### V-Blank ve IRQ2
+
+V-Blank duvar saatiyle değil **komut sayısıyla** ölçülür (`VSYNC_PERIYODU`,
+20 000 komut). Öykünücünün geri kalanı zaten böyle çalışır ve kare sınırları
+testlerde yinelenebilir olur. Gerçek 60 Hz temposu pencerenin işidir.
+
+`VPU_KONTROL` bit 1 açıkken her V-Blank IRQ2 fırlatır; IRQ hattı `n`,
+`VEKTOR_IRQ0 + n` vektörünü kullandığı için IRQ2 vektör 18'e (`0x12`) dallanır.
+
+### Hücre doldurucu (blitter)
+
+Bu mimaride bir piksel yazmak **~24 komuttur** (adres hesabı + `YAZ` + döngü),
+dolayısıyla `320 x 240` ekranı elle boyamak ~1,8 milyon komut eder. `BLIT_*`
+üçlüsü aynı işi tek dilim yazımıyla bitirir:
+
+```
+@io[0xFE36] <~ renk      -- BLIT_RENK
+@io[0xFE37] <~ tampon    -- BLIT_HEDEF
+@io[0xFE38] <~ 76800     -- BLIT_UZUNLUK: yazildigi an dolgu biter
+```
+
+Dolgu işlemcinin isteğiyle başladığı için hataları da işlemciye aittir: veri
+bölgesinin dışına taşan bir hedef `OutOfRange`, kod bölgesine bakan bir hedef
+`WriteToCode` tuzağı üretir. Dolgu W^X kuralını delemez.
+
+### Sürücü ve gösterim
+
+`kutuphane/grafik.flow` renk kurma, tampon seçimi, donanımsal temizleme,
+kırpmalı piksel ve dikdörtgen çizimini sağlar. Sıcak döngü (`yatay_cizgi`)
+bilerek dört parametre ve tek yerel tutar: beş değişken + iki yuvalık ifade
+payı tam sekize sığar, dolayısıyla akış pencerede kalır ve her piksel tek
+`KOP` ile adreslenir. Bir değişken daha eklemek onu çerçeve tahliyesine sokar
+ve piksel başına üç bellek erişimi daha getirir (karar 97).
+
+```bash
+ceky derle-flow kutuphane/grafik.flow ornekler/demo_grafik.flow -o demo.bin
+ceky kos demo.bin --adim 30000000                       # penceresiz
+cargo run --release --features grafik -- \
+    kos --grafik demo.bin --adim 30000000               # 320x240 pencere
+```
+
+`ornekler/demo_grafik.flow` 120 kare boyunca lacivert arka plan üzerinde
+turuncu bir kutuyu sağa-sola gezdirir. Penceresiz koşu 12 milyon komutta
+sonlanır; `demo_grafik_kareleri_cizip_sonlanir` testi son karede tam olarak
+`60 x 60 = 3600` turuncu piksel bulunduğunu ve karede başka renk olmadığını
+doğrular.
+
+### Çekirdek bağımsızlığı
+
+`minifb` yalnızca `grafik` özelliğinin arkasındadır ve **`src/grafik.rs`**
+içinde kalır; `src/cevre/vpu.rs` hiçbir pencereleme bağımlılığı taşımaz.
+`cargo build --no-default-features --lib` VPU'nun tamamını derler ve
+`cargo test --no-default-features` 328 testi geçirir — grafik boru hattının
+piksel doğruluğu pencere olmadan sınanır.
+
+## Pencereli masaüstü (`ornekler/masa.flow`)
+
+31-bit sözcükler üzerinde, harici kütüphane olmadan çalışan pencere yöneticisi.
+Pencereleri arkadan öne boyar, başlık çubuğu isabet testiyle sürükleme durum
+makinesini işletir ve bütün durumunu tek bir `@data` bloğunda tutar.
+
+```bash
+ceky derle-flow kutuphane/grafik.flow ornekler/masa.flow -o masa.bin
+cargo run --release --features grafik -- kos --grafik masa.bin --adim 200000000
+```
+
+### Çalışma alanı
+
+Dil henüz yapı (struct) tanımlamadığı için pencereler `ws[128]` içinde ardışık
+16 sözcüklük kayıtlar hâlinde durur. Büyük veri asla yığına açılmaz: her yordam
+taban adresi argüman olarak alır.
+
+| Ofset | Alan |
+| --- | --- |
+| `+0` | `DURUM` — 0 kapalı, 1 görünür |
+| `+1` `+2` | X, Y |
+| `+3` `+4` | Genişlik, yükseklik |
+| `+5` `+6` | Başlık ve gövde rengi |
+| `+7` `+8` | Paketli başlık (2 × 4 glif) |
+| `ws[64..67]` | Z tablosu: `[0]` en arka, `[3]` odak |
+| `ws[70..74]` | Durum makinesi: durum, pid, tutma ofsetleri, önceki tık |
+| `ws[80..86]` | 5×7 imleç satırları |
+| `ws[90..126]` | 4×6 glif tablosu (boşluk, A–Z, 0–9) |
+
+Odak değişimi `O(1)`'dir: pencere verisi taşınmaz, yalnızca dört sözcüklük Z
+tablosu kaydırılır.
+
+### Glif tablosu
+
+Bir glif **tek bir 31-bit sözcüktür**: 4 sütun × 6 satır = 24 bit, bit
+`satır*4 + sütun`. 5×7 gibi daha büyük bir hücre 35 bit ister ve sözcüğe
+sığmazdı — çözünürlük mimariden çıktı, mimariye dayatılmadı.
+
+```
+...#..#..##..#..#..###..##..#...
+...#.#..#..#.##.#.#....#..#.#...
+...##...#..#.####..##..#..#.#...
+...##...#..#.#.##....#.#..#.#...
+...#.#..#..#.#..#....#.#..#.#...
+...#..#..##..#..#.###...##..####
+```
+
+### İşaretleme aygıtı
+
+Üç yazmaç programa salt okunurdur: `FARE_X`, `FARE_Y` ve düğme maskesi.
+Pencereli kipte `minifb`'den, testlerde `Cpu::fare_ayarla` ile sürülür. Konum
+donanımda ekran sınırlarına kırpılır, dolayısıyla okuyan program sınır denetimi
+yapmak zorunda kalmaz.
+
+Tıklama **kenar tetiklemelidir**: `ws[74]` önceki karenin sol tuş bitini tutar,
+böylece basılı tutmak her karede yeni bir tıklama sayılmaz.
+
+### Çizim hattı ve ölçülen maliyetler
+
+```
+[ zemin ] -> [ Z=0..3 pencereler ] -> [ imleç ] -> [ takas ]
+  blitter      gövde/başlık/düğme/     5x7 ok      0xFE30 <~ 5
+               metin/çerçeve           (Z biti)
+```
+
+Ölçüm, çizim yordamlarının nasıl yazılacağını belirledi:
+
+| İşlem | Maliyet |
+| --- | ---: |
+| Tüm ekranı temizle (blitter) | 26 komut |
+| Bir satır dolgusu (blitter) | ~110 komut |
+| Tek piksel (`piksel`, kırpmalı) | 61 komut |
+| 130×90 kutu | 10 162 komut |
+
+Bir ekran satırı `@data`'da bitişik olduğu için satır dolgusu donanıma verildi:
+130 piksellik bir satır yazılımla ~3120 komut, blitter'la ~110 komuttur. Sütun
+bitişik olmadığından dikey çizgiler yazılımsal kalır (`dikey_cizgi`, piksel
+başına ~14 komut); aynı işi 1 piksel genişliğinde `kutu_doldur` ile yapmak
+satır başına 191 komuttu.
+
+`satir_doldur` kırpmayı yerel değişken açmadan, parametrelerin üzerine yazarak
+yapar. Nedeni ölçüldü: beş parametre + iki yerel dokuz yuva eder ve akışı
+çerçeve tahliyesine sokar; o hâlde bir satır 272 komuta çıkıyordu.
+
+Masaüstü karesi bu düzenlemelerle 160 000 komuttan ~80 000'e indi.
+
 ## Şartname belirsizliklerinde verilen kararlar
 
 Şartname birkaç noktada birden çok okumaya açıktı. Seçilen davranışlar:
@@ -1621,6 +1819,85 @@ konulmuştu, burada aynı yerleşimi kod üreteci planlıyor.
 90. **`__cerceve_ptr` kullanılmasa da üretiliyor.** Diskten yüklenen program
     yalnız kodunu taşır; işaretçiyi kendisini çalıştıran imajdan devralması
     gerekir. Arena işaretçisiyle aynı gerekçe (karar 63).
+
+91. **V-Blank duvar saatiyle değil komut sayısıyla ölçülüyor.** 60 Hz'i gerçek
+    zamandan türetmek öykünücüyü deterministik olmaktan çıkarır ve kare
+    sınırlarını testlerde yinelenemez kılardı. `VSYNC_PERIYODU` 20 000
+    komuttur; gerçek tempo `VPU_FPS_LIMIT` üzerinden pencerenin işidir.
+
+92. **Pencere çekirdeğin dışında.** Şartname `minifb` penceresini `Vpu`
+    yapısında `cfg` ile öneriyordu; bunun yerine `src/cevre/vpu.rs` saf kaldı
+    ve pencere `src/grafik.rs`'e taşındı. Böylece `--no-default-features`
+    çekirdeği VPU'nun tamamını derler ve grafik boru hattı pencere olmadan
+    test edilebilir.
+
+93. **Blitter tuzak üretebilir.** Dolgu bir DMA gibi görünse de işlemcinin
+    `YAZ` komutuyla başlar; taşan ya da kod bölgesine bakan bir hedef sessizce
+    kırpılmak yerine `OutOfRange`/`WriteToCode` verir. Donanımsal hızlandırıcı
+    W^X kuralının istisnası değildir.
+
+94. **Varsayılan veri bölgesi `1 << 18` sözcüğe çıkarıldı.** Çerçeve
+    tamponları `0x10000`..`0x357FF` aralığındadır; eski `1 << 16` sınırı tam
+    ön tamponun başladığı yerde bitiyordu. MMIO penceresi (`0xFE00`) ve
+    dökülme alanı (`0xF000`) bu sınırın altında olduğu için düzen değişmedi.
+
+95. **`.flow`'da mutlak adrese yazma işaretçi üzerinden yapılıyor.**
+    Şartnamenin örnek kodu `@data[adres] <~ deger` diyor, ama `<~` yalnızca
+    `@io` hedefini kabul eder; `and` işleci de dilde yok. Sürücü, adresi bir
+    `cell` içinde tutup `deger ~> tampon[ofset]` yazarak ve bileşik koşulları
+    art arda iki `guard`'a bölerek aynı kodu üretir. Dile yeni sözdizimi
+    eklemek yerine mevcut deyimler kullanıldı.
+
+96. **Yerleşim planı çağrı argüman sayısını da sayıyor.** Argümanlar
+    değişkenlerin üstüne itilir; altı argümanlı bir çağrı altı yuva ister.
+    Yalnızca "değişkenler + 2" ölçütü bunu görmüyordu ve `kutu_doldur`
+    çağrısı "Value lives 8 slots deep" hatası veriyordu. Ölçüt
+    `değişken + max(ifade_payı, azami_argüman)` oldu; tahliye artık kendi
+    kendine devreye giriyor.
+
+97. **Sıcak döngü bilerek pencerede tutuldu.** `yatay_cizgi` dört parametre ve
+    tek yerelle tam sekiz yuvaya sığar. İlk sürümde kırpma da aynı akıştaydı,
+    yedi değişken ediyor ve tahliyeye giriyordu: piksel başına üç bellek
+    erişimi daha. Kırpma `satir_doldur`'a alındı — satır başına bir kez
+    çalışır, piksel başına değil.
+
+98. **Cargo varsayılanı değişmedi.** Şartname `default = []` diyordu; `ceky`
+    ikilisi `tui` özelliğine bağlı olduğu için varsayılan `["tui"]` kaldı ve
+    `grafik` yanına eklendi. `--no-default-features` yine saf çekirdeği verir.
+
+99. **Gösterim sonlu sayıda kare çiziyor.** Sonsuz animasyon penceresiz koşuda
+    hiç bitmez ve testten geçemezdi. `demo_grafik.flow` 120 kare çizip
+    sonlanır; pencere son kareyi göstermeye devam eder ve kullanıcı `Esc` ya
+    da pencereyi kapatarak çıkar.
+
+100. **Fare yazmaçları programa salt okunur.** Konum ve düğmeler dışarıdan
+     gelen bir aygıtın durumudur; programın yazması anlamsız olurdu. Testler
+     `Cpu::fare_ayarla` ile sürer, pencereli kip `minifb`'den aktarır. Konum
+     donanımda ekran sınırlarına kırpılır.
+
+101. **Glif hücresi 4×6 seçildi.** Bir glif tek bir 31-bit sözcüğe sığsın
+     diye: 4 × 6 = 24 bit sığar, 5 × 7 = 35 bit sığmazdı. Yazı tipinin
+     çözünürlüğü mimariden çıktı, mimariye dayatılmadı.
+
+102. **Satır dolgusu donanıma verildi, sütun dolgusu yazılımda kaldı.** Bir
+     ekran satırı `@data`'da bitişiktir, sütun değildir. Ölçüm: 130 piksellik
+     satır yazılımla ~3120, blitter'la ~110 komut; dikey çizgi piksel başına
+     ~14 komut. `yatay_cizgi` yazılımsal karşılık olarak kütüphanede kaldı.
+
+103. **`satir_doldur` kırpmayı parametreler üzerinde yapıyor.** İki yerel
+     eklemek akışı dokuz yuvaya çıkarıp çerçeve tahliyesine sokuyordu ve satır
+     maliyeti 272 komuta fırlıyordu. Yerel açmadan kırpmak akışı pencerede
+     tuttu.
+
+104. **`&` işleci karşılaştırmadan gevşek; bu bir hataya yol açtı.**
+     `(desen >> i) & 1 == 0` ifadesi `x & (1 == 0)` diye ayrışıyor ve daima
+     sıfır veriyor: glifler ve imleç dolu blok olarak çiziliyordu. "Beyaz
+     piksel var mı" diye soran test bunu yakalayamadı — dolu blok da beyazdır.
+     Testler artık glif içindeki **boş** pikselleri de sınıyor.
+
+105. **Masaüstü de sonlu kare çiziyor.** `masa.flow` 300 kare sonra sonlanır;
+     testler pencereden bağımsız olarak fare olaylarını enjekte edip çalışma
+     alanını `@data`'dan okuyabiliyor (karar 99 ile aynı gerekçe).
 
 ## Yığın penceresi
 

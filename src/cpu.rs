@@ -7,16 +7,24 @@ use crate::cevre::{
     DURUM_RX_HAZIR, DURUM_TX_HAZIR, IRQ_ZAMANLAYICI, MMIO_BAGLAM_KAYDET, MMIO_BAGLAM_YUKLE,
     MMIO_CIKIS, MMIO_DISK_KAPASITE, MMIO_DISK_KOMUT, MMIO_DISK_RAM_HEDEF, MMIO_DISK_SEKTOR,
     MMIO_DISK_DURUM, MMIO_KESME_MASKESI, MMIO_KOD_YAZMA_IZNI, MMIO_KONSOL_DURUM, MMIO_KONSOL_OKU,
-    MMIO_KONSOL_YAZ, MMIO_SAYAC_DOKULME, MMIO_SAYAC_DOLMA, MMIO_SAYAC_KOMUT, MMIO_TABANI,
-    MMIO_TAVANI, MMIO_ZAMANLAYICI, MMIO_ZAMANLAYICI_ESIK, SEKTOR_BOYU,
+    MMIO_BLIT_HEDEF, MMIO_BLIT_RENK, MMIO_BLIT_UZUNLUK, MMIO_KONSOL_YAZ, MMIO_SAYAC_DOKULME,
+    MMIO_SAYAC_DOLMA, MMIO_SAYAC_KOMUT, MMIO_TABANI, MMIO_TAVANI, MMIO_VPU_DURUM,
+    MMIO_VPU_FB_TABAN, MMIO_VPU_FPS_LIMIT, MMIO_VPU_GENISLIK, MMIO_VPU_KARE_SAYAC,
+    MMIO_VPU_KONTROL, MMIO_VPU_YUKSEKLIK, MMIO_ZAMANLAYICI, MMIO_ZAMANLAYICI_ESIK, SEKTOR_BOYU,
 };
+use crate::cevre::vpu::{Vpu, EKRAN_GENISLIK, EKRAN_YUKSEKLIK};
+use crate::cevre::{Fare, IRQ_VSYNC, MMIO_FARE_DURUM, MMIO_FARE_X, MMIO_FARE_Y};
 use crate::komut::*;
 use crate::{
     isaretli, kelime, Komut, ADRES_OFSET_MASKESI, KELIME_MASKESI, KOD_BITI, PENCERE_BOYU,
 };
 
 /// Varsayılan veri bölgesi boyu (kelime).
-pub const VARSAYILAN_VERI_BOYU: usize = 1 << 16;
+///
+/// Çerçeve tamponları `0x0001_0000`..`0x0003_57FF` aralığındadır (bkz.
+/// [`crate::cevre::vpu`]); varsayılan veri bölgesi ikisini de kapsayacak
+/// kadar geniş olmalıdır.
+pub const VARSAYILAN_VERI_BOYU: usize = 1 << 18;
 /// Varsayılan kod bölgesi boyu (kelime).
 pub const VARSAYILAN_KOD_BOYU: usize = 1 << 16;
 /// Varsayılan dökülme (spill) alanı taban adresi — veri bölgesinin sonuna yakın.
@@ -52,6 +60,8 @@ pub const VEKTOR_YIGIN_TASMA: u32 = 4;
 pub const VEKTOR_IRQ0: u32 = 16;
 /// 17 — IRQ1 (konsol girişi).
 pub const VEKTOR_IRQ1: u32 = 17;
+/// 18 — IRQ2 (VPU dikey boşluk).
+pub const VEKTOR_IRQ2: u32 = 18;
 /// 32 — `SISTEM` komutunun yazılımsal kesmesi.
 pub const VEKTOR_SISTEM: u32 = 32;
 
@@ -284,6 +294,10 @@ pub struct Cpu {
     sayac_dokulme: u64,
     /// `SAYAC_DOLMA`: son sıfırlamadan beri geri çekilen sözcük sayısı.
     sayac_dolma: u64,
+    /// Sanal grafik donanımı.
+    vpu: Vpu,
+    /// İşaretleme aygıtının durumu.
+    fare: Fare,
     /// `CIKIS` yazmacına yazılmışsa programın istediği çıkış kodu.
     cikis_kodu: Option<u32>,
     kesme_kapasitesi: usize,
@@ -369,6 +383,8 @@ impl Cpu {
             komut_sayac_tabani: 0,
             sayac_dokulme: 0,
             sayac_dolma: 0,
+            vpu: Vpu::yeni(),
+            fare: Fare::default(),
             cikis_kodu: None,
             kesme_kapasitesi: VARSAYILAN_KESME_KAPASITESI,
             disk: None,
@@ -743,6 +759,18 @@ impl Cpu {
             }
             MMIO_SAYAC_DOKULME => (self.sayac_dokulme as u32) & KELIME_MASKESI,
             MMIO_SAYAC_DOLMA => (self.sayac_dolma as u32) & KELIME_MASKESI,
+            MMIO_VPU_KONTROL => self.vpu.kontrol(),
+            MMIO_VPU_DURUM => self.vpu.durum(),
+            MMIO_VPU_FB_TABAN => self.vpu.fb_taban & KELIME_MASKESI,
+            MMIO_VPU_GENISLIK => EKRAN_GENISLIK,
+            MMIO_VPU_YUKSEKLIK => EKRAN_YUKSEKLIK,
+            MMIO_VPU_KARE_SAYAC => self.vpu.kare_sayaci & KELIME_MASKESI,
+            MMIO_BLIT_RENK => self.vpu.blit_renk & KELIME_MASKESI,
+            MMIO_BLIT_HEDEF => self.vpu.blit_hedef & KELIME_MASKESI,
+            MMIO_VPU_FPS_LIMIT => self.vpu.fps_limit & KELIME_MASKESI,
+            MMIO_FARE_X => self.fare.x & KELIME_MASKESI,
+            MMIO_FARE_Y => self.fare.y & KELIME_MASKESI,
+            MMIO_FARE_DURUM => self.fare.dugmeler & KELIME_MASKESI,
             MMIO_ZAMANLAYICI_ESIK => self.zamanlayici_sayaci & KELIME_MASKESI,
             MMIO_KESME_MASKESI => self.kesme_maskesi & KELIME_MASKESI,
             MMIO_DISK_SEKTOR => self.disk_sektor & KELIME_MASKESI,
@@ -777,6 +805,14 @@ impl Cpu {
             MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef = deger,
             MMIO_DISK_KOMUT => return self.disk_komutu(deger),
             MMIO_KOD_YAZMA_IZNI => self.kod_yazma_izni = deger != 0,
+            MMIO_VPU_KONTROL => self.vpu.kontrol_yaz(deger),
+            MMIO_VPU_FB_TABAN => self.vpu.fb_taban = deger & KELIME_MASKESI,
+            // Yazilan deger onemsizdir; sayac sifirlanir.
+            MMIO_VPU_KARE_SAYAC => self.vpu.kare_sayaci = 0,
+            MMIO_BLIT_RENK => self.vpu.blit_renk = deger & KELIME_MASKESI,
+            MMIO_BLIT_HEDEF => self.vpu.blit_hedef = deger & KELIME_MASKESI,
+            MMIO_BLIT_UZUNLUK => self.hucre_doldur(deger)?,
+            MMIO_VPU_FPS_LIMIT => self.vpu.fps_limit = deger & KELIME_MASKESI,
             // Yazilan deger onemsizdir; kronometre sifirlanir.
             MMIO_SAYAC_KOMUT => self.komut_sayac_tabani = self.dongu,
             MMIO_SAYAC_DOKULME => self.sayac_dokulme = 0,
@@ -805,6 +841,78 @@ impl Cpu {
     #[inline]
     pub fn dokulme_sayisi(&self) -> usize {
         self.dokulme_sayisi
+    }
+
+    /// İşaretleme aygıtının durumu.
+    #[inline]
+    pub fn fare(&self) -> Fare {
+        self.fare
+    }
+
+    /// İşaretleme aygıtının konumunu ve düğmelerini kurar.
+    ///
+    /// Konum ekran sınırlarına kırpılır: yazmaçlar hiçbir zaman geçersiz bir
+    /// koordinat göstermez, dolayısıyla okuyan program sınır denetimi yapmak
+    /// zorunda kalmaz.
+    pub fn fare_ayarla(&mut self, x: i64, y: i64, dugmeler: u32) {
+        self.fare = Fare {
+            x: x.clamp(0, EKRAN_GENISLIK as i64 - 1) as u32,
+            y: y.clamp(0, EKRAN_YUKSEKLIK as i64 - 1) as u32,
+            dugmeler: dugmeler & KELIME_MASKESI,
+        };
+    }
+
+    /// Sanal grafik donanımının durumu.
+    #[inline]
+    pub fn vpu(&self) -> &Vpu {
+        &self.vpu
+    }
+
+    /// Grafik donanımının durumuna değiştirilebilir erişim.
+    ///
+    /// Pencere sürücüsü, bastığı kareyi işaretlemek için kullanır.
+    #[inline]
+    pub fn vpu_mut(&mut self) -> &mut Vpu {
+        &mut self.vpu
+    }
+
+    /// Ekrana taranan karenin `@data` dilimi; alan bellek dışına taşarsa `None`.
+    pub fn tarama_karesi(&self) -> Option<&[u32]> {
+        let (bas, son) = self.vpu.tarama_araligi(self.veri_boyu)?;
+        Some(&self.bellek[bas..son])
+    }
+
+    /// `BLIT_UZUNLUK` yazıldığında çalışan donanımsal hücre doldurucu.
+    ///
+    /// Pencereli yığınla 76 800 sözcüğü döngüyle boyamak yüz binlerce komut
+    /// harcar; bu blok aynı işi tek dilim yazımıyla bitirir. Hedef veri
+    /// bölgesinin dışına taşarsa bellek hatası üretilir: dolgu, işlemcinin
+    /// isteğiyle başladığı için hata da işlemciye aittir.
+    fn hucre_doldur(&mut self, uzunluk: u32) -> Result<(), CpuTrap> {
+        let uzunluk = (uzunluk & KELIME_MASKESI) as usize;
+        if uzunluk == 0 {
+            return Ok(());
+        }
+        let hedef = self.vpu.blit_hedef & KELIME_MASKESI;
+        if hedef & KOD_BITI != 0 {
+            return Err(CpuTrap::MemoryFault {
+                address: hedef,
+                kind: FaultKind::WriteToCode,
+            });
+        }
+        let bas = hedef as usize;
+        let son = bas.checked_add(uzunluk).ok_or(CpuTrap::MemoryFault {
+            address: hedef,
+            kind: FaultKind::OutOfRange,
+        })?;
+        if son > self.veri_boyu {
+            return Err(CpuTrap::MemoryFault {
+                address: hedef,
+                kind: FaultKind::OutOfRange,
+            });
+        }
+        self.bellek[bas..son].fill(self.vpu.blit_renk & KELIME_MASKESI);
+        Ok(())
     }
 
     /// `SAYAC_DOKULME`: son sıfırlamadan beri RAM'e itilen sözcük sayısı.
@@ -1124,6 +1232,9 @@ impl Cpu {
         // Zamanlayıcı yürütülen komutu da sayar.
         self.dongu = self.dongu.wrapping_add(1);
         self.zamanlayiciyi_ilerlet();
+        if self.vpu.ilerlet() {
+            self.bekleyen_kesmeler |= IRQ_VSYNC;
+        }
         // Varsayılan akış; dallanma komutları SK'yi yeniden yazar. Böylece
         // CAGIR ve kesme çerçevesi için `self.sk` zaten dönüş adresidir (SK+1).
         self.sk = kelime(self.sk as i64 + 1);
@@ -1145,6 +1256,8 @@ impl Cpu {
         self.komut_sayac_tabani = 0;
         self.sayac_dokulme = 0;
         self.sayac_dolma = 0;
+        self.vpu = Vpu::yeni();
+        self.fare = Fare::default();
         self.cikis_kodu = None;
         self.calisiyor = true;
         self.kesme_etkin = false;
