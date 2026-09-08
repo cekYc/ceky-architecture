@@ -11,7 +11,7 @@
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 
 use crate::cevre::vpu::{renk_cevir_31den_rgb888, EKRAN_GENISLIK, EKRAN_YUKSEKLIK, KARE_SOZCUK};
-use crate::cevre::{FARE_SAG, FARE_SOL};
+use crate::cevre::{FARE_SAG, FARE_SOL, TUS_ASAGI, TUS_KOS, TUS_SAG, TUS_SOL, TUS_YUKARI};
 use crate::cpu::{CalismaDurumu, Cpu, CpuTrap};
 
 /// Pencere başlığı.
@@ -176,6 +176,7 @@ fn glife_cevir(tus: Key, buyuk: bool) -> Option<u32> {
         Key::Key5 => Some(b'5' as u32),
         Key::Key6 => Some(b'6' as u32),
         Key::Key7 => Some(b'7' as u32),
+        Key::Key8 if buyuk => Some(b'*' as u32),
         Key::Key8 => Some(b'8' as u32),
         Key::Key9 => Some(b'9' as u32),
         Key::Space => Some(32),
@@ -183,6 +184,23 @@ fn glife_cevir(tus: Key, buyuk: bool) -> Option<u32> {
         Key::Enter => Some(10),
         Key::Minus => Some(b'-' as u32),
         Key::Period => Some(b'.' as u32),
+        Key::Slash => Some(b'/' as u32),
+        Key::Equal => Some(b'=' as u32),
+        Key::Comma => Some(b',' as u32),
+        Key::Semicolon => Some(b';' as u32),
+        Key::Apostrophe => Some(39),
+        // Kuyruk 7 bit tasir; ASCII olmayan tuslar kullanilmayan denetim
+        // kodlarina esleniyor. `~` ve `>` kaydirmali tuslardan gelmedigi icin
+        // dogrudan atanmis tuslardir: mikro-Flow'un `~>` isleci onlarsiz
+        // yazilamazdi.
+        Key::Backquote => Some(b'~' as u32),
+        Key::RightBracket => Some(b'>' as u32),
+        Key::LeftBracket => Some(b'<' as u32),
+        Key::F5 => Some(TUS_KOS),
+        Key::Left => Some(TUS_SOL),
+        Key::Right => Some(TUS_SAG),
+        Key::Up => Some(TUS_YUKARI),
+        Key::Down => Some(TUS_ASAGI),
         _ => None,
     }
 }

@@ -335,8 +335,8 @@ const KARE: u64 = 400_000;
 
 // Pencere geometrisi (`masa_baslat`); testler koordinatı elle yazmak yerine
 // buradan türetir.
-//   0 "HESAP"  düz metin kutusu, (20, 30) 130x60
-//   1 "KONSOL" terminal,         (120, 70) 160x62 -- açılışta odakta
+//   0 "EDIT"   canlı kod düzenleyici, (20, 30) 130x60
+//   1 "KONSOL" terminal,             (120, 70) 160x62 -- açılışta odakta
 const W0_X: u32 = 20;
 const W0_Y: u32 = 30;
 const W0_W: u32 = 130;
@@ -396,14 +396,22 @@ fn masa_baslik_ve_kapatma_dugmesi_cizilir() {
         "kapatma dugmesi"
     );
 
-    // Baslik glifleri: "HESAP" -- 'H' ilk satiri `#..#`, x+3'ten baslar.
+    // Baslik glifleri: "EDIT" -- 'E' ilk satiri `####`, ikinci satiri `#...`.
     // Bos pikselleri de sinamak sart: dolu blok basan bir hata da beyaz piksel
     // uretir ve yalnizca "beyaz var mi" sorusu onu yakalamaz.
     let beyaz = renk_kur(1000, 1000, 1000, false);
-    assert_eq!(ekran_pikseli(&cpu, W0_X + 3, W0_Y + 3), beyaz, "'H' sol dikeyi");
-    assert_eq!(ekran_pikseli(&cpu, W0_X + 6, W0_Y + 3), beyaz, "'H' sag dikeyi");
-    assert_ne!(ekran_pikseli(&cpu, W0_X + 4, W0_Y + 3), beyaz, "glif ici bos kalmali");
-    assert_ne!(ekran_pikseli(&cpu, W0_X + 5, W0_Y + 3), beyaz, "glif ici bos kalmali");
+    assert_eq!(ekran_pikseli(&cpu, W0_X + 3, W0_Y + 3), beyaz, "'E' ust cizgisi");
+    assert_eq!(ekran_pikseli(&cpu, W0_X + 6, W0_Y + 3), beyaz, "'E' ust cizgisi");
+    assert_eq!(ekran_pikseli(&cpu, W0_X + 3, W0_Y + 4), beyaz, "'E' sol dikeyi");
+    assert_ne!(ekran_pikseli(&cpu, W0_X + 5, W0_Y + 4), beyaz, "glif ici bos kalmali");
+    assert_ne!(ekran_pikseli(&cpu, W0_X + 6, W0_Y + 4), beyaz, "glif ici bos kalmali");
+
+    // Duzenleyicinin [>] kos dugmesi kapatma dugmesinin solunda, yesil.
+    assert_eq!(
+        ekran_pikseli(&cpu, W0_X + 130 - 18, W0_Y + 5),
+        renk_kur(200, 850, 300, false),
+        "kos dugmesi"
+    );
 }
 
 #[test]
@@ -509,7 +517,15 @@ fn masa_tiklama_kenar_tetiklemeli() {
 const WS_GIRDI_UZUNLUK: u32 = 9;
 const WS_GIRDI_PACK: u32 = 10;
 const WS_IMLEC_SAYAC: u32 = 15;
-const WS_KONSOL_MODU: u32 = 16;
+/// Pencerenin istemci kipi: 0 boş, 1 terminal, 2 düzenleyici.
+const WS_KIP: u32 = 16;
+/// Düzenleyici alanları.
+const WS_AKTIF_SATIR: u32 = 9;
+const WS_IMLEC_SUTUN: u32 = 10;
+const WS_SATIR_BOYU: u32 = 11;
+const WS_DURUM_KODU: u32 = 31;
+/// Düzenleyicinin kod tamponu: 4 satır × 5 sözcük, pencereden bağımsız.
+const WS_KOD_TAMPONU: u32 = 272;
 const WS_SATIR1: u32 = 17;
 const WS_SATIR2: u32 = 22;
 const WS_SATIR3: u32 = 27;
@@ -595,8 +611,8 @@ fn masa_metin_yirmi_glifte_durur() {
 
 #[test]
 fn masa_yazi_odagi_izler() {
-    // Once odaktaki terminale yaz, sonra arkadaki pencerenin govdesine tikla
-    // ve yeni tuslarin ona gittigini dogrula.
+    // Once odaktaki terminale yaz, sonra duzenleyicinin govdesine tikla ve
+    // yeni tuslarin ona gittigini dogrula.
     let cpu = masa_kos(&[
         tus_adimi("AB", KARE),
         adim(60, 60, 0, KARE),
@@ -605,26 +621,12 @@ fn masa_yazi_odagi_izler() {
         tus_adimi("CD", KARE),
     ]);
     assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "tiklanan pencere odaga gelmeli");
-    assert_eq!(istemci_metni(&cpu, 1), "AB", "eski pencerenin metni korunmali");
+    assert_eq!(istemci_metni(&cpu, 1), "AB", "terminalin metni korunmali");
     assert_eq!(
-        istemci_metni(&cpu, 0),
+        &duzenleyici_satiri(&cpu, 0)[..2],
         "CD",
-        "yeni tuslar odaktaki pencereye gitmeli"
+        "yeni tuslar duzenleyiciye gitmeli"
     );
-}
-
-#[test]
-fn masa_ozel_tuslar_metne_girmez() {
-    // Konsol disi pencerede Enter (10) ve Esc (27) yok sayilir; bosluk (32)
-    // yazilir. Once pencere 0 odaga alinir.
-    let cpu = masa_kos(&[
-        adim(60, 60, 0, KARE),
-        adim(60, 60, FARE_SOL, KARE),
-        adim(60, 60, 0, KARE),
-        tus_adimi("A\nB\u{1b} C", KARE),
-    ]);
-    assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "pencere 0 odakta olmali");
-    assert_eq!(istemci_metni(&cpu, 0), "AB C");
 }
 
 #[test]
@@ -679,14 +681,14 @@ fn masa_metin_imleci_odakta_yanip_soner() {
 fn masa_konsol_acilis_afisi_gosterir() {
     let cpu = masa_kos(&[adim(300, 200, 0, KARE)]);
     assert_eq!(
-        pencere_alani(&cpu, 1, WS_KONSOL_MODU),
+        pencere_alani(&cpu, 1, WS_KIP),
         1,
         "pencere 1 konsol kipinde olmali"
     );
     assert_eq!(
-        pencere_alani(&cpu, 0, WS_KONSOL_MODU),
-        0,
-        "pencere 0 duz metin kutusu kalmali"
+        pencere_alani(&cpu, 0, WS_KIP),
+        2,
+        "pencere 0 duzenleyici kipinde olmali"
     );
     assert_eq!(satir_metni(&cpu, 1, WS_SATIR1), "CEKY-OS MINI REPL");
     assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "");
@@ -860,9 +862,9 @@ fn masa_konsol_istem_ve_gecmisi_cizer() {
 
 // --- Diskten altprogram koşma (`kos <AD>`) -----------------------------------
 
-/// Diskten yüklenen programların kod tabanı; masaüstünün 6546 sözcüklük
+/// Diskten yüklenen programların kod tabanı; masaüstünün ~9600 sözcüklük
 /// kodunun üzerinde durur (bkz. `masa.flow` bellek haritası).
-const DISK_KOD_TABANI: u32 = 0x2000;
+const DISK_KOD_TABANI: u32 = 0x4000;
 
 /// Masaüstünün altında koşacak bir programın ikilisi: `DON` ile döner ve
 /// kendi kodunu masaüstünün üzerine yerleştirir.
@@ -998,7 +1000,7 @@ fn masa_kos_altprogrami_calistirip_geri_doner() {
     // Altprogram COLLATZ zincirini gercekten hesaplamis olmali: en uzun zincir
     // 1..500 icin 143'tur (n = 327).
     let f = cpu
-        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 272)
+        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 297)
         .expect("collatz cercevesi");
     assert_eq!(f, 143, "1..500 arasindaki en uzun Collatz zinciri");
 
@@ -1028,7 +1030,7 @@ fn masa_kos_pencere_butunlugunu_bozmaz() {
     assert_eq!(kimlikler, vec![0, 1, 2, 3], "Z tablosu bozulmamali");
     assert_eq!(pencere_alani(&cpu, 1, 1), W1_X, "terminal yerinde");
     assert_eq!(pencere_alani(&cpu, 1, 2), W1_Y);
-    assert_eq!(pencere_alani(&cpu, 1, WS_KONSOL_MODU), 1);
+    assert_eq!(pencere_alani(&cpu, 1, WS_KIP), 1);
     assert_eq!(pencere_alani(&cpu, 0, 0), 1, "pencere 0 hala acik");
 
     // Baslik cubugu ve istem satiri yeniden ciziliyor.
@@ -1106,5 +1108,238 @@ fn masa_kos_taban_penceresi_dort_yuvayi_asmaz() {
     assert!(
         derinlik <= 4,
         "altprograma {derinlik} yuva ile girildi, en fazla 4 olmali"
+    );
+}
+
+// --- Canli kod duzenleyici (mini IDE) ----------------------------------------
+
+/// Uretilen canlı kodun tabanı (`masa.flow`: `mikro_kod_tabani`).
+const MIKRO_KOD_TABANI: u32 = 0x5000;
+
+/// Düzenleyicinin `s`. satırını metne çevirir (SATIR_BOYU kadar glif).
+fn duzenleyici_satiri(cpu: &Cpu, satir: u32) -> String {
+    let taban = ws_tabani(cpu) + WS_KOD_TAMPONU + satir * 5;
+    let uzunluk = pencere_alani(cpu, 0, WS_SATIR_BOYU + satir);
+    let mut metin = String::new();
+    for i in 0..uzunluk {
+        let sozcuk = cpu.ram_oku(taban + i / 4).expect("kod tamponu");
+        let glif = (sozcuk >> ((i % 4) * 7)) & 0x7F;
+        metin.push(glif as u8 as char);
+    }
+    metin
+}
+
+/// Düzenleyicinin durum satırı (`DURUM_PACK`, 16 glif).
+fn durum_metni(cpu: &Cpu) -> String {
+    paketi_coz(cpu, 0, WS_SATIR1, 16)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+/// Pencere 0'ı odağa alıp verilen tuşları gönderen adım dizisi.
+fn duzenleyiciye_yaz(tuslar: &'static str) -> Vec<FareAdimi> {
+    vec![
+        adim(60, 60, 0, KARE),
+        adim(60, 60, FARE_SOL, KARE),
+        adim(60, 60, 0, KARE),
+        tus_adimi(tuslar, KARE),
+    ]
+}
+
+#[test]
+fn masa_duzenleyici_acilista_ornek_programi_tasir() {
+    let cpu = masa_kos(&[adim(300, 200, 0, KARE)]);
+    assert_eq!(duzenleyici_satiri(&cpu, 0), "cell a ~> 20");
+    assert_eq!(duzenleyici_satiri(&cpu, 1), "cell b ~> 22");
+    assert_eq!(duzenleyici_satiri(&cpu, 2), "yield a + b");
+    assert_eq!(duzenleyici_satiri(&cpu, 3), "");
+    assert_eq!(pencere_alani(&cpu, 0, WS_AKTIF_SATIR), 0);
+    assert_eq!(pencere_alani(&cpu, 0, WS_IMLEC_SUTUN), 0);
+    assert_eq!(pencere_alani(&cpu, 0, WS_DURUM_KODU), 0, "henuz kosmadi");
+
+    // Kod satirlari ekrana da basilmali: 'c' glifinin ilk satiri `.###`
+    // (kucuk harf buyuk harf glifine dusurulur), y+14'te.
+    let murekkep = renk_kur(80, 90, 120, false);
+    assert_ne!(ekran_pikseli(&cpu, W0_X + 6, W0_Y + 14), murekkep, "'C' sol ustu bos");
+    assert_eq!(ekran_pikseli(&cpu, W0_X + 7, W0_Y + 14), murekkep, "'C' ust cizgisi");
+    // Ayrac cizgisi y+46'da.
+    assert_eq!(ekran_pikseli(&cpu, W0_X + 6, W0_Y + 46), murekkep, "ayrac cizgisi");
+}
+
+#[test]
+fn masa_duzenleyici_cok_satirli_metin_girisi() {
+    // Sartname senaryosu 1: satir 0'a yazip Enter'a basinca imlec satir 1'e
+    // iner ve satir 0 korunur.
+    let cpu = masa_kos(&duzenleyiciye_yaz("cell a ~> 10\n"));
+    assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "duzenleyici odakta");
+    assert_eq!(duzenleyici_satiri(&cpu, 0), "cell a ~> 10", "satir 0 korunur");
+    assert_eq!(pencere_alani(&cpu, 0, WS_AKTIF_SATIR), 1, "imlec satir 1'de");
+    assert_eq!(pencere_alani(&cpu, 0, WS_IMLEC_SUTUN), 0, "sutun basa doner");
+    assert_eq!(duzenleyici_satiri(&cpu, 1), "cell b ~> 22", "satir 1 dokunulmaz");
+}
+
+#[test]
+fn masa_duzenleyici_geri_silme_ve_ok_tuslari() {
+    // Geri silme satiri kirpar; sutun 0'da bir ust satirin sonuna cikar.
+    let cpu = masa_kos(&duzenleyiciye_yaz("\u{12}\u{12}\u{12}\u{8}"));
+    assert_eq!(pencere_alani(&cpu, 0, WS_IMLEC_SUTUN), 2, "sag sag sag, bir sil");
+    assert_eq!(duzenleyici_satiri(&cpu, 0), "ce", "satir imlecten kirpilir");
+
+    // Asagi ok satir degistirir, sutun satir sonunu asamaz.
+    let cpu = masa_kos(&duzenleyiciye_yaz("\u{14}\u{14}\u{14}"));
+    assert_eq!(pencere_alani(&cpu, 0, WS_AKTIF_SATIR), 3);
+    assert_eq!(pencere_alani(&cpu, 0, WS_IMLEC_SUTUN), 0, "bos satirda sutun 0");
+
+    // Yukari ok geri doner; dorduncu satirdan asagi inilemez.
+    let cpu = masa_kos(&duzenleyiciye_yaz("\u{14}\u{14}\u{14}\u{14}\u{13}"));
+    assert_eq!(pencere_alani(&cpu, 0, WS_AKTIF_SATIR), 2);
+
+    // Satir 0'da sutun 0'dayken geri silme bir sey bozmamali.
+    let cpu = masa_kos(&duzenleyiciye_yaz("\u{8}\u{8}"));
+    assert_eq!(pencere_alani(&cpu, 0, WS_AKTIF_SATIR), 0);
+    assert_eq!(pencere_alani(&cpu, 0, WS_IMLEC_SUTUN), 0);
+    assert_eq!(duzenleyici_satiri(&cpu, 0), "cell a ~> 20");
+}
+
+#[test]
+fn masa_duzenleyici_ozel_tuslar_metne_girmez() {
+    // Esc (27) yok sayilir; bosluk (32) yazilir; Enter satir atlatir.
+    let cpu = masa_kos(&duzenleyiciye_yaz("A\u{1b} B"));
+    // Ustune yazma: ilk uc glif degisir, satirin kalani ("l a ~> 20") durur.
+    assert_eq!(duzenleyici_satiri(&cpu, 0), "A Bl a ~> 20", "Esc yazilmamali");
+    assert_eq!(pencere_alani(&cpu, 0, WS_IMLEC_SUTUN), 3);
+}
+
+#[test]
+fn masa_duzenleyici_kos_dugmesi_kodu_calistirir() {
+    // Sartname senaryosu 2 + 4: baslik cubugundaki [>] dugmesine tiklanmasi
+    // acilistaki ornegi (20 + 22) derleyip calistirmali.
+    let dugme_x = W0_X + 130 - 18;
+    let cpu = masa_kos(&[
+        adim(dugme_x as i64, (W0_Y + 5) as i64, 0, KARE),
+        adim(dugme_x as i64, (W0_Y + 5) as i64, FARE_SOL, KARE),
+    ]);
+    assert_eq!(pencere_alani(&cpu, 0, WS_DURUM_KODU), 1, "kod kosmus olmali");
+    assert_eq!(durum_metni(&cpu), "SONUC: 0042");
+    assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "kos dugmesi pencereyi one alir");
+
+    // Kapatma dugmesinin solundaki serit disina tiklamak calistirmaz.
+    let cpu = masa_kos(&[
+        adim(60, (W0_Y + 5) as i64, 0, KARE),
+        adim(60, (W0_Y + 5) as i64, FARE_SOL, KARE),
+    ]);
+    assert_eq!(pencere_alani(&cpu, 0, WS_DURUM_KODU), 0, "baslik ortasi calistirmaz");
+}
+
+#[test]
+fn masa_duzenleyici_f5_kodu_calistirir() {
+    let cpu = masa_kos(&duzenleyiciye_yaz("\u{5}"));
+    assert_eq!(pencere_alani(&cpu, 0, WS_DURUM_KODU), 1);
+    assert_eq!(durum_metni(&cpu), "SONUC: 0042");
+}
+
+#[test]
+fn masa_duzenleyici_uretilen_makine_kodu_dogru() {
+    // Sartname senaryosu 3: uretilen 31-bit sozcukler beklenen komutlar olmali.
+    let cpu = masa_kos(&duzenleyiciye_yaz("\u{5}"));
+    let taban = crate::KOD_BITI | MIKRO_KOD_TABANI;
+    let oku = |i: u32| cpu.ram_oku(taban + i).expect("canli kod alani");
+
+    // Degisken hucreleri ws[292..295], sonuc ws[203].
+    let ws = ws_tabani(&cpu);
+    use crate::komut::{OP_AL, OP_AT, OP_DON, OP_TOP, OP_YAZ, OP_YUKLE};
+    use crate::montaj::{i, m, r};
+
+    // cell a ~> 20
+    assert_eq!(oku(0), i(OP_YUKLE, 0, 20), "YUKLE 20");
+    assert_eq!(oku(1), i(OP_YUKLE, 0, (ws + 292) as i32), "a'nin adresi");
+    assert_eq!(oku(2), m(OP_YAZ, 0, 1, false, 0), "YAZ Y1 -> [Y0 +0]");
+    assert_eq!(oku(3), r(OP_AT, 0, 0, false, 0));
+    assert_eq!(oku(4), r(OP_AT, 0, 0, false, 0));
+    // cell b ~> 22
+    assert_eq!(oku(5), i(OP_YUKLE, 0, 22), "YUKLE 22");
+    assert_eq!(oku(6), i(OP_YUKLE, 0, (ws + 293) as i32), "b'nin adresi");
+    // yield a + b
+    assert_eq!(oku(10), i(OP_YUKLE, 0, (ws + 292) as i32));
+    assert_eq!(oku(11), m(OP_AL, 0, 0, false, 0), "AL [Y0 +0] -> Y0");
+    assert_eq!(oku(12), i(OP_YUKLE, 0, (ws + 293) as i32));
+    assert_eq!(oku(13), m(OP_AL, 0, 0, false, 0));
+    assert_eq!(oku(14), r(OP_TOP, 1, 0, false, 1), "TOP Y1, Y0 -> Y1");
+    assert_eq!(oku(15), r(OP_AT, 0, 0, false, 0));
+    assert_eq!(oku(16), i(OP_YUKLE, 0, (ws + 296) as i32), "sonuc hucresi");
+    assert_eq!(oku(17), m(OP_YAZ, 0, 1, false, 0));
+    assert_eq!(oku(20), r(OP_DON, 0, 0, false, 0), "trambolinden don");
+
+    // Sonuc hucresi gercekten 42 tasimali.
+    assert_eq!(cpu.ram_oku(ws + 296).unwrap(), 42);
+}
+
+#[test]
+fn masa_duzenleyici_carpma_onceligini_uygular() {
+    // "yield 2 + 3 * 4" -> 14, toplama degil carpma once baglanir.
+    //
+    // Ilk `yield` bir DON basar ve programi bitirir, bu yuzden yeni ifade
+    // dorduncu satira degil mevcut `yield` satirinin (satir 2) ustune yazilir.
+    let mut tuslar = duzenleyiciye_yaz("\u{14}\u{14}");
+    tuslar.push(tus_adimi("yield 2 + 3 * 4\u{5}", KARE));
+    let cpu = masa_kos(&tuslar);
+    assert_eq!(duzenleyici_satiri(&cpu, 2), "yield 2 + 3 * 4");
+    assert_eq!(durum_metni(&cpu), "SONUC: 0014");
+}
+
+#[test]
+fn masa_duzenleyici_sozdizimi_hatasini_bildirir() {
+    // Tanimsiz degisken: "yield z" -- z hic tanimlanmadi.
+    let mut tuslar = duzenleyiciye_yaz("\u{14}\u{14}");
+    tuslar.push(tus_adimi("yield z\u{5}", KARE));
+    let cpu = masa_kos(&tuslar);
+    assert_eq!(pencere_alani(&cpu, 0, WS_DURUM_KODU), 2);
+    assert_eq!(durum_metni(&cpu), "HATA: Sozdizim");
+
+    // Bilinmeyen anahtar sozcuk de hatadir.
+    let cpu = masa_kos(&duzenleyiciye_yaz("zort\u{5}"));
+    assert_eq!(pencere_alani(&cpu, 0, WS_DURUM_KODU), 2);
+    assert_eq!(durum_metni(&cpu), "HATA: Sozdizim");
+}
+
+#[test]
+fn masa_duzenleyici_canli_kod_dokulmesiz_kosar() {
+    // Sartname invaryanti: canli kod trambolinden cagrildiginda taban en fazla
+    // 4 yuva tutar, ifade zirvesi 3'tur; donanimsal dokulme 0 kalmalidir.
+    let cpu = masa_kos(&duzenleyiciye_yaz("\u{5}"));
+    assert_eq!(
+        ws_oku(&cpu, 140),
+        0,
+        "canli kod donanimsal dokulme uretmemeli"
+    );
+
+    // Kod alani calistiktan sonra yeniden korumali olmali.
+    assert!(!cpu.kod_yazma_izni(), "W^X kapisi kapali kalmali");
+}
+
+#[test]
+fn masa_duzenleyici_kos_sonrasi_masaustu_bozulmaz() {
+    let cpu = masa_kos(&[
+        adim(60, 60, 0, KARE),
+        adim(60, 60, FARE_SOL, KARE),
+        adim(60, 60, 0, KARE),
+        tus_adimi("\u{5}", KARE),
+        adim(300, 200, 0, KARE),
+    ]);
+    // Z sirasi, pencereler ve terminal yerinde.
+    let mut kimlikler: Vec<u32> = (0..4).map(|z| ws_oku(&cpu, WS_Z + z)).collect();
+    kimlikler.sort_unstable();
+    assert_eq!(kimlikler, vec![0, 1, 2, 3]);
+    assert_eq!(pencere_alani(&cpu, 1, 0), 1, "terminal hala acik");
+    assert_eq!(pencere_alani(&cpu, 1, WS_KIP), 1);
+    assert!(cpu.calisiyor, "masaustu dongusu devam etmeli");
+
+    // Duzenleyici one geldigi icin terminalin ust yarisini ortuyor; ortusmeyen
+    // istem satiri (y+44) hala ciziliyor olmali.
+    let murekkep = renk_kur(80, 90, 120, false);
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_X, KONSOL_ISTEM_Y),
+        murekkep,
+        "'>' istemi"
     );
 }

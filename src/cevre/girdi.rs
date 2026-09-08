@@ -7,6 +7,23 @@
 
 use std::collections::VecDeque;
 
+// --- ASCII olmayan tuşların glif kodları -------------------------------------
+//
+// Kuyruk 7 bitlik glif taşır; F5'in ve ok tuşlarının ASCII karşılığı yoktur.
+// Yazdırılabilir aralığın (32..126) altında, sistemde başka anlamı olmayan
+// denetim kodlarına eşlendiler. Program bunları sıradan glif gibi okur.
+
+/// F5 — düzenleyicideki kodu derleyip çalıştırır.
+pub const TUS_KOS: u32 = 5;
+/// Sol ok.
+pub const TUS_SOL: u32 = 17;
+/// Sağ ok.
+pub const TUS_SAG: u32 = 18;
+/// Yukarı ok.
+pub const TUS_YUKARI: u32 = 19;
+/// Aşağı ok.
+pub const TUS_ASAGI: u32 = 20;
+
 /// `FARE_DURUM` bit 0: sol düğme basılı.
 pub const FARE_SOL: u32 = 1 << 0;
 /// `FARE_DURUM` bit 1: sağ düğme basılı.

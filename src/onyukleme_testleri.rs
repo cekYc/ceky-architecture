@@ -33,7 +33,7 @@ fn masa_ikilisi() -> Ikili {
 fn konuk_ikilisi() -> Ikili {
     let yollar = [PathBuf::from("ornekler/collatz_opt.flow")];
     let ayarlar = UretimAyarlari {
-        kod_tabani: 0x2000,
+        kod_tabani: 0x4000,
         altprogram: true,
         taban_pencere: 4,
         ..Default::default()
@@ -287,7 +287,7 @@ fn ozerk_masaustu_diskten_altprogram_kosturur() {
 
     // Konugun cercevesi: en uzun Collatz zinciri 1..500 icin 143'tur.
     let f = cpu
-        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 272)
+        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 297)
         .expect("konuk cercevesi");
     assert_eq!(f, 143, "altprogram gercekten kosmus olmali");
     assert!(cpu.calisiyor, "masaustu dongusu devam etmeli");
