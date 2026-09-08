@@ -10,10 +10,15 @@ use crate::cevre::{
     MMIO_BLIT_HEDEF, MMIO_BLIT_RENK, MMIO_BLIT_UZUNLUK, MMIO_KONSOL_YAZ, MMIO_SAYAC_DOKULME,
     MMIO_SAYAC_DOLMA, MMIO_SAYAC_KOMUT, MMIO_TABANI, MMIO_TAVANI, MMIO_VPU_DURUM,
     MMIO_VPU_FB_TABAN, MMIO_VPU_FPS_LIMIT, MMIO_VPU_GENISLIK, MMIO_VPU_KARE_SAYAC,
-    MMIO_VPU_KONTROL, MMIO_VPU_YUKSEKLIK, MMIO_ZAMANLAYICI, MMIO_ZAMANLAYICI_ESIK, SEKTOR_BOYU,
+    MMIO_ONYUKLEME_HATASI, MMIO_VPU_KONTROL, MMIO_VPU_YUKSEKLIK, MMIO_ZAMANLAYICI,
+    MMIO_ZAMANLAYICI_ESIK, ONYUKLEME_DISK_YOK, SEKTOR_BOYU,
 };
+use crate::cevre::onyukleyici;
 use crate::cevre::vpu::{Vpu, EKRAN_GENISLIK, EKRAN_YUKSEKLIK};
-use crate::cevre::{Fare, IRQ_VSYNC, MMIO_FARE_DURUM, MMIO_FARE_X, MMIO_FARE_Y};
+use crate::cevre::{
+    Fare, Klavye, GIRDI_FARE_DEGISTI, GIRDI_KLAVYE_HAZIR, IRQ_VSYNC, MMIO_FARE_DURUM,
+    MMIO_FARE_X, MMIO_FARE_Y, MMIO_GIRDI_DURUM, MMIO_KLAVYE_KOD,
+};
 use crate::komut::*;
 use crate::{
     isaretli, kelime, Komut, ADRES_OFSET_MASKESI, KELIME_MASKESI, KOD_BITI, PENCERE_BOYU,
@@ -163,6 +168,10 @@ pub enum CpuTrap {
     MissingVector { vector: u32, pc: u32 },
     /// Bağlam kaydetme/yükleme kesme çerçevesi olmadan istendi.
     MissingInterruptFrame { pc: u32 },
+    /// Maske ROM'u açılışta bağlı bir disk bulamadı.
+    NoBootDevice,
+    /// Disk bağlı ama kök dizininde `OTOMATIK_BOOT` bayraklı kayıt yok.
+    NonBootableDisk,
 }
 
 impl fmt::Display for CpuTrap {
@@ -204,6 +213,12 @@ impl fmt::Display for CpuTrap {
                 f,
                 "{vector} numarali vektor kurulu degil (SK=0x{pc:08X})"
             ),
+            CpuTrap::NoBootDevice => {
+                write!(f, "onyukleme: disk bagli degil")
+            }
+            CpuTrap::NonBootableDisk => {
+                write!(f, "onyukleme: diskin kok dizininde onyukleme kaydi yok")
+            }
             CpuTrap::MissingInterruptFrame { pc } => write!(
                 f,
                 "baglam islemi icin kesme cercevesi yok (SK=0x{pc:08X})"
@@ -298,6 +313,10 @@ pub struct Cpu {
     vpu: Vpu,
     /// İşaretleme aygıtının durumu.
     fare: Fare,
+    /// Son `GIRDI_DURUM` okumasından beri fare değişti mi.
+    fare_degisti: bool,
+    /// Klavyenin donanımsal glif kuyruğu.
+    klavye: Klavye,
     /// `CIKIS` yazmacına yazılmışsa programın istediği çıkış kodu.
     cikis_kodu: Option<u32>,
     kesme_kapasitesi: usize,
@@ -385,6 +404,8 @@ impl Cpu {
             sayac_dolma: 0,
             vpu: Vpu::yeni(),
             fare: Fare::default(),
+            fare_degisti: false,
+            klavye: Klavye::yeni(),
             cikis_kodu: None,
             kesme_kapasitesi: VARSAYILAN_KESME_KAPASITESI,
             disk: None,
@@ -705,6 +726,12 @@ impl Cpu {
         let mut indeksler = Vec::with_capacity(veri.len());
         for i in 0..veri.len() {
             let adres = kelime(hedef as i64 + i as i64);
+            if onyukleyici::rom_icinde(adres) {
+                return Err(CpuTrap::MemoryFault {
+                    address: adres,
+                    kind: FaultKind::WriteToCode,
+                });
+            }
             if adres & KOD_BITI != 0 && !self.kod_yazma_izni {
                 return Err(CpuTrap::MemoryFault {
                     address: adres,
@@ -771,6 +798,20 @@ impl Cpu {
             MMIO_FARE_X => self.fare.x & KELIME_MASKESI,
             MMIO_FARE_Y => self.fare.y & KELIME_MASKESI,
             MMIO_FARE_DURUM => self.fare.dugmeler & KELIME_MASKESI,
+            // Yikici okuma: glif kuyruktan dusurulur.
+            MMIO_KLAVYE_KOD => self.klavye.tus_cek(),
+            MMIO_GIRDI_DURUM => {
+                let mut durum = 0;
+                if self.klavye.hazir() {
+                    durum |= GIRDI_KLAVYE_HAZIR;
+                }
+                if self.fare_degisti {
+                    durum |= GIRDI_FARE_DEGISTI;
+                    // "Son yoklamadan beri" anlami: bayrak okundukca temizlenir.
+                    self.fare_degisti = false;
+                }
+                durum
+            }
             MMIO_ZAMANLAYICI_ESIK => self.zamanlayici_sayaci & KELIME_MASKESI,
             MMIO_KESME_MASKESI => self.kesme_maskesi & KELIME_MASKESI,
             MMIO_DISK_SEKTOR => self.disk_sektor & KELIME_MASKESI,
@@ -805,6 +846,12 @@ impl Cpu {
             MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef = deger,
             MMIO_DISK_KOMUT => return self.disk_komutu(deger),
             MMIO_KOD_YAZMA_IZNI => self.kod_yazma_izni = deger != 0,
+            MMIO_ONYUKLEME_HATASI => {
+                return Err(match deger {
+                    ONYUKLEME_DISK_YOK => CpuTrap::NoBootDevice,
+                    _ => CpuTrap::NonBootableDisk,
+                })
+            }
             MMIO_VPU_KONTROL => self.vpu.kontrol_yaz(deger),
             MMIO_VPU_FB_TABAN => self.vpu.fb_taban = deger & KELIME_MASKESI,
             // Yazilan deger onemsizdir; sayac sifirlanir.
@@ -855,11 +902,28 @@ impl Cpu {
     /// koordinat göstermez, dolayısıyla okuyan program sınır denetimi yapmak
     /// zorunda kalmaz.
     pub fn fare_ayarla(&mut self, x: i64, y: i64, dugmeler: u32) {
-        self.fare = Fare {
+        let yeni = Fare {
             x: x.clamp(0, EKRAN_GENISLIK as i64 - 1) as u32,
             y: y.clamp(0, EKRAN_YUKSEKLIK as i64 - 1) as u32,
             dugmeler: dugmeler & KELIME_MASKESI,
         };
+        if yeni != self.fare {
+            self.fare_degisti = true;
+        }
+        self.fare = yeni;
+    }
+
+    /// Klavyenin donanımsal kuyruğuna 7-bit bir glif iter.
+    ///
+    /// Kuyruk doluysa tuş sessizce düşer; bekleyen girdi bozulmaz.
+    pub fn klavye_tus_bas(&mut self, glif: u32) {
+        self.klavye.tus_bas(glif);
+    }
+
+    /// Klavye kuyruğunun durumu.
+    #[inline]
+    pub fn klavye(&self) -> &Klavye {
+        &self.klavye
     }
 
     /// Sanal grafik donanımının durumu.
@@ -1098,6 +1162,9 @@ impl Cpu {
     // --- Bellek --------------------------------------------------------------
 
     /// Mantıksal adresi `bellek` içindeki fiziksel indekse çevirir.
+    ///
+    /// Maske ROM aralığı buraya hiç gelmez: okumaları [`Cpu::ram_oku`] içinde
+    /// ROM'dan karşılanır, yazmaları da oraya varmadan reddedilir.
     fn fiziksel(&self, adres: u32) -> Result<usize, CpuTrap> {
         let adres = adres & KELIME_MASKESI;
         let ofset = (adres & ADRES_OFSET_MASKESI) as usize;
@@ -1131,6 +1198,9 @@ impl Cpu {
     /// Hata ayıklama ve inceleme içindir; program akışı [`Cpu::bellek_oku`]
     /// kullanır.
     pub fn ram_oku(&self, adres: u32) -> Result<u32, CpuTrap> {
+        if let Some(sozcuk) = onyukleyici::rom_oku(adres & KELIME_MASKESI) {
+            return Ok(sozcuk);
+        }
         Ok(self.bellek[self.fiziksel(adres)?] & KELIME_MASKESI)
     }
 
@@ -1163,6 +1233,14 @@ impl Cpu {
         let adres = adres & KELIME_MASKESI;
         let deger = deger & KELIME_MASKESI;
         if adres & KOD_BITI != 0 {
+            // Maske ROM'u donanimda yazilamaz: KOD_YAZMA_IZNI de, DMA da onu
+            // acamaz. Yukleyicinin kendi kodunu ezmesi bu yuzden imkansizdir.
+            if onyukleyici::rom_icinde(adres) {
+                return Err(CpuTrap::MemoryFault {
+                    address: adres,
+                    kind: FaultKind::WriteToCode,
+                });
+            }
             // Kod bolgesi yalnizca cekirdegin actigi izin penceresinde yazilabilir.
             if !self.kod_yazma_izni {
                 return Err(CpuTrap::MemoryFault {
@@ -1190,6 +1268,12 @@ impl Cpu {
     pub fn yukle(&mut self, baslangic: u32, kelimeler: &[u32]) -> Result<(), CpuTrap> {
         for (i, &k) in kelimeler.iter().enumerate() {
             let adres = kelime(baslangic as i64 + i as i64);
+            if onyukleyici::rom_icinde(adres) {
+                return Err(CpuTrap::MemoryFault {
+                    address: adres,
+                    kind: FaultKind::WriteToCode,
+                });
+            }
             if mmio_mu(adres) {
                 return Err(CpuTrap::MemoryFault {
                     address: adres,
@@ -1258,6 +1342,8 @@ impl Cpu {
         self.sayac_dolma = 0;
         self.vpu = Vpu::yeni();
         self.fare = Fare::default();
+        self.fare_degisti = false;
+        self.klavye.temizle();
         self.cikis_kodu = None;
         self.calisiyor = true;
         self.kesme_etkin = false;
@@ -1270,6 +1356,17 @@ impl Cpu {
         self.disk_ram_hedef = 0;
         self.disk_durum = DISK_BOSTA;
         self.kod_yazma_izni = false;
+    }
+
+    /// Maske ROM'undan açılış: yürütme durumunu temizler ve `SK`'yi
+    /// [`onyukleyici::ROM_TABANI`]'na koyar.
+    ///
+    /// Ana bilgisayar belleğe hiçbir şey yüklemez; ROM diski okur, önyükleme
+    /// kaydını doğrular ve işletim sistemini kendisi DMA ile getirir.
+    pub fn onyukle(&mut self) {
+        self.yurutmeyi_sifirla();
+        self.sk = onyukleyici::ROM_TABANI;
+        self.komut_sk = self.sk;
     }
 
     /// Donanımsal sıfırlama: yürütme durumunu temizler ve `SK` değerini

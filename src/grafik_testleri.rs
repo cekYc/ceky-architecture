@@ -15,6 +15,8 @@ use crate::cevre::vpu::{
 use crate::cevre::{FARE_SOL, MMIO_VPU_FB_TABAN, MMIO_VPU_KARE_SAYAC};
 use crate::cpu::Cpu;
 use crate::dil::UretimAyarlari;
+use crate::ikili::Ikili;
+use crate::DiskAygiti;
 
 /// `grafik.flow` ile birlikte verilen gövdeyi derleyip koşturur.
 ///
@@ -229,23 +231,42 @@ fn demo_grafik_kareleri_cizip_sonlanir() {
 // --- Pencereli masaüstü (ornekler/masa.flow) ----------------------------------
 
 /// Masaüstünün `@data` çalışma alanındaki alan ofsetleri.
-const WS_Z: u32 = 64;
-const WS_DURUM: u32 = 70;
-const WS_AKTIF_PID: u32 = 71;
-const WS_ESKI_TIK: u32 = 74;
+const WS_Z: u32 = 128;
+const WS_DURUM: u32 = 134;
+const WS_AKTIF_PID: u32 = 135;
+const WS_ESKI_TIK: u32 = 138;
 /// Pencere kaydı adım aralığı.
-const PENCERE_ADIM: u32 = 16;
+const PENCERE_ADIM: u32 = 32;
 
-/// Fare olayı: konum, düğme maskesi ve bu durumda koşturulacak komut sayısı.
+/// Girdi olayı: fare durumu, kuyruğa itilecek tuşlar ve koşturulacak komut
+/// sayısı.
 struct FareAdimi {
     x: i64,
     y: i64,
     dugme: u32,
+    tuslar: &'static str,
     komut: u64,
 }
 
 fn adim(x: i64, y: i64, dugme: u32, komut: u64) -> FareAdimi {
-    FareAdimi { x, y, dugme, komut }
+    FareAdimi {
+        x,
+        y,
+        dugme,
+        tuslar: "",
+        komut,
+    }
+}
+
+/// Fareye dokunmadan tuş gönderen adım.
+fn tus_adimi(tuslar: &'static str, komut: u64) -> FareAdimi {
+    FareAdimi {
+        x: 300,
+        y: 200,
+        dugme: 0,
+        tuslar,
+        komut,
+    }
 }
 
 /// Masaüstünü verilen fare olaylarıyla koşturur.
@@ -253,6 +274,11 @@ fn adim(x: i64, y: i64, dugme: u32, komut: u64) -> FareAdimi {
 /// Program 300 kare çizip sonlanır; buradaki adımların toplamı bunun altında
 /// kaldığı sürece masaüstü hâlâ döngüdedir.
 fn masa_kos(adimlar: &[FareAdimi]) -> Cpu {
+    masa_kos_diskli(adimlar, None)
+}
+
+/// Masaüstünü, isteğe bağlı bir sanal disk takılıyken koşturur.
+fn masa_kos_diskli(adimlar: &[FareAdimi], disk: Option<DiskAygiti>) -> Cpu {
     let yollar = [
         PathBuf::from("kutuphane/grafik.flow"),
         PathBuf::from("ornekler/masa.flow"),
@@ -261,10 +287,14 @@ fn masa_kos(adimlar: &[FareAdimi]) -> Cpu {
         .expect("masa derlenmeli");
     let ikili = crate::derleyici::derle(&montaj).expect("montaj derlenmeli");
     let mut cpu = Cpu::yeni();
+    cpu.disk_tak(disk);
     cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
 
     for a in adimlar {
         cpu.fare_ayarla(a.x, a.y, a.dugme);
+        for glif in a.tuslar.bytes() {
+            cpu.klavye_tus_bas(glif as u32);
+        }
         for _ in 0..a.komut {
             if !cpu.calisiyor {
                 break;
@@ -275,10 +305,14 @@ fn masa_kos(adimlar: &[FareAdimi]) -> Cpu {
     cpu
 }
 
-/// Çalışma alanının tabanı: `alloc ws[128]` arenadan alındığı için arena
+/// Çalışma alanının tabanı: `alloc ws[272]` arenadan alındığı için arena
 /// işaretçisinden geriye sayılır; adres sabit yazılmaz.
-fn ws_tabani(cpu: &Cpu) -> u32 {
-    cpu.ram_oku(crate::dil::kod_uretec::VERI_TABANI).expect("arena") - 128
+///
+/// Arena işaretçisi koşu sırasında ilerleyebilir (diskten yüklenen bir
+/// altprogram kendi `alloc`'unu yapar), bu yüzden başlangıç değerinden
+/// hesaplanır: `ws` masaüstünün ilk ve tek tahsisidir.
+fn ws_tabani(_cpu: &Cpu) -> u32 {
+    crate::dil::kod_uretec::ARENA_BASLANGICI
 }
 
 fn ws_oku(cpu: &Cpu, ofset: u32) -> u32 {
@@ -296,26 +330,44 @@ fn ekran_pikseli(cpu: &Cpu, x: u32, y: u32) -> u32 {
     kare[(y * EKRAN_GENISLIK + x) as usize]
 }
 
-/// İki kareden biraz fazlası: girdi kenar tetiklemesi güvenle görülür.
-const KARE: u64 = 250_000;
+/// Dört kare: girdi kenar tetiklemesi güvenle görülür (kare ≈ 100 bin komut).
+const KARE: u64 = 400_000;
+
+// Pencere geometrisi (`masa_baslat`); testler koordinatı elle yazmak yerine
+// buradan türetir.
+//   0 "HESAP"  düz metin kutusu, (20, 30) 130x60
+//   1 "KONSOL" terminal,         (120, 70) 160x62 -- açılışta odakta
+const W0_X: u32 = 20;
+const W0_Y: u32 = 30;
+const W0_W: u32 = 130;
+const W1_X: u32 = 120;
+const W1_Y: u32 = 70;
+const W1_W: u32 = 160;
+
+/// Terminalin istemci alanı: geçmiş satırları +16/+24/+32, ayraç +40, istem +44.
+const KONSOL_SATIR3_Y: u32 = W1_Y + 32;
+const KONSOL_AYRAC_Y: u32 = W1_Y + 40;
+const KONSOL_ISTEM_Y: u32 = W1_Y + 44;
+/// İstem simgesinin ve geçmiş satırların sol kenarı; aktif girdi 6 piksel sağında.
+const KONSOL_X: u32 = W1_X + 6;
+const KONSOL_GIRDI_X: u32 = W1_X + 12;
 
 #[test]
 fn masa_iki_pencereyi_ust_uste_cizer() {
     let cpu = masa_kos(&[adim(300, 200, 0, KARE)]);
     let zemin = renk_kur(60, 90, 150, false);
-    let govde0 = renk_kur(180, 200, 240, false);
-    let govde1 = renk_kur(240, 220, 190, false);
+    let govde = renk_kur(180, 200, 240, false);
 
     // Arka plan.
     assert_eq!(ekran_pikseli(&cpu, 5, 5), zemin, "masaustu zemini");
-    // Pencere 0 (24,40 130x90) govdesi.
-    assert_eq!(ekran_pikseli(&cpu, 60, 80), govde0, "pencere 0 govdesi");
-    // Pencere 1 (150,110 140x100) govdesi.
-    assert_eq!(ekran_pikseli(&cpu, 200, 160), govde1, "pencere 1 govdesi");
+    // Iki pencerenin de govdesi (ikisi de ayni baslangic temasini kullanir).
+    assert_eq!(ekran_pikseli(&cpu, 60, 60), govde, "pencere 0 govdesi");
+    assert_eq!(ekran_pikseli(&cpu, 200, 128), govde, "pencere 1 govdesi");
 
-    // Ortusme bolgesi: pencere 1 odakta (Z=3) oldugu icin ustte olmali.
+    // Ortusme bolgesi (x 120..149, y 70..89): terminal odakta (Z=3) oldugu
+    // icin ustte olmali; altta kalsaydi burada pencere 0'in govdesi gorunurdu.
     assert_eq!(
-        ekran_pikseli(&cpu, 152, 120),
+        ekran_pikseli(&cpu, 147, 79),
         renk_kur(900, 400, 200, false),
         "ortusmede on pencerenin baslik cubugu gorunmeli"
     );
@@ -326,96 +378,93 @@ fn masa_baslik_ve_kapatma_dugmesi_cizilir() {
     let cpu = masa_kos(&[adim(300, 200, 0, KARE)]);
     // Pencere 0 pasif: mat kursuni baslik.
     assert_eq!(
-        ekran_pikseli(&cpu, 100, 45),
+        ekran_pikseli(&cpu, 100, W0_Y + 6),
         renk_kur(360, 380, 420, false),
         "pasif pencerenin basligi mat olmali"
     );
-    // Pencere 1 aktif: kendi baslik rengi.
+    // Terminal aktif: kendi baslik rengi.
     assert_eq!(
-        ekran_pikseli(&cpu, 200, 115),
+        ekran_pikseli(&cpu, 200, W1_Y + 6),
         renk_kur(900, 400, 200, false),
         "aktif pencerenin basligi parlak olmali"
     );
     // Kapatma dugmesi: baslik cubugunun saginda 8x8 kirmizi.
     let kirmizi = renk_kur(950, 200, 180, false);
-    assert_eq!(ekran_pikseli(&cpu, 24 + 130 - 6, 40 + 5), kirmizi, "kapatma dugmesi");
+    assert_eq!(
+        ekran_pikseli(&cpu, W0_X + W0_W - 6, W0_Y + 5),
+        kirmizi,
+        "kapatma dugmesi"
+    );
 
-    // Baslik glifleri: baslik cubugunda beyaz piksel bulunmali.
+    // Baslik glifleri: "HESAP" -- 'H' ilk satiri `#..#`, x+3'ten baslar.
+    // Bos pikselleri de sinamak sart: dolu blok basan bir hata da beyaz piksel
+    // uretir ve yalnizca "beyaz var mi" sorusu onu yakalamaz.
     let beyaz = renk_kur(1000, 1000, 1000, false);
-    // 'K' glifinin ilk satiri `#..#`: 27 dolu, 28-29 bos, 30 dolu.
-    // Bos pikselleri de sinamak sart -- dolu blok basan bir hata da beyaz
-    // piksel uretir ve yalnizca "beyaz var mi" sorusu onu yakalamaz.
-    assert_eq!(ekran_pikseli(&cpu, 27, 43), beyaz, "'K' sol dikey cizgisi");
-    assert_eq!(ekran_pikseli(&cpu, 30, 43), beyaz, "'K' sag ust kolu");
-    assert_ne!(ekran_pikseli(&cpu, 28, 43), beyaz, "glif ici bos kalmali");
-    assert_ne!(ekran_pikseli(&cpu, 29, 43), beyaz, "glif ici bos kalmali");
+    assert_eq!(ekran_pikseli(&cpu, W0_X + 3, W0_Y + 3), beyaz, "'H' sol dikeyi");
+    assert_eq!(ekran_pikseli(&cpu, W0_X + 6, W0_Y + 3), beyaz, "'H' sag dikeyi");
+    assert_ne!(ekran_pikseli(&cpu, W0_X + 4, W0_Y + 3), beyaz, "glif ici bos kalmali");
+    assert_ne!(ekran_pikseli(&cpu, W0_X + 5, W0_Y + 3), beyaz, "glif ici bos kalmali");
 }
 
 #[test]
 fn masa_imleci_katman_bitiyle_cizer() {
-    let cpu = masa_kos(&[adim(200, 60, 0, KARE)]);
-    let imlec = ekran_pikseli(&cpu, 200, 60);
+    let cpu = masa_kos(&[adim(200, 20, 0, KARE)]);
+    let imlec = ekran_pikseli(&cpu, 200, 20);
     assert_eq!(
         imlec & (1 << 30),
         1 << 30,
         "imlec pikselleri katman bitini tasimali"
     );
     // Okun sol ust kosesi dolu, sagi bos.
-    assert_ne!(ekran_pikseli(&cpu, 200, 60) & 0x3FF_FFFF, 0);
-    assert_eq!(ekran_pikseli(&cpu, 204, 60) & (1 << 30), 0, "ilk satir tek piksel");
+    assert_ne!(ekran_pikseli(&cpu, 200, 20) & 0x3FF_FFFF, 0);
+    assert_eq!(ekran_pikseli(&cpu, 204, 20) & (1 << 30), 0, "ilk satir tek piksel");
 }
 
 #[test]
 fn masa_baslik_tiklamasi_pencereyi_surukler() {
-    // Pencere 1'in baslik cubugu (150,110)-(290,122); (200,115) guvenli.
+    // Terminalin baslik cubugu (120,70)-(280,82); (200,76) guvenli.
     let cpu = masa_kos(&[
-        adim(200, 115, 0, KARE),      // basmadan once
-        adim(200, 115, FARE_SOL, KARE), // bas: surukleme baslar
-        adim(230, 145, FARE_SOL, KARE), // 30 piksel sag-asagi tasi
+        adim(200, 76, 0, KARE),        // basmadan once
+        adim(200, 76, FARE_SOL, KARE), // bas: surukleme baslar
+        adim(230, 96, FARE_SOL, KARE), // 30 sag, 20 asagi tasi
     ]);
     assert_eq!(ws_oku(&cpu, WS_DURUM), 1, "surukleme durumu acik olmali");
-    assert_eq!(ws_oku(&cpu, WS_AKTIF_PID), 1, "surüklenen pencere 1");
-    assert_eq!(pencere_alani(&cpu, 1, 1), 180, "X 150 + 30 olmali");
-    assert_eq!(pencere_alani(&cpu, 1, 2), 140, "Y 110 + 30 olmali");
+    assert_eq!(ws_oku(&cpu, WS_AKTIF_PID), 1, "suruklenen pencere 1");
+    assert_eq!(pencere_alani(&cpu, 1, 1), W1_X + 30, "X 30 piksel kaymali");
+    assert_eq!(pencere_alani(&cpu, 1, 2), W1_Y + 20, "Y 20 piksel kaymali");
 
     // Birakinca durum bosta.
     let cpu = masa_kos(&[
-        adim(200, 115, 0, KARE),
-        adim(200, 115, FARE_SOL, KARE),
-        adim(230, 145, FARE_SOL, KARE),
-        adim(230, 145, 0, KARE),
+        adim(200, 76, 0, KARE),
+        adim(200, 76, FARE_SOL, KARE),
+        adim(230, 96, FARE_SOL, KARE),
+        adim(230, 96, 0, KARE),
     ]);
     assert_eq!(ws_oku(&cpu, WS_DURUM), 0, "birakinca surukleme bitmeli");
-    assert_eq!(pencere_alani(&cpu, 1, 1), 180, "konum korunmali");
+    assert_eq!(pencere_alani(&cpu, 1, 1), W1_X + 30, "konum korunmali");
 }
 
 #[test]
 fn masa_govde_tiklamasi_one_alir_ama_suruklemez() {
-    // Pencere 0'in govdesi (baslik cubugunun altinda): (60, 80).
-    let cpu = masa_kos(&[
-        adim(60, 80, 0, KARE),
-        adim(60, 80, FARE_SOL, KARE),
-    ]);
+    // Pencere 0'in govdesi (baslik cubugunun altinda): (60, 60).
+    let cpu = masa_kos(&[adim(60, 60, 0, KARE), adim(60, 60, FARE_SOL, KARE)]);
     assert_eq!(ws_oku(&cpu, WS_DURUM), 0, "govde tiklamasi surukleme baslatmaz");
     assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "tiklanan pencere one gelmeli");
     // Konum degismemis olmali.
-    assert_eq!(pencere_alani(&cpu, 0, 1), 24);
-    assert_eq!(pencere_alani(&cpu, 0, 2), 40);
+    assert_eq!(pencere_alani(&cpu, 0, 1), W0_X);
+    assert_eq!(pencere_alani(&cpu, 0, 2), W0_Y);
 }
 
 #[test]
 fn masa_kapatma_dugmesi_pencereyi_kapatir() {
-    // Pencere 1'in kapatma dugmesi: x >= 150 + 140 - 12 = 278, baslik cubugunda.
-    let cpu = masa_kos(&[
-        adim(284, 115, 0, KARE),
-        adim(284, 115, FARE_SOL, KARE),
-    ]);
+    // Terminalin kapatma dugmesi: x >= 120 + 160 - 12 = 268, baslik cubugunda.
+    let cpu = masa_kos(&[adim(274, 76, 0, KARE), adim(274, 76, FARE_SOL, KARE)]);
     assert_eq!(pencere_alani(&cpu, 1, 0), 0, "pencere kapanmali");
     assert_eq!(ws_oku(&cpu, WS_DURUM), 0, "kapatma surukleme baslatmaz");
 
     // Kapali pencere artik cizilmez: yerinde zemin olmali.
     assert_eq!(
-        ekran_pikseli(&cpu, 200, 160),
+        ekran_pikseli(&cpu, 200, 128),
         renk_kur(60, 90, 150, false),
         "kapali pencerenin yeri zemin olmali"
     );
@@ -423,15 +472,12 @@ fn masa_kapatma_dugmesi_pencereyi_kapatir() {
 
 #[test]
 fn masa_z_sirasi_odakla_guncellenir() {
-    // Baslangicta z_sirasi_one_al(ws, 1) cagrildi: [0, 2, 3, 1].
+    // Baslangicta terminal odaga alinir: [0, 2, 3, 1].
     let cpu = masa_kos(&[adim(300, 200, 0, KARE)]);
-    assert_eq!(ws_oku(&cpu, WS_Z + 3), 1, "acilista pencere 1 odakta");
+    assert_eq!(ws_oku(&cpu, WS_Z + 3), 1, "acilista terminal odakta");
 
     // Pencere 0'in govdesine tiklaninca o one gelir, digerleri kayar.
-    let cpu = masa_kos(&[
-        adim(60, 80, 0, KARE),
-        adim(60, 80, FARE_SOL, KARE),
-    ]);
+    let cpu = masa_kos(&[adim(60, 60, 0, KARE), adim(60, 60, FARE_SOL, KARE)]);
     assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "tiklanan pencere en one");
     assert_eq!(ws_oku(&cpu, WS_Z + 2), 1, "onceki odak bir geriye kayar");
     // Tablo hâlâ dort ayri kimlik tasimali.
@@ -445,9 +491,9 @@ fn masa_tiklama_kenar_tetiklemeli() {
     // Dugme basili tutuldugunda ikinci kare yeni bir tiklama saymamalidir:
     // ilk tiklama pencere 0'i one alir, sonrasinda odak degismez.
     let cpu = masa_kos(&[
-        adim(60, 80, 0, KARE),
-        adim(60, 80, FARE_SOL, KARE),
-        adim(200, 160, FARE_SOL, KARE), // basili tutarak pencere 1'in uzerine git
+        adim(60, 60, 0, KARE),
+        adim(60, 60, FARE_SOL, KARE),
+        adim(200, 128, FARE_SOL, KARE), // basili tutarak terminalin uzerine git
     ]);
     assert_eq!(
         ws_oku(&cpu, WS_Z + 3),
@@ -457,3 +503,608 @@ fn masa_tiklama_kenar_tetiklemeli() {
     assert_eq!(ws_oku(&cpu, WS_ESKI_TIK), 1, "onceki tik biti korunur");
 }
 
+// --- Klavye, istemci metni ve terminal ----------------------------------------
+
+/// Pencere kaydındaki metin alanları.
+const WS_GIRDI_UZUNLUK: u32 = 9;
+const WS_GIRDI_PACK: u32 = 10;
+const WS_IMLEC_SAYAC: u32 = 15;
+const WS_KONSOL_MODU: u32 = 16;
+const WS_SATIR1: u32 = 17;
+const WS_SATIR2: u32 = 22;
+const WS_SATIR3: u32 = 27;
+/// Gövde rengi: `renk` komutu bunu döndürür.
+const WS_GOVDE_RENK: u32 = 6;
+
+/// Paketli sözcükleri metne çözer (glif *i*, `(i%4)*7` bitinden başlar).
+fn paketi_coz(cpu: &Cpu, id: u32, taban: u32, uzunluk: u32) -> String {
+    let mut metin = String::new();
+    for i in 0..uzunluk {
+        let sozcuk = pencere_alani(cpu, id, taban + i / 4);
+        let glif = (sozcuk >> ((i % 4) * 7)) & 0x7F;
+        metin.push(if glif == 0 { '\0' } else { glif as u8 as char });
+    }
+    metin
+}
+
+/// Pencerenin aktif girdi satırı.
+fn istemci_metni(cpu: &Cpu, id: u32) -> String {
+    let uzunluk = pencere_alani(cpu, id, WS_GIRDI_UZUNLUK);
+    paketi_coz(cpu, id, WS_GIRDI_PACK, uzunluk)
+}
+
+/// Konsolun beş sözcüklük (20 glif) geçmiş satırı; sondaki boşlar atılır.
+fn satir_metni(cpu: &Cpu, id: u32, taban: u32) -> String {
+    paketi_coz(cpu, id, taban, 20)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+#[test]
+fn masa_odakli_pencereye_metin_yazar() {
+    // Açılışta terminal odakta.
+    let cpu = masa_kos(&[tus_adimi("CEKY", KARE)]);
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 4);
+    assert_eq!(istemci_metni(&cpu, 1), "CEKY");
+    assert_eq!(
+        pencere_alani(&cpu, 0, WS_GIRDI_UZUNLUK),
+        0,
+        "odakta olmayan pencere yazi almamali"
+    );
+
+    // Metin istem satirina cizilmis olmali: 'C' glifinin ilk satiri `.###`.
+    let murekkep = renk_kur(80, 90, 120, false);
+    assert_ne!(
+        ekran_pikseli(&cpu, KONSOL_GIRDI_X, KONSOL_ISTEM_Y),
+        murekkep,
+        "'C' sol ustu bos kalmali"
+    );
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_GIRDI_X + 1, KONSOL_ISTEM_Y),
+        murekkep,
+        "'C' ust cizgisi"
+    );
+}
+
+#[test]
+fn masa_geri_silme_son_glifi_kaldirir() {
+    let cpu = masa_kos(&[tus_adimi("ABC", KARE), tus_adimi("\u{8}", KARE)]);
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 2);
+    assert_eq!(istemci_metni(&cpu, 1), "AB");
+    // Bosalan glif yuvasi gercekten temizlenmeli: uzunlugu elle uzatmak eski
+    // glifi geri getirmemeli.
+    let sozcuk = pencere_alani(&cpu, 1, WS_GIRDI_PACK);
+    assert_eq!((sozcuk >> 14) & 0x7F, 0, "silinen glif yuvasi sifirlanmali");
+
+    // Bos metinde geri silme zararsizdir.
+    let cpu = masa_kos(&[tus_adimi("\u{8}\u{8}", KARE)]);
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
+}
+
+#[test]
+fn masa_metin_yirmi_glifte_durur() {
+    // 20 sinirindan sonrasi sessizce dusmeli; kuyruk 16 sozcuk oldugu icin
+    // tuslar iki adima bolunur.
+    let cpu = masa_kos(&[
+        tus_adimi("ABCDEFGHIJKLMNOP", KARE),
+        tus_adimi("QRSTUVWX", KARE),
+    ]);
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 20);
+    assert_eq!(istemci_metni(&cpu, 1), "ABCDEFGHIJKLMNOPQRST");
+}
+
+#[test]
+fn masa_yazi_odagi_izler() {
+    // Once odaktaki terminale yaz, sonra arkadaki pencerenin govdesine tikla
+    // ve yeni tuslarin ona gittigini dogrula.
+    let cpu = masa_kos(&[
+        tus_adimi("AB", KARE),
+        adim(60, 60, 0, KARE),
+        adim(60, 60, FARE_SOL, KARE),
+        adim(60, 60, 0, KARE),
+        tus_adimi("CD", KARE),
+    ]);
+    assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "tiklanan pencere odaga gelmeli");
+    assert_eq!(istemci_metni(&cpu, 1), "AB", "eski pencerenin metni korunmali");
+    assert_eq!(
+        istemci_metni(&cpu, 0),
+        "CD",
+        "yeni tuslar odaktaki pencereye gitmeli"
+    );
+}
+
+#[test]
+fn masa_ozel_tuslar_metne_girmez() {
+    // Konsol disi pencerede Enter (10) ve Esc (27) yok sayilir; bosluk (32)
+    // yazilir. Once pencere 0 odaga alinir.
+    let cpu = masa_kos(&[
+        adim(60, 60, 0, KARE),
+        adim(60, 60, FARE_SOL, KARE),
+        adim(60, 60, 0, KARE),
+        tus_adimi("A\nB\u{1b} C", KARE),
+    ]);
+    assert_eq!(ws_oku(&cpu, WS_Z + 3), 0, "pencere 0 odakta olmali");
+    assert_eq!(istemci_metni(&cpu, 0), "AB C");
+}
+
+#[test]
+fn masa_kapali_pencereye_yazilamaz() {
+    // Terminali kapat; odak onda kalsa bile tus yazilmamali.
+    let cpu = masa_kos(&[
+        adim(274, 76, 0, KARE),
+        adim(274, 76, FARE_SOL, KARE),
+        tus_adimi("XY", KARE),
+    ]);
+    assert_eq!(pencere_alani(&cpu, 1, 0), 0, "pencere kapali olmali");
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
+}
+
+#[test]
+fn masa_metin_imleci_odakta_yanip_soner() {
+    let murekkep = renk_kur(80, 90, 120, false);
+    // "CEKY" sonrasi imlec x = KONSOL_GIRDI_X + 4*5, y = istem satiri.
+    let imlec_x = KONSOL_GIRDI_X + 20;
+    let cpu = masa_kos(&[tus_adimi("CEKY", KARE)]);
+    assert!(
+        pencere_alani(&cpu, 1, WS_IMLEC_SAYAC) < 10,
+        "ilk on karede imlec gorunur olmali"
+    );
+    assert_eq!(
+        ekran_pikseli(&cpu, imlec_x + 1, KONSOL_ISTEM_Y + 2),
+        murekkep,
+        "imlec blogu cizilmeli"
+    );
+
+    // Sayac onu gectiginde imlec soner.
+    let cpu = masa_kos(&[tus_adimi("CEKY", KARE), adim(300, 200, 0, KARE * 4)]);
+    let sayac = pencere_alani(&cpu, 1, WS_IMLEC_SAYAC);
+    let gorunur = ekran_pikseli(&cpu, imlec_x + 1, KONSOL_ISTEM_Y + 2) == murekkep;
+    assert_eq!(
+        gorunur,
+        (sayac / 10).is_multiple_of(2),
+        "imlec sayaca gore yanip sonmeli (sayac {sayac})"
+    );
+
+    // Odakta olmayan pencerede imlec cizilmez.
+    assert_ne!(
+        ekran_pikseli(&cpu, W0_X + 7, W0_Y + 20),
+        murekkep,
+        "pasif pencerede imlec olmamali"
+    );
+}
+
+// --- Mini terminal (REPL) -----------------------------------------------------
+
+#[test]
+fn masa_konsol_acilis_afisi_gosterir() {
+    let cpu = masa_kos(&[adim(300, 200, 0, KARE)]);
+    assert_eq!(
+        pencere_alani(&cpu, 1, WS_KONSOL_MODU),
+        1,
+        "pencere 1 konsol kipinde olmali"
+    );
+    assert_eq!(
+        pencere_alani(&cpu, 0, WS_KONSOL_MODU),
+        0,
+        "pencere 0 duz metin kutusu kalmali"
+    );
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR1), "CEKY-OS MINI REPL");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "");
+
+    // Afis ekrana da basilmali: 'C' ilk satiri `.###`.
+    let murekkep = renk_kur(80, 90, 120, false);
+    assert_ne!(
+        ekran_pikseli(&cpu, KONSOL_X, W1_Y + 16),
+        murekkep,
+        "'C' sol ustu bos kalmali"
+    );
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_X + 1, W1_Y + 16),
+        murekkep,
+        "'C' ust cizgisi"
+    );
+}
+
+#[test]
+fn masa_konsol_enter_komutu_yankilar_ve_kaydirir() {
+    // Taninmayan komut: girdi once yankilanir, sonra "BILINMEYEN" alta yazilir
+    // ve yanki bir satir yukari kayar.
+    let cpu = masa_kos(&[tus_adimi("TEST\n", KARE)]);
+    assert_eq!(
+        pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK),
+        0,
+        "Enter girdi satirini temizler"
+    );
+    assert_eq!(istemci_metni(&cpu, 1), "");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "TEST", "komut yankisi");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "BILINMEYEN");
+    assert_eq!(
+        satir_metni(&cpu, 1, WS_SATIR1),
+        "",
+        "iki kaydirmada acilis afisi disari cikmali"
+    );
+}
+
+#[test]
+fn masa_konsol_bos_girdide_enter_yoksayilir() {
+    let cpu = masa_kos(&[tus_adimi("\n\n", KARE)]);
+    assert_eq!(
+        satir_metni(&cpu, 1, WS_SATIR1),
+        "CEKY-OS MINI REPL",
+        "bos Enter gecmisi kaydirmamali"
+    );
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
+}
+
+#[test]
+fn masa_konsol_yard_komutu_komut_listesini_basar() {
+    // Alti komut 20 glife sigmadigi icin yardim iki satira yayilir; yanki
+    // ustteki satira cikar.
+    let cpu = masa_kos(&[tus_adimi("yard\n", KARE)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR1), "yard", "komut yankilanir");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "YARD SIL BILG TOPL");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "RENK KOS PROGRAM");
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
+}
+
+#[test]
+fn masa_konsol_sil_komutu_gecmisi_temizler() {
+    let cpu = masa_kos(&[tus_adimi("yard\n", KARE), tus_adimi("sil\n", KARE)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR1), "");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "");
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
+
+    // Ekranda da iz kalmamali: gecmis satirlarinda murekkep piksel olmamali.
+    let murekkep = renk_kur(80, 90, 120, false);
+    for x in KONSOL_X..(W1_X + W1_W - 6) {
+        assert_ne!(
+            ekran_pikseli(&cpu, x, KONSOL_SATIR3_Y + 1),
+            murekkep,
+            "silinen gecmis satirinda piksel kalmis (x={x})"
+        );
+    }
+}
+
+#[test]
+fn masa_konsol_bilg_komutu_telemetri_basar() {
+    let cpu = masa_kos(&[tus_adimi("bilg\n", KARE)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "bilg");
+    let satir = satir_metni(&cpu, 1, WS_SATIR3);
+    assert_eq!(satir.len(), 10, "\"KMT:\" + alti hane bekleniyor: {satir}");
+    assert!(satir.starts_with("KMT:"), "telemetri onadi: {satir}");
+    let sayi: u64 = satir[4..].parse().expect("alti hane onluk sayi olmali");
+    assert!(
+        sayi > 1000,
+        "komut sayaci en az bir kare kadar ilerlemis olmali: {sayi}"
+    );
+}
+
+#[test]
+fn masa_konsol_topl_komutu_iki_haneyi_toplar() {
+    let cpu = masa_kos(&[tus_adimi("topl 3 4\n", KARE)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "SONUC: 07");
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
+
+    // Elde: 9 + 8 = 17 iki haneli yazilir.
+    let cpu = masa_kos(&[tus_adimi("topl 9 8\n", KARE)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "SONUC: 17");
+}
+
+#[test]
+fn masa_konsol_renk_komutu_temayi_dondurur() {
+    let lacivert = renk_kur(180, 200, 240, false);
+    let fume = renk_kur(230, 230, 235, false);
+    let yesil = renk_kur(190, 240, 200, false);
+
+    let cpu = masa_kos(&[tus_adimi("renk\n", KARE)]);
+    assert_eq!(pencere_alani(&cpu, 1, WS_GOVDE_RENK), fume, "birinci tema");
+    assert_eq!(ekran_pikseli(&cpu, 200, 128), fume, "govde yeni temayla cizilmeli");
+
+    let cpu = masa_kos(&[tus_adimi("renk\nrenk\n", KARE)]);
+    assert_eq!(pencere_alani(&cpu, 1, WS_GOVDE_RENK), yesil, "ikinci tema");
+
+    let cpu = masa_kos(&[tus_adimi("renk\nrenk\nrenk\n", KARE)]);
+    assert_eq!(
+        pencere_alani(&cpu, 1, WS_GOVDE_RENK),
+        lacivert,
+        "ucuncu adimda basa donmeli"
+    );
+    // Pencere 0 etkilenmemeli.
+    assert_eq!(pencere_alani(&cpu, 0, WS_GOVDE_RENK), lacivert);
+}
+
+#[test]
+fn masa_konsol_istem_ve_gecmisi_cizer() {
+    let murekkep = renk_kur(80, 90, 120, false);
+    let cpu = masa_kos(&[tus_adimi("TEST\n", KARE)]);
+
+    // Istem simgesi '>' pencerenin y+44 satirinda: kose kose acilan bir ok.
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_X, KONSOL_ISTEM_Y),
+        murekkep,
+        "'>' ilk satiri x+0"
+    );
+    assert_ne!(
+        ekran_pikseli(&cpu, KONSOL_X + 1, KONSOL_ISTEM_Y),
+        murekkep,
+        "'>' ilk satirinda tek piksel olmali"
+    );
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_X + 1, KONSOL_ISTEM_Y + 1),
+        murekkep,
+        "'>' ikinci satiri x+1"
+    );
+
+    // Ucuncu gecmis satiri "BILINMEYEN": 'B' ilk satiri `###.`.
+    assert_eq!(ekran_pikseli(&cpu, KONSOL_X, KONSOL_SATIR3_Y), murekkep, "'B' x+0");
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_X + 2, KONSOL_SATIR3_Y),
+        murekkep,
+        "'B' x+2"
+    );
+    assert_ne!(
+        ekran_pikseli(&cpu, KONSOL_X + 3, KONSOL_SATIR3_Y),
+        murekkep,
+        "'B' sag ust kosesi bos"
+    );
+
+    // Ayrac cizgisi gecmis ile istem satirini ayirir.
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_X, KONSOL_AYRAC_Y),
+        murekkep,
+        "ayrac cizgisi"
+    );
+}
+
+// --- Diskten altprogram koşma (`kos <AD>`) -----------------------------------
+
+/// Diskten yüklenen programların kod tabanı; masaüstünün 6546 sözcüklük
+/// kodunun üzerinde durur (bkz. `masa.flow` bellek haritası).
+const DISK_KOD_TABANI: u32 = 0x2000;
+
+/// Masaüstünün altında koşacak bir programın ikilisi: `DON` ile döner ve
+/// kendi kodunu masaüstünün üzerine yerleştirir.
+fn altprogram(yol: &str, taban_pencere: usize) -> Ikili {
+    let yollar = [PathBuf::from(yol)];
+    let ayarlar = UretimAyarlari {
+        kod_tabani: DISK_KOD_TABANI,
+        altprogram: true,
+        taban_pencere,
+        ..Default::default()
+    };
+    let (montaj, _) =
+        crate::dil::derle_dosyalari_ayarli(&yollar, ayarlar).expect("altprogram derlenmeli");
+    crate::derleyici::derle(&montaj).expect("montaj derlenmeli")
+}
+
+/// Testlerin diski: SELAM kısa bir altprogram, COLLATZ ise
+/// `--taban-pencere 4` ile derlenmiş dökülme ölçümü.
+fn masa_diski() -> DiskAygiti {
+    let programlar = [
+        ("SELAM".to_string(), altprogram("ornekler/selam.flow", 0)),
+        (
+            "COLLATZ".to_string(),
+            altprogram("ornekler/collatz_opt.flow", 4),
+        ),
+    ];
+    let imaj = crate::disk_imaji::imaj_olustur_secenekli(&programlar, true)
+        .expect("imaj uretilmeli");
+    DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali")
+}
+
+/// Altprogram koşusu için adım bütçesi: COLLATZ tek başına ~1,4 milyon
+/// komut yürütüyor, sonrasında masaüstü birkaç kare daha çizmeli.
+const KOS_ADIMI: u64 = 8_000_000;
+
+#[test]
+fn masa_kos_bilinmeyen_programi_bildirir() {
+    let cpu = masa_kos_diskli(
+        &[tus_adimi("kos YOKPROG\n", KARE)],
+        Some(masa_diski()),
+    );
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Bulunamadi");
+    assert_eq!(
+        satir_metni(&cpu, 1, WS_SATIR2),
+        "kos YOKPROG",
+        "komut yankilanmali"
+    );
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
+}
+
+#[test]
+fn masa_kos_disksiz_makinede_hata_basar() {
+    // Disk yokken sektor okumasi yumusak hatadir: tampon sifir kalir, kok
+    // dizin bos gorunur ve arama basarisiz olur -- tuzak yok.
+    let cpu = masa_kos(&[tus_adimi("kos SELAM\n", KARE)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Bulunamadi");
+}
+
+#[test]
+fn masa_kos_kucuk_harfli_adi_da_bulur() {
+    // Dizin adlari daima buyuk harftir; girdi karsilastirmadan once buyutulur.
+    let cpu = masa_kos_diskli(
+        &[tus_adimi("kos selam\n", KOS_ADIMI)],
+        Some(masa_diski()),
+    );
+    let satir = satir_metni(&cpu, 1, WS_SATIR3);
+    assert_eq!(satir.len(), 20, "ozet satiri yazilmali: {satir}");
+    assert!(!satir.starts_with("HATA"), "kucuk harfli ad bulunmali: {satir}");
+
+    // SELAM --taban-pencere olmadan derlendi: standart kutuphanenin cagri
+    // zinciri masaustunun altinda kalan yuvalara sigmaz ve dokulur. COLLATZ
+    // ile arasindaki fark butcelemenin ta kendisidir.
+    assert!(satir.starts_with("BITTI"), "dokulme beklenirdi: {satir}");
+    let dokulme: u32 = satir[8..12].parse().expect("dort hane onluk");
+    assert!(dokulme > 0, "satir: {satir}");
+}
+
+#[test]
+fn masa_kos_kodu_dma_ile_yukleyip_kilidi_kapatir() {
+    let ikili = altprogram("ornekler/selam.flow", 0);
+    let cpu = masa_kos_diskli(
+        &[tus_adimi("kos SELAM\n", KOS_ADIMI)],
+        Some(masa_diski()),
+    );
+
+    // Program gercekten kod bolgesine aktarilmis olmali.
+    let taban = crate::KOD_BITI | DISK_KOD_TABANI;
+    for (i, &sozcuk) in ikili.kod.iter().enumerate() {
+        assert_eq!(
+            cpu.ram_oku(taban + i as u32).expect("kod bolgesi"),
+            sozcuk,
+            "kod sozcugu {i} DMA ile yazilmali"
+        );
+    }
+
+    // W^X kilidi aktarim bitince yeniden kapanmali.
+    assert!(!cpu.kod_yazma_izni(), "KOD_YAZMA_IZNI acik kalmamali");
+    let mut cpu = cpu;
+    assert!(
+        matches!(
+            cpu.bellek_yaz(taban, 0),
+            Err(crate::CpuTrap::MemoryFault {
+                kind: crate::FaultKind::WriteToCode,
+                ..
+            })
+        ),
+        "kilit kapaliyken kod bolgesine yazma tuzak vermeli"
+    );
+}
+
+#[test]
+fn masa_kos_altprogrami_calistirip_geri_doner() {
+    let disk = masa_diski();
+    let cpu = masa_kos_diskli(
+        &[
+            tus_adimi("kos COLLATZ\n", KOS_ADIMI),
+            adim(300, 200, 0, KARE),
+        ],
+        Some(disk),
+    );
+
+    // Ozet satiri: sifir dokulme "TAMAM", D: alani dort sifir.
+    let satir = satir_metni(&cpu, 1, WS_SATIR3);
+    assert!(
+        satir.starts_with("TAMAM D:0000"),
+        "sifir dokulme beklenirdi: {satir}"
+    );
+    assert_eq!(satir.len(), 20, "ozet satiri tam 20 glif: {satir}");
+    // "  K:" alanindaki bin komut sayisi altprogramin gercek yukunu yansitmali.
+    let bin_komut: u32 = satir[16..].parse().expect("dort hane onluk");
+    assert!(bin_komut > 100, "COLLATZ en az 100 bin komut yurutmeli: {satir}");
+
+    // Altprogram COLLATZ zincirini gercekten hesaplamis olmali: en uzun zincir
+    // 1..500 icin 143'tur (n = 327).
+    let f = cpu
+        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 272)
+        .expect("collatz cercevesi");
+    assert_eq!(f, 143, "1..500 arasindaki en uzun Collatz zinciri");
+
+    // Masaustu dongusu kirilmadan devam etmeli.
+    assert!(cpu.calisiyor, "masaustu hala kosuyor olmali");
+    assert_eq!(
+        ekran_pikseli(&cpu, 5, 5),
+        renk_kur(60, 90, 150, false),
+        "sonraki kare cizilmeye devam etmeli"
+    );
+}
+
+#[test]
+fn masa_kos_pencere_butunlugunu_bozmaz() {
+    let cpu = masa_kos_diskli(
+        &[
+            tus_adimi("kos COLLATZ\n", KOS_ADIMI),
+            adim(300, 200, 0, KARE),
+        ],
+        Some(masa_diski()),
+    );
+
+    // Z sirasi, pencere kayitlari ve konsol kipi yerinde.
+    assert_eq!(ws_oku(&cpu, WS_Z + 3), 1, "terminal hala odakta");
+    let mut kimlikler: Vec<u32> = (0..4).map(|z| ws_oku(&cpu, WS_Z + z)).collect();
+    kimlikler.sort_unstable();
+    assert_eq!(kimlikler, vec![0, 1, 2, 3], "Z tablosu bozulmamali");
+    assert_eq!(pencere_alani(&cpu, 1, 1), W1_X, "terminal yerinde");
+    assert_eq!(pencere_alani(&cpu, 1, 2), W1_Y);
+    assert_eq!(pencere_alani(&cpu, 1, WS_KONSOL_MODU), 1);
+    assert_eq!(pencere_alani(&cpu, 0, 0), 1, "pencere 0 hala acik");
+
+    // Baslik cubugu ve istem satiri yeniden ciziliyor.
+    assert_eq!(
+        ekran_pikseli(&cpu, 200, W1_Y + 6),
+        renk_kur(900, 400, 200, false),
+        "terminal basligi"
+    );
+    let murekkep = renk_kur(80, 90, 120, false);
+    assert_eq!(
+        ekran_pikseli(&cpu, KONSOL_X, KONSOL_ISTEM_Y),
+        murekkep,
+        "'>' istemi yerinde"
+    );
+}
+
+/// Altprograma girildigi andaki pencere derinligini olcer.
+///
+/// Masaustu tek adim yurutulur; SK ilk kez altprogramin kod araligina
+/// girdiginde donanim penceresinin derinligi okunur. Bu, altprograma kalan
+/// yuva sayisini (8 - derinlik) dogrudan verir.
+fn altprograma_giris_derinligi(tuslar: &'static str) -> usize {
+    let cpu_kur = masa_kos_diskli(&[], Some(masa_diski()));
+    let mut cpu = cpu_kur;
+    for glif in tuslar.bytes() {
+        cpu.klavye_tus_bas(glif as u32);
+    }
+    let taban = crate::KOD_BITI | DISK_KOD_TABANI;
+    for _ in 0..20_000_000 {
+        if !cpu.calisiyor {
+            break;
+        }
+        cpu.adimi_calistir().expect("tuzaksiz yurumeli");
+        if cpu.sk >= taban && cpu.sk < taban + 0x1000 {
+            return cpu.derinlik();
+        }
+    }
+    panic!("altprograma hic girilmedi");
+}
+
+#[test]
+fn masa_kos_masaustunun_uzerine_yuklemeyi_reddeder() {
+    // 0x1000, masaustunun 6693 sozcukluk kodunun ortasina denk gelir; boyle
+    // bir programi yuklemek calisan cekirdegin ustune yazmak demektir.
+    let yollar = [PathBuf::from("ornekler/selam.flow")];
+    let ayarlar = UretimAyarlari {
+        kod_tabani: 0x1000,
+        altprogram: true,
+        ..Default::default()
+    };
+    let (montaj, _) =
+        crate::dil::derle_dosyalari_ayarli(&yollar, ayarlar).expect("derlenmeli");
+    let ikili = crate::derleyici::derle(&montaj).expect("montaj derlenmeli");
+    let imaj = crate::disk_imaji::imaj_olustur_secenekli(&[("SELAM".to_string(), ikili)], true)
+        .expect("imaj uretilmeli");
+    let disk = DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali");
+
+    let cpu = masa_kos_diskli(&[tus_adimi("kos SELAM\n", KOS_ADIMI)], Some(disk));
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Ofset");
+
+    // Cekirdek kodu dokunulmamis olmali: giris noktasi hala yerinde.
+    assert!(cpu.calisiyor, "masaustu kosmaya devam etmeli");
+}
+
+#[test]
+fn masa_kos_taban_penceresi_dort_yuvayi_asmaz() {
+    // Sartname invaryanti: trambolinden altprograma gecildiginde tabanda en
+    // fazla 4 yuva kalmalidir, ki --taban-pencere 4 ile derlenmis konuklarin
+    // sifir dokulme sozu masaustu altinda da gecerli olsun.
+    //
+    // Olculen deger 3'tur: ana dongunun `ws` ve `kare` yerelleri arti
+    // programi_calistir'in tek argumani. komut_kos @data cercevesine tahliye
+    // edildigi icin pencerede hic yuva tutmaz.
+    let derinlik = altprograma_giris_derinligi("kos SELAM\n");
+    assert!(
+        derinlik <= 4,
+        "altprograma {derinlik} yuva ile girildi, en fazla 4 olmali"
+    );
+}

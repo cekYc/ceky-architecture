@@ -5,19 +5,29 @@
 //! [`DIZIN_GIRDI_SAYISI`] program taşır.
 //!
 //! ```text
-//! sektor 0 : [girdi 0][girdi 1]...[girdi 7]
-//! sektor 1+: program kod sozcukleri (sektor sinirina kadar sifirla doldurulur)
+//! sektor 0 : [girdi 0][girdi 1][girdi 2][girdi 3]   (16 sozcukluk kayitlar)
+//! sektor 1+: program kod sozcukleri, ardindan (varsa) veri sozcukleri
+//!            (her bolum sektor sinirina kadar sifirla doldurulur)
 //! ```
 //!
-//! Girdideki `+7` (şartnamede rezerve) alanı programın yükleneceği kod bölgesi
-//! ofsetini taşır; yükleyici hedef adresi tahmin etmek yerine buradan okur.
+//! Veri görüntüsü yalnızca gerektiğinde yazılır: kabuğun altında koşan bir
+//! program arena ve çerçeve işaretçilerini kendisini çalıştıran imajdan
+//! devralır, dolayısıyla `--veriyi-atla` onun verisini imaja almaz. Önyükleme
+//! kaydının devralacağı kimse yoktur; onun verisi her hâlükârda taşınır.
+//!
+//! Girdideki `+7` alanı iki şeyi birden taşır: alt 8 bit önyükleme
+//! bayraklarıdır (bit 0 `OTOMATIK_BOOT`, bit 1 `SISTEM_KORUMALI`), üstü ise
+//! programın yükleneceği kod bölgesi ofsetidir. Kayıt 8 sözcüktür ve boş
+//! sözcüğü yoktur; maske ROM'u önyükleme bitini `@data[0x1007] & 0x01` diye
+//! sınadığı için bayraklar alt bitlere kondu.
 
 use std::fmt;
 
 use crate::cevre::{
-    ad_coz, ad_paketle, DIZIN_AD, DIZIN_AD_SOZCUK, DIZIN_AD_UZUNLUGU, DIZIN_BASLANGIC,
-    DIZIN_GIRDI_BOYU, DIZIN_GIRDI_SAYISI, DIZIN_GIRIS_OFSETI, DIZIN_SEKTOR_SAYISI,
-    DIZIN_YUKLEME_OFSETI, SEKTOR_BOYU,
+    ad_coz, ad_paketle, dizin_bayrak_sozcugu, BAYRAK_OTOMATIK_BOOT, DIZIN_AD, DIZIN_AD_SOZCUK,
+    DIZIN_AD_UZUNLUGU, DIZIN_BASLANGIC, DIZIN_BAYRAKLAR, DIZIN_BAYRAK_MASKESI, DIZIN_GIRDI_BOYU,
+    DIZIN_GIRDI_SAYISI, DIZIN_GIRIS_OFSETI, DIZIN_SEKTOR_SAYISI, DIZIN_VERI_BASLANGIC,
+    DIZIN_VERI_SEKTOR_SAYISI, DIZIN_VERI_TABANI, DIZIN_YUKLEME_KAYDIRMA, SEKTOR_BOYU,
 };
 use crate::ikili::Ikili;
 use crate::{ADRES_OFSET_MASKESI, KELIME_MASKESI};
@@ -33,6 +43,8 @@ pub enum ImajHatasi {
     VeriBolumu { ad: String, sozcuk: usize },
     /// Programın kod görüntüsü boş.
     BosProgram(String),
+    /// Önyükleme programının giriş noktası kod tabanında değil.
+    OnyuklemeGirisi { ad: String, ofset: u32 },
 }
 
 impl fmt::Display for ImajHatasi {
@@ -51,6 +63,11 @@ impl fmt::Display for ImajHatasi {
                 "'{ad}' {sozcuk} sozcukluk veri bolumu tasiyor; disk imaji yalnizca kod tasir"
             ),
             ImajHatasi::BosProgram(ad) => write!(f, "'{ad}' bos bir kod goruntusune sahip"),
+            ImajHatasi::OnyuklemeGirisi { ad, ofset } => write!(
+                f,
+                "onyukleme programi '{ad}' kod tabaninin +{ofset} ofsetinden basliyor; \
+                 maske ROM'u ATLA 0 ile devreder, giris ofseti 0 olmali"
+            ),
         }
     }
 }
@@ -70,6 +87,14 @@ pub struct DizinGirdisi {
     pub giris_ofseti: u32,
     /// Programın yükleneceği kod bölgesi ofseti.
     pub yukleme_ofseti: u32,
+    /// Önyükleme ve sistem bayrakları (`+7`'nin alt 8 biti).
+    pub bayraklar: u32,
+    /// Veri görüntüsünün yükleneceği `@data` adresi (veri yoksa 0).
+    pub veri_tabani: u32,
+    /// Veri görüntüsünün başladığı sektör (veri yoksa 0).
+    pub veri_baslangic: u32,
+    /// Veri görüntüsünün sektör sayısı; 0 ise veri taşınmıyordur.
+    pub veri_sektor_sayisi: u32,
 }
 
 impl DizinGirdisi {
@@ -80,7 +105,10 @@ impl DizinGirdisi {
         girdi[DIZIN_BASLANGIC] = self.baslangic & KELIME_MASKESI;
         girdi[DIZIN_SEKTOR_SAYISI] = self.sektor_sayisi & KELIME_MASKESI;
         girdi[DIZIN_GIRIS_OFSETI] = self.giris_ofseti & KELIME_MASKESI;
-        girdi[DIZIN_YUKLEME_OFSETI] = self.yukleme_ofseti & KELIME_MASKESI;
+        girdi[DIZIN_BAYRAKLAR] = dizin_bayrak_sozcugu(self.bayraklar, self.yukleme_ofseti);
+        girdi[DIZIN_VERI_TABANI] = self.veri_tabani & KELIME_MASKESI;
+        girdi[DIZIN_VERI_BASLANGIC] = self.veri_baslangic & KELIME_MASKESI;
+        girdi[DIZIN_VERI_SEKTOR_SAYISI] = self.veri_sektor_sayisi & KELIME_MASKESI;
         girdi
     }
 
@@ -94,7 +122,11 @@ impl DizinGirdisi {
             baslangic: girdi[DIZIN_BASLANGIC],
             sektor_sayisi: girdi[DIZIN_SEKTOR_SAYISI],
             giris_ofseti: girdi[DIZIN_GIRIS_OFSETI],
-            yukleme_ofseti: girdi[DIZIN_YUKLEME_OFSETI],
+            yukleme_ofseti: girdi[DIZIN_BAYRAKLAR] >> DIZIN_YUKLEME_KAYDIRMA,
+            bayraklar: girdi[DIZIN_BAYRAKLAR] & DIZIN_BAYRAK_MASKESI,
+            veri_tabani: girdi[DIZIN_VERI_TABANI],
+            veri_baslangic: girdi[DIZIN_VERI_BASLANGIC],
+            veri_sektor_sayisi: girdi[DIZIN_VERI_SEKTOR_SAYISI],
         })
     }
 }
@@ -145,6 +177,20 @@ pub fn imaj_olustur_secenekli(
     programlar: &[(String, Ikili)],
     veriyi_atla: bool,
 ) -> Result<DiskImaji, ImajHatasi> {
+    imaj_olustur_bayrakli(programlar, veriyi_atla, &[])
+}
+
+/// Kayıt başına bayrak vererek imaj üretir.
+///
+/// `bayraklar[i]`, `programlar[i]`'nin `+7` alanının alt 8 bitine yazılır;
+/// dizi kısaysa kalan kayıtlar bayraksızdır. `BAYRAK_OTOMATIK_BOOT` taşıyan
+/// bir kaydın giriş noktası kod tabanında olmalıdır: maske ROM'u `ATLA 0` ile
+/// devreder ve kendini yamalayamaz.
+pub fn imaj_olustur_bayrakli(
+    programlar: &[(String, Ikili)],
+    veriyi_atla: bool,
+    bayraklar: &[u32],
+) -> Result<DiskImaji, ImajHatasi> {
     if programlar.len() > DIZIN_GIRDI_SAYISI {
         return Err(ImajHatasi::CokFazlaProgram {
             istenen: programlar.len(),
@@ -164,7 +210,14 @@ pub fn imaj_olustur_secenekli(
         if ikili.kod.is_empty() {
             return Err(ImajHatasi::BosProgram(ad.clone()));
         }
-        if !ikili.veri.is_empty() && !veriyi_atla {
+        let girdi_bayraklari = bayraklar.get(girdiler.len()).copied().unwrap_or(0);
+        // Veri gorüntüsü yalnizca onyukleme kaydi icin tasinir. Kabugun
+        // altinda kosan bir programin verisi yuklenseydi ana bilgisayarin
+        // arena ve cerceve isaretcilerini ezerdi; onyukleme kaydinin ise
+        // devralacagi kimse yoktur.
+        let onyukleme = girdi_bayraklari & BAYRAK_OTOMATIK_BOOT != 0;
+        let veriyi_tasi = !ikili.veri.is_empty() && onyukleme;
+        if !ikili.veri.is_empty() && !onyukleme && !veriyi_atla {
             return Err(ImajHatasi::VeriBolumu {
                 ad: ad.clone(),
                 sozcuk: ikili.veri.len(),
@@ -172,12 +225,32 @@ pub fn imaj_olustur_secenekli(
         }
 
         let sektor_sayisi = ikili.kod.len().div_ceil(SEKTOR_BOYU);
+        let giris_ofseti = ikili.giris.wrapping_sub(ikili.kod_tabani) & KELIME_MASKESI;
+        if girdi_bayraklari & BAYRAK_OTOMATIK_BOOT != 0 && giris_ofseti != 0 {
+            return Err(ImajHatasi::OnyuklemeGirisi {
+                ad: ad.clone(),
+                ofset: giris_ofseti,
+            });
+        }
+        let veri_sektor_sayisi = if veriyi_tasi {
+            ikili.veri.len().div_ceil(SEKTOR_BOYU)
+        } else {
+            0
+        };
         let girdi = DizinGirdisi {
             ad: ad.clone(),
             baslangic: sonraki_sektor,
             sektor_sayisi: sektor_sayisi as u32,
-            giris_ofseti: ikili.giris.wrapping_sub(ikili.kod_tabani) & KELIME_MASKESI,
+            giris_ofseti,
             yukleme_ofseti: ikili.kod_tabani & ADRES_OFSET_MASKESI,
+            bayraklar: girdi_bayraklari & DIZIN_BAYRAK_MASKESI,
+            veri_tabani: if veriyi_tasi { ikili.veri_tabani } else { 0 },
+            veri_baslangic: if veriyi_tasi {
+                sonraki_sektor + sektor_sayisi as u32
+            } else {
+                0
+            },
+            veri_sektor_sayisi: veri_sektor_sayisi as u32,
         };
 
         let bas = girdiler.len() * DIZIN_GIRDI_BOYU;
@@ -185,8 +258,12 @@ pub fn imaj_olustur_secenekli(
 
         govde.extend(ikili.kod.iter().map(|&k| k & KELIME_MASKESI));
         govde.resize(govde.len().next_multiple_of(SEKTOR_BOYU), 0);
+        if veriyi_tasi {
+            govde.extend(ikili.veri.iter().map(|&k| k & KELIME_MASKESI));
+            govde.resize(govde.len().next_multiple_of(SEKTOR_BOYU), 0);
+        }
 
-        sonraki_sektor += sektor_sayisi as u32;
+        sonraki_sektor += (sektor_sayisi + veri_sektor_sayisi) as u32;
         girdiler.push(girdi);
     }
 
@@ -200,7 +277,7 @@ pub fn imaj_olustur_secenekli(
 #[cfg(test)]
 mod testler {
     use super::*;
-    use crate::cevre::{DiskAygiti, DISK_HATA};
+    use crate::cevre::{DiskAygiti, BAYRAK_SISTEM_KORUMALI, DISK_HATA};
     use crate::derleyici::derle;
     use crate::{CalismaDurumu, Cpu, TamponIo, KOD_BITI};
 
@@ -226,8 +303,15 @@ mod testler {
             sektor_sayisi: 5,
             giris_ofseti: 0,
             yukleme_ofseti: 0x2000,
+            bayraklar: BAYRAK_OTOMATIK_BOOT | BAYRAK_SISTEM_KORUMALI,
+            veri_tabani: 0x204,
+            veri_baslangic: 6,
+            veri_sektor_sayisi: 4,
         };
         let sozcukler = girdi.sozcuklere();
+        // Bayrak ve yukleme ofseti ayni sozcukte, birbirini bozmadan.
+        assert_eq!(sozcukler[DIZIN_BAYRAKLAR] & 0xFF, 0x03);
+        assert_eq!(sozcukler[DIZIN_BAYRAKLAR] >> 8, 0x2000);
         assert_eq!(DizinGirdisi::sozcuklerden(&sozcukler), Some(girdi));
         // Bos girdi cozulmez.
         assert_eq!(DizinGirdisi::sozcuklerden(&[0u32; DIZIN_GIRDI_BOYU]), None);

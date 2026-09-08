@@ -7,12 +7,13 @@
 --   ceky derle-flow ornekler/sh.flow -o sh.bin
 --   ceky kos sh.bin --disk disk.img
 --
--- Kok dizin girdisi (8 sozcuk):
+-- Kok dizin girdisi (16 sozcuk, sektor 0'a dort tane siar):
 --   0..3  paketli ad (4 glif/sozcuk, ILK glif en yuksek bitlerde)
 --   4     baslangic sektoru (LBA)
 --   5     sektor adedi
 --   6     giris noktasi ofseti
---   7     yukleme ofseti (kod bolgesinde)
+--   7     bayraklar (alt 8 bit) | yukleme ofseti << 8
+--   8     veri tabani      9  veri LBA      10  veri sektor adedi
 --
 -- Donanim penceresi 8 yuvadir, bu yuzden akislar az sayida yerel tutar:
 -- tum tamponlar tek bir calisma alaninin (ws) sabit ofsetleridir.
@@ -177,8 +178,8 @@ flow ad_bas_dolgulu(cell girdi, cell tampon) =>
 -- Adi arg olan girdinin dizin ofsetini doner; bulunamazsa -1.
 flow girdi_bul(cell ws, cell arg) -> (cell taban) =>
     0 ~> cell e
-    loop e < 8 =>
-        (e * 8) ~> cell t
+    loop e < 4 =>
+        (e * 16) ~> cell t
         guard ws[t] == 0 else =>
             ad_coz(ws + t, ws + 184) ~> (cell n)
             guard str_eq(arg, ws + 184) == 0 else =>
@@ -221,8 +222,8 @@ flow komut_ls(cell ws) =>
     print_nl()
     0 ~> cell sira
     0 ~> cell e
-    loop e < 8 =>
-        (e * 8) ~> cell t
+    loop e < 4 =>
+        (e * 16) ~> cell t
         guard ws[t] == 0 else =>
             sira + 1 ~> sira
             put_glyph(32)
@@ -292,14 +293,14 @@ flow komut_kos(cell ws) =>
         yield ()
     [: end :]
 
-    guard ws[t + 7] >= 0x1000 else =>
+    guard (ws[t + 7] >> 8) >= 0x1000 else =>
         yaz4("[YUK" as pack, "LEME" as pack, " OFS" as pack, "ETI " as pack)
         yaz4("KABU" as pack, "GA C" as pack, "AKIS" as pack, "IR]" as pack)
         print_nl()
         yield ()
     [: end :]
 
-    sektorleri_yukle(ws[t + 4], ws[t + 5], ws[t + 7])
+    sektorleri_yukle(ws[t + 4], ws[t + 5], ws[t + 7] >> 8)
 
     guard @io[0xFE13] == 0 else =>
         yaz4("[DIS" as pack, "K HA" as pack, "TASI" as pack, "]" as pack)
@@ -307,7 +308,7 @@ flow komut_kos(cell ws) =>
         yield ()
     [: end :]
 
-    kod_cagir(ws[t + 7] + ws[t + 6])
+    kod_cagir((ws[t + 7] >> 8) + ws[t + 6])
 [: end :]
 
 -- ===========================================================================

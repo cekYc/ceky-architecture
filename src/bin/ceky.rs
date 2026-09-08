@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use yigin31::cevre::{DiskAygiti, DIZIN_AD_UZUNLUGU};
+use yigin31::cevre::onyukleyici::ROM_TABANI;
+use yigin31::cevre::{DiskAygiti, BAYRAK_OTOMATIK_BOOT, DIZIN_AD_UZUNLUGU};
 use yigin31::derleyici::derle;
 use yigin31::dil;
-use yigin31::disk_imaji::{imaj_olustur_secenekli, DiskImaji};
+use yigin31::disk_imaji::{imaj_olustur_bayrakli, DiskImaji};
 use yigin31::ikili::Ikili;
 use yigin31::komut::sokum;
 use yigin31::tui::{self, VARSAYILAN_HIZ_MS};
@@ -62,16 +63,23 @@ Komutlar:
                  --hiz, devam (c) kipinde adimlar arasi gecikmedir (ms);
                  0 verilirse azami hizda calisir. Varsayilan 50 ms.
   disk-olustur   Verilen programlari sektor 0'daki kok dizine kaydederek tek
-                 bir onyuklenebilir imaj dosyasi uretir. Imaj yalnizca kod
-                 tasir; --veriyi-atla verilirse veri bolumu olan programlar
+                 bir imaj dosyasi uretir. Imaj yalnizca kod tasir;
+                 --veriyi-atla verilirse veri bolumu olan programlar
                  reddedilmek yerine yalnizca koduyla yazilir (kabugun altinda
                  calisan .flow programlari veri bolumunu kabuktan devralir).
+                 --boot <prog> verilen programi kayit 0'a koyar ve
+                 OTOMATIK_BOOT bayragini isler; imaj boylece onyuklenebilir
+                 olur. --ekle <prog>, konumsal argumanla ayni anlamdadir.
+  baslat         Ozerk acilis: yalnizca imaji disk denetleyicisine baglar ve
+                 islemciyi maske ROM'undan (0x4000FFC0) serbest birakir.
+                 Ana bilgisayar bellege hicbir program yuklemez; ROM kok
+                 dizini okuyup isletim sistemini kendisi DMA ile getirir.
 
 kos ve sok, hem derlenmis .bin dosyalarini hem de kaynak metni kabul eder;
 dosya CEKY imzasiyla basliyorsa ikili, aksi halde kaynak olarak islenir.
 
-kos calisirken programin konsol cikisi stdout'a, emulatorun durum satirlari
-stderr'e gider; boylece program ciktisi boru hattinda temiz kalir. Program
+kos ve baslat calisirken programin konsol cikisi stdout'a, emulatorun durum
+satirlari stderr'e gider; boylece program ciktisi boru hattinda temiz kalir. Program
 CIKIS yazmacina (0xFE04) yazarak kendi cikis kodunu belirleyebilir.
 ";
 
@@ -98,6 +106,7 @@ fn yurut(argumanlar: &[String]) -> Result<ExitCode, String> {
         "sok" => sok_komutu(&argumanlar[1..]),
         "izle" => izle_komutu(&argumanlar[1..]),
         "disk-olustur" => disk_olustur_komutu(&argumanlar[1..]),
+        "baslat" => baslat_komutu(&argumanlar[1..]),
         "yardim" | "-h" | "--help" => {
             print!("{YARDIM}");
             Ok(ExitCode::SUCCESS)
@@ -494,6 +503,7 @@ fn izle_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
 
 fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut cikti_yolu: Option<PathBuf> = None;
+    let mut onyukleme: Option<PathBuf> = None;
     let mut girdiler: Vec<PathBuf> = Vec::new();
     let mut veriyi_atla = false;
     let mut i = 0;
@@ -504,6 +514,23 @@ fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
                     .get(i + 1)
                     .ok_or("--cikis secenegi bir dosya adi ister")?;
                 cikti_yolu = Some(PathBuf::from(deger));
+                i += 2;
+            }
+            "--boot" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--boot secenegi bir program ister")?;
+                if onyukleme.is_some() {
+                    return Err("--boot yalnizca bir kez verilebilir".to_string());
+                }
+                onyukleme = Some(PathBuf::from(deger));
+                i += 2;
+            }
+            "--ekle" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--ekle secenegi bir program ister")?;
+                girdiler.push(PathBuf::from(deger));
                 i += 2;
             }
             "--veriyi-atla" => {
@@ -517,19 +544,28 @@ fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         }
     }
     let cikti_yolu = cikti_yolu.ok_or("disk-olustur --cikis <imaj.img> ister")?;
-    if girdiler.is_empty() {
+    if onyukleme.is_none() && girdiler.is_empty() {
         return Err("disk-olustur en az bir program ister".to_string());
     }
 
-    let mut programlar = Vec::with_capacity(girdiler.len());
+    // Onyukleme programi daima kayit 0'dir: maske ROM'u kok dizinin ilk
+    // kaydina bakar.
+    let mut programlar = Vec::with_capacity(girdiler.len() + 1);
+    let mut bayraklar = Vec::with_capacity(girdiler.len() + 1);
+    if let Some(yol) = &onyukleme {
+        programlar.push((program_adi(yol)?, ikili_yukle(yol)?));
+        bayraklar.push(BAYRAK_OTOMATIK_BOOT);
+    }
     for girdi in &girdiler {
         let ikili = ikili_yukle(girdi)?;
         programlar.push((program_adi(girdi)?, ikili));
+        bayraklar.push(0);
     }
 
     if veriyi_atla {
-        for (ad, ikili) in &programlar {
-            if !ikili.veri.is_empty() {
+        // Onyukleme kaydinin verisi her halukarda tasinir, uyari ona islemez.
+        for ((ad, ikili), bayrak) in programlar.iter().zip(&bayraklar) {
+            if !ikili.veri.is_empty() && bayrak & BAYRAK_OTOMATIK_BOOT == 0 {
                 eprintln!(
                     "uyari: '{ad}' {} sozcukluk veri bolumu imaja alinmadi",
                     ikili.veri.len()
@@ -537,8 +573,8 @@ fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
-    let imaj: DiskImaji =
-        imaj_olustur_secenekli(&programlar, veriyi_atla).map_err(|h| h.to_string())?;
+    let imaj: DiskImaji = imaj_olustur_bayrakli(&programlar, veriyi_atla, &bayraklar)
+        .map_err(|h| h.to_string())?;
     let baytlar = imaj.bayta_cevir();
     std::fs::write(&cikti_yolu, &baytlar)
         .map_err(|e| format!("{} yazilamadi: {e}", cikti_yolu.display()))?;
@@ -549,14 +585,87 @@ fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         imaj.sektor_sayisi(),
         baytlar.len()
     );
-    println!("  ad               sektor  adet  giris  yukleme");
+    println!("  ad               sektor  adet  giris  yukleme   bayrak");
     for girdi in &imaj.girdiler {
+        let bayrak = if girdi.bayraklar & BAYRAK_OTOMATIK_BOOT != 0 {
+            "BOOT"
+        } else {
+            "-"
+        };
         println!(
-            "  {:<16} {:>6}  {:>4}  {:>5}  0x{:X}",
+            "  {:<16} {:>6}  {:>4}  {:>5}  0x{:<6X}  {bayrak}",
             girdi.ad, girdi.baslangic, girdi.sektor_sayisi, girdi.giris_ofseti, girdi.yukleme_ofseti
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `baslat`: makineyi yalnızca disk takıp maske ROM'undan serbest bırakır.
+///
+/// `kos`'tan farkı, ana bilgisayarın belleğe hiçbir şey yüklememesidir; kod
+/// bölgesini dolduran tek şey ROM'un DMA döngüsüdür.
+fn baslat_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
+    let mut imaj_yolu: Option<PathBuf> = None;
+    let mut azami_adim = VARSAYILAN_ADIM;
+    let mut grafik = false;
+    let mut i = 0;
+    while i < argumanlar.len() {
+        match argumanlar[i].as_str() {
+            "--adim" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--adim secenegi bir sayi ister")?;
+                azami_adim = deger
+                    .parse()
+                    .map_err(|_| format!("--adim icin gecersiz sayi: '{deger}'"))?;
+                i += 2;
+            }
+            "--grafik" => {
+                grafik = true;
+                i += 1;
+            }
+            baska if imaj_yolu.is_none() => {
+                imaj_yolu = Some(PathBuf::from(baska));
+                i += 1;
+            }
+            baska => return Err(format!("beklenmeyen arguman: '{baska}'")),
+        }
+    }
+    let imaj_yolu = imaj_yolu.ok_or("baslat bir disk imaji ister")?;
+
+    let disk = DiskAygiti::dosyadan(&imaj_yolu)
+        .map_err(|h| format!("{}: {h}", imaj_yolu.display()))?;
+    eprintln!(
+        "disk bagli: {} ({} sektor)",
+        imaj_yolu.display(),
+        disk.sektor_sayisi()
+    );
+
+    let mut cpu = Cpu::yeni();
+    cpu.io_ayarla(Box::new(TerminalIo::yeni()));
+    cpu.disk_tak(Some(disk));
+    cpu.onyukle();
+    eprintln!("RESET: SK = 0x{:08X} (maske ROM)", ROM_TABANI);
+
+    match calistir_secenekli(&mut cpu, azami_adim, grafik) {
+        Ok(CalismaDurumu::Durdu(adim)) => match cpu.cikis_kodu() {
+            Some(kod) => eprintln!("Bitis: CIKIS kodu {kod} ({adim} komut yurutuldu)"),
+            None => eprintln!("Bitis: DUR ({adim} komut yurutuldu)"),
+        },
+        Ok(CalismaDurumu::SinirAsildi(adim)) => {
+            eprintln!("Bitis: {adim} adim siniri asildi - program durmadi");
+        }
+        Err(tuzak) => {
+            eprintln!("Bitis: TUZAK - {tuzak}");
+            durumu_yaz(&cpu);
+            return Err("onyukleme tuzakla sonlandi".to_string());
+        }
+    }
+    durumu_yaz(&cpu);
+    Ok(match cpu.cikis_kodu() {
+        Some(kod) => ExitCode::from((kod & 0xFF) as u8),
+        None => ExitCode::SUCCESS,
+    })
 }
 
 /// Dosya adından dizin girdisi adı üretir (büyük harf, 16 ASCII karakter).

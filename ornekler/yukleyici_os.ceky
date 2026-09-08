@@ -60,7 +60,10 @@ BASLA:
     AL [Y1 +6] -> PUSH              ; giris ofseti
     YAZ Y0 -> [Y1 +2]
     AT
-    AL [Y1 +7] -> PUSH              ; yukleme ofseti
+    AL [Y1 +7] -> PUSH              ; bayraklar | (yukleme ofseti << 8)
+    YUKLE 8
+    SAG Y1, Y0 -> Y1                ; alt 8 biti (bayraklar) at
+    AT
     YAZ Y0 -> [Y1 +3]
     AT
     AT                              ; KV'yi at

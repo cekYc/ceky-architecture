@@ -50,6 +50,8 @@ pub mod ornek_program;
 pub mod grafik;
 #[cfg(test)]
 mod grafik_testleri;
+#[cfg(test)]
+mod onyukleme_testleri;
 #[cfg(feature = "tui")]
 pub mod tui;
 

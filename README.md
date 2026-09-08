@@ -15,7 +15,7 @@ bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 247 birim testi + 1 doküman testi
+cargo test                            # 401 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -36,6 +36,8 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `src/ikili.rs` | Çalıştırılabilir dosya biçimi ve emülatöre yüklenmesi |
 | `src/cevre/mod.rs` | MMIO adres haritası, IRQ hatları, `IoArayuzu`, G/Ç cihazları ve sanal disk |
 | `src/cevre/vpu.rs` | Sanal grafik donanımı: 31-bit piksel, çift tampon, hücre doldurucu |
+| `src/cevre/girdi.rs` | İşaretleme aygıtı ve klavye FIFO kuyruğu |
+| `src/cevre/onyukleyici.rs` | Donanımsal maske ROM (IPL): sıfırıncı aşama önyükleyici |
 | `src/grafik.rs` | `minifb` pencere sürücüsü (yalnızca `grafik` özelliğiyle) |
 | `src/disk_imaji.rs` | Derlenmiş programlardan önyüklenebilir disk imajı üretir |
 | `src/tui.rs` | `ceky izle` canlı hata ayıklayıcısı (yalnızca `tui` özelliğiyle) |
@@ -57,7 +59,7 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `ornekler/bench.flow` | Dökülme baskısını ölçen hız kıyaslama paketi |
 | `ornekler/collatz_opt.flow` | Taban pencere bütçesine derlenmiş, sıfır dökülen iş yükü |
 | `ornekler/demo_grafik.flow` | Çift tamponlu VPU animasyonu |
-| `ornekler/masa.flow` | Pencereli masaüstü: painter's algorithm, sürükleme, odak |
+| `ornekler/masa.flow` | Pencereli masaüstü: painter's algorithm, sürükleme, odak, mini terminal, `kos` |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
 | `src/bin/ceky.rs` | `ceky` komut satırı aracı |
@@ -109,6 +111,18 @@ ceky: hatali.asm: satir 3: hedef Y0..Y7 veya PUSH olmali, 'Y9' bulundu
 ```
 Bitis: TUZAK - sifira bolme (SK=0x40000002)
 ```
+
+### Özerk açılış: `ceky baslat`
+
+```bash
+ceky derle-flow kutuphane/grafik.flow ornekler/masa.flow -o masa.bin
+ceky disk-olustur --boot masa.bin --ekle COLLATZ.bin --cikis sistem.img --veriyi-atla
+ceky baslat sistem.img --grafik
+```
+
+`baslat`, `kos`'tan bir şeyi yapmamasıyla ayrılır: ana bilgisayarın dosya
+sisteminden belleğe hiçbir program yüklemez. Yalnızca imajı disk
+denetleyicisine bağlar ve işlemciyi maske ROM'undan serbest bırakır.
 
 ## Montaj dili
 
@@ -208,6 +222,7 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE13` | `DISK_DURUM` | 0 boşta, 1 meşgul, 2 hata | etkisiz |
 | `0xFE14` | `DISK_KAPASITE` | sektör sayısı (disk yoksa 0) | etkisiz |
 | `0xFE15` | `KOD_YAZMA_IZNI` | izin bayrağı | 0 dışında bir değer kod bölgesine yazmayı açar |
+| `0xFE16` | `ONYUKLEME_HATASI` | daima 0 | maske ROM'un ölümcül hata kapısı: 1 → `NoBootDevice`, 2 → `NonBootableDisk` |
 | `0xFE30` | `VPU_KONTROL` | denetim bitleri | bit 0 etkin, bit 1 IRQ2, bit 2 takas strobe |
 | `0xFE31` | `VPU_DURUM` | bit 0 V-Blank, bit 1 dolgu meşgul | etkisiz |
 | `0xFE32` | `VPU_FB_TABAN` | taranan tamponun adresi | tamponu doğrudan seçer |
@@ -221,6 +236,8 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE40` | `FARE_X` | imlecin yatay konumu | etkisiz |
 | `0xFE41` | `FARE_Y` | imlecin dikey konumu | etkisiz |
 | `0xFE42` | `FARE_DURUM` | bit 0 sol, bit 1 sağ düğme | etkisiz |
+| `0xFE43` | `KLAVYE_KOD` | kuyruktaki en eski glif (**okumak düşürür**) | etkisiz |
+| `0xFE44` | `GIRDI_DURUM` | bit 0 klavye hazır, bit 1 fare değişti | etkisiz |
 
 Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları etkisizdir.
 
@@ -663,19 +680,98 @@ kapsülüyle korunur; hata ayıklayıcı nasıl sonlanırsa sonlansın ham kipte
 ## Sanal blok depolama ve dinamik yükleyici
 
 Sektör 64 sözcüktür. İmaj dosyası ham sektör dizisidir; her sözcük 4 baytlık
-küçük sonlu `u32` olarak saklanır. Sektör 0 kök dizindir ve 8 sözcüklük
-girdilerle en fazla 8 program taşır:
+küçük sonlu `u32` olarak saklanır. Sektör 0 kök dizindir ve 16 sözcüklük
+girdilerle 4 program taşır:
 
 | Ofset | Alan |
 | --- | --- |
 | `+0..+3` | Program adı — sözcük başına 4 adet 7-bit ASCII, toplam 16 karakter |
-| `+4` | Başlangıç sektörü (LBA) |
-| `+5` | Sektör sayısı |
+| `+4` | Kod görüntüsünün başlangıç sektörü (LBA) |
+| `+5` | Kod sektör sayısı |
 | `+6` | Giriş noktasının yükleme tabanına göre ofseti |
-| `+7` | Programın yükleneceği kod bölgesi ofseti |
+| `+7` | Bayraklar (alt 8 bit) \| yükleme ofseti (bit 8 ve üstü) |
+| `+8` | Veri görüntüsünün yükleneceği `@data` adresi (yoksa 0) |
+| `+9` | Veri görüntüsünün başlangıç sektörü |
+| `+10` | Veri sektör sayısı; 0 ise veri taşınmıyordur |
+| `+11..+15` | Rezerve |
+
+Bayraklar: bit 0 `OTOMATIK_BOOT` (sistem açılışta bu kaydı yükler), bit 1
+`SISTEM_KORUMALI` (tanımlı; dizin girdisi silen bir komut henüz yok).
+Bayraklar **alt** bitlerdedir çünkü maske ROM'u önyükleme bitini
+`@data[0x1007] & 0x01` diye sınar; yükleme ofseti 22 bitliktir ve 8 bit
+kaydırılınca aynı sözcüğe sığar.
+
+Veri görüntüsü **yalnızca önyükleme kaydı** için taşınır. Kabuğun altında
+koşan bir programın verisi yüklenseydi ana bilgisayarın arena ve çerçeve
+işaretçilerini ezerdi; önyükleme kaydının ise devralacağı kimse yoktur.
 
 Aktarımlar eşzamanlı tamamlanır, bu yüzden `DISK_DURUM` yalnızca `BOSTA` veya
 `HATA` görünür; yoklama döngüleri yine de doğru çalışır.
+
+## Özerk açılış: maske ROM (IPL)
+
+`RESET` anında `SK` doğrudan donanımsal maske ROM'una konur
+([`Cpu::onyukle`]). ROM diski okur, önyükleme kaydını doğrular ve işletim
+sistemini kendisi getirir; ana bilgisayarın belleğe hiçbir müdahalesi yoktur.
+
+```text
+[ RESET ] SK = 0x4000FF80
+    ├─ DISK_KAPASITE == 0 ?            → ONYUKLEME_HATASI 1 → CpuTrap::NoBootDevice
+    ├─ sektör 0 → @data[0x1000]        (DMA)
+    ├─ @data[0x1007] & 1 == 0 ?        → ONYUKLEME_HATASI 2 → CpuTrap::NonBootableDisk
+    ├─ KOD_YAZMA_IZNI <~ 1
+    ├─ kod sektörleri → 0x4000_0000    (DMA döngüsü)
+    ├─ KOD_YAZMA_IZNI <~ 0
+    ├─ veri sektörleri → @data[+8]     (izin gerekmez)
+    └─ ATLA 0                          (pencere boş devredilir)
+```
+
+### ROM neden kod bölgesinin tepesinde?
+
+Şartname ROM'u `0x7FFF_0000`'a koyuyordu; bu komut kümesiyle mümkün değil.
+`ATLA`, `CAGIR` ve koşullu dallanmalar hedefi **22 bitlik mutlak kod ofseti**
+olarak taşır, dolayısıyla `0x3FFF_0000` ofsetindeki bir yordam kendi içinde ne
+döngü kurabilir ne de bir koşulu sınayabilirdi — IPL'in ikisine de ihtiyacı
+var. ROM bu yüzden kod bölgesinin **son 128 sözcüğüne** (`0x4000_FF80`)
+yerleştirildi; karşılığında sıradan programlar kod bölgesinin son 128
+sözcüğünü kullanamaz (en büyük örnek 6696 sözcüktür).
+
+Şartnamenin güvenlik gerekçesi korunuyor, hatta güçleniyor: ROM aralığı
+donanımda **yazılamaz**. `KOD_YAZMA_IZNI` açıkken bile, DMA ile bile, ana
+bilgisayarın yükleyicisiyle bile oraya yazılamaz — yükleyicinin kendi kodunu
+ezmesi hiçbir koşulda mümkün değildir.
+
+### Veri görüntüsü de diskten gelir
+
+Şartnamenin akışı yalnızca kodu yüklüyordu. Ölçüm bunun yetmediğini gösterdi:
+kod bölgesi dolu olsa bile `__arena_ptr` ve `__cerceve_ptr` sıfır kalıyor,
+masaüstü ilk `alloc`'ta çalışma alanını adres 0'a açıyor ve makine 200 milyon
+komut boyunca hiç sonlanmadan dönüyordu. Ana bilgisayar aracılı yüklemede bu
+sözcükleri `ikiliyi_yukle` koyuyordu; özerk açılışta koyacak kimse yok, o
+yüzden kayıt `+8..+10` alanlarını kazandı ve ROM ikinci bir DMA döngüsü
+işletiyor. Veri bölgesi kod bölgesi olmadığı için bu döngü `KOD_YAZMA_IZNI`
+istemez.
+
+### Pencere boş devredilir
+
+ROM, `ATLA 0`'dan önce donanım penceresini tamamen boşaltır. Bırakılan her
+yuva işletim sisteminin yuvasından çalınırdı ve masaüstünün `kos` komutu
+tabanda 4 yuvadan azını bırakma sözü veriyor (bkz. taban pencere invaryantı).
+`onyukleme_testleri::rom_pencereyi_bos_devreder` devretme anındaki derinliği
+doğrudan donanımdan okur.
+
+### Uçtan uca
+
+```
+$ ceky baslat sistem.img
+disk bagli: sistem.img (114 sektor)
+RESET: SK = 0x4000FF80 (maske ROM)
+Bitis: DUR (30000037 komut yurutuldu)
+```
+
+`onyukleme_testleri::ozerk_masaustu_kendini_diskten_acar` bundan fazlasını
+sınar: özerk açılan makinenin çerçeve tamponu, aynı ikiliyi ana bilgisayar
+yükleyerek koşturan makineninkiyle **sözcük sözcük aynıdır**.
 
 ### Kod yükleme ve W^X
 
@@ -1269,7 +1365,9 @@ piksel doğruluğu pencere olmadan sınanır.
 
 31-bit sözcükler üzerinde, harici kütüphane olmadan çalışan pencere yöneticisi.
 Pencereleri arkadan öne boyar, başlık çubuğu isabet testiyle sürükleme durum
-makinesini işletir ve bütün durumunu tek bir `@data` bloğunda tutar.
+makinesini işletir ve bütün durumunu tek bir `@data` bloğunda tutar. Pencere 1
+düz bir metin kutusu değil, kendi komut yorumlayıcısı olan bir **mini
+terminaldir**.
 
 ```bash
 ceky derle-flow kutuphane/grafik.flow ornekler/masa.flow -o masa.bin
@@ -1278,9 +1376,9 @@ cargo run --release --features grafik -- kos --grafik masa.bin --adim 200000000
 
 ### Çalışma alanı
 
-Dil henüz yapı (struct) tanımlamadığı için pencereler `ws[128]` içinde ardışık
-16 sözcüklük kayıtlar hâlinde durur. Büyük veri asla yığına açılmaz: her yordam
-taban adresi argüman olarak alır.
+Dil henüz yapı (struct) tanımlamadığı için pencereler `ws[272]` içinde ardışık
+**32 sözcüklük** kayıtlar hâlinde durur. Büyük veri asla yığına açılmaz: her
+yordam taban adresi argüman olarak alır.
 
 | Ofset | Alan |
 | --- | --- |
@@ -1289,10 +1387,27 @@ taban adresi argüman olarak alır.
 | `+3` `+4` | Genişlik, yükseklik |
 | `+5` `+6` | Başlık ve gövde rengi |
 | `+7` `+8` | Paketli başlık (2 × 4 glif) |
-| `ws[64..67]` | Z tablosu: `[0]` en arka, `[3]` odak |
-| `ws[70..74]` | Durum makinesi: durum, pid, tutma ofsetleri, önceki tık |
-| `ws[80..86]` | 5×7 imleç satırları |
-| `ws[90..126]` | 4×6 glif tablosu (boşluk, A–Z, 0–9) |
+| `+9` | `GIRDI_UZUNLUK` — 0..20 |
+| `+10..+14` | `GIRDI_PACK` — aktif girdi satırı, 5 sözcük × 4 glif |
+| `+15` | `IMLEC_SAYAC` — yanıp sönme sayacı |
+| `+16` | `KONSOL_MODU` — 0 düz metin kutusu, 1 terminal |
+| `+17..+21` | `SATIR1` — en eski geçmiş satırı |
+| `+22..+26` | `SATIR2` |
+| `+27..+31` | `SATIR3` — en yeni çıktı |
+| `ws[128..131]` | Z tablosu: `[0]` en arka, `[3]` odak |
+| `ws[134..138]` | Durum makinesi: durum, pid, tutma ofsetleri, önceki tık |
+| `ws[139]` `ws[140]` | Son `kos` koşusunun komut ve dökülme sayaçları |
+| `ws[141]` | Bekleyen `kos` komutu: pencere ofseti + 1 (0 = yok) |
+| `ws[144..150]` | 5×7 imleç satırları |
+| `ws[160..198]` | 4×6 glif tablosu (boşluk, A–Z, 0–9, `>`, `:`) |
+| `ws[208..271]` | Kök dizin sektör tamponu (64 sözcük) |
+
+Sektör tamponu ayrı bir `alloc` değil, çalışma alanının kuyruğudur: ikinci bir
+taban adresi çağrı zinciri boyunca taşınsaydı her akışta bir yuva daha tutardı.
+
+Adım 16'dan 32'ye çıktı: terminalin geçmişi pencere başına 15 sözcük daha
+istiyordu ve 2'nin kuvveti olan adım, `id * 32` çarpımını tek kaydırmaya
+indiriyor.
 
 Odak değişimi `O(1)`'dir: pencere verisi taşınmaz, yalnızca dört sözcüklük Z
 tablosu kaydırılır.
@@ -1319,8 +1434,174 @@ Pencereli kipte `minifb`'den, testlerde `Cpu::fare_ayarla` ile sürülür. Konum
 donanımda ekran sınırlarına kırpılır, dolayısıyla okuyan program sınır denetimi
 yapmak zorunda kalmaz.
 
-Tıklama **kenar tetiklemelidir**: `ws[74]` önceki karenin sol tuş bitini tutar,
+Tıklama **kenar tetiklemelidir**: `ws[138]` önceki karenin sol tuş bitini tutar,
 böylece basılı tutmak her karede yeni bir tıklama sayılmaz.
+
+### Klavye
+
+Klavye 16 sözcüklük donanımsal bir FIFO kuyruğudur. `KLAVYE_KOD` okuması
+**yıkıcıdır**: en eski glifi verir ve kuyruktan düşürür; kuyruk boşken `0`
+döner. Kuyruk dolduğunda yeni tuşlar sessizce düşer — bekleyen girdinin
+bozulması, kaybolmasından beterdir.
+
+Sıfır glif kuyruğa girmez. `KLAVYE_KOD` boş kuyruk için de sıfır döndüğünden,
+kuyrukta duran bir sıfır "veri var ama değeri yok" gibi okunurdu.
+
+`GIRDI_DURUM` bit 1 "son yoklamadan beri fare değişti" bayrağıdır ve okundukça
+temizlenir; aynı değeri yeniden yazmak değişiklik sayılmaz.
+
+Masaüstü her karede kuyruğu tamamen boşaltır ve tuşları **yalnızca odaktaki**
+pencereye (`Z_TABLOSU[3]`) yollar:
+
+```
+flow klavyeyi_isle(cell ws) =>
+    loop (@io[0xFE44] & 1) == 1 =>
+        @io[0xFE43] ~> cell tus
+        pencere_tus_isle(ws, ws[131], tus)
+    [: end :]
+[: end :]
+```
+
+### Girdi satırı
+
+Aktif girdi `+9..+15` alanında durur. Paket düzeni stdlib ile aynıdır (glif
+*i*, `(i%4)*7` bitinden başlar), dolayısıyla başlık çizen `ciz_paket` doğrudan
+kullanılabilir. Yazdırılabilir ASCII (32..126) sona eklenir, geri silme (8)
+uzunluğu azaltıp boşalan yuvayı `~(0x7F << kaydırma)` ile temizler; Esc her
+zaman, Enter ise yalnızca konsol dışı pencerelerde yok sayılır.
+
+Küçük harfler büyük harf glifine düşürülür: 4×6 hücrede iki ayrı alfabe font
+tablosunu ikiye katlardı ve bu boyutta ayırt edilemezlerdi. Depolanan glif
+değişmez — `topl 3 4` küçük harfle saklanır, büyük harfle çizilir.
+
+Odaktaki pencerede metnin sağına 4×6 bir imleç bloğu çizilir ve on karede bir
+yanıp söner.
+
+```
+...###.####.#..#.#..#......###...#...
+..#....#....#.#..#..#.........#.##...
+..#....###..##....##........##...#...
+..#....#....##....#...........#..#...
+..#....#....#.#...#........#..#..#...
+...###.####.#..#..#.........##..###..
+```
+
+### Mini terminal (REPL)
+
+`KONSOL_MODU` 1 olan pencere üç satırlık bir geçmiş, bir ayraç ve `>` istemli
+bir girdi satırı çizer:
+
+```
+     y+16  SATIR1     (en eski)
+     y+24  SATIR2
+     y+32  SATIR3     (en yeni çıktı)
+     y+40  ────────── ayraç
+     y+44  > girdi▮
+```
+
+Enter, girdi boş değilse `konsol_komut_calistir` çağırır. Yankı önce SATIR3'e
+kopyalanır, sonra çıktı yazılırken bir satır daha kaydırılır; kullanıcı
+komutunu ve sonucunu alt alta görür.
+
+**Ayrıştırma `O(1)`'dir.** Girdinin ilk dört glifi zaten tek bir 31-bit
+sözcükte paketli durduğu için komut adı karakter karakter karşılaştırılmaz,
+doğrudan bir sabitle eşitlenir:
+
+```
+ws[o + 10] ~> cell ad
+guard ad != (("yard" as pack) as cell) else => ... yield () [: end :]
+```
+
+Sabitler elle yazılmaz: `("yard" as pack) as cell` derleme anında `ciz_paket`'in
+okuduğu düzenin aynısını üretir, dolayısıyla ekrandaki metinle karşılaştırılan
+değer tanım gereği uyumludur. (Çift parantez zorunlu: `as` dildeki **en gevşek**
+işleçtir, `ad != ("yard" as pack) as cell` ifadesi `(ad != pack) as cell` diye
+ayrışır.)
+
+| Komut | Etki |
+| --- | --- |
+| `yard` | Komut listesini iki satıra basar |
+| `sil` | Üç geçmiş satırını da temizler |
+| `bilg` | `KMT:` + `SAYAC_KOMUT`'un altı hanesi |
+| `topl X Y` | Beşinci ve yedinci glifleri tek haneli sayı olarak toplar |
+| `renk` | Gövde rengini üç tema arasında döndürür |
+| `kos <AD>` | Diskteki programı yükleyip altprogram olarak koşturur |
+| başka | `BILINMEYEN` |
+
+Tanınmayan komutta bile yankı korunur: sessiz kalmak, kullanıcıya tuşun
+kaydedilip kaydedilmediğini söylemez.
+
+### Diskten program koşturma (`kos <AD>`)
+
+```bash
+ceky derle-flow --kod-adres 0x2000 --altprogram --taban-pencere 4 \
+    ornekler/collatz_opt.flow -o COLLATZ.bin
+ceky disk-olustur --cikis disk.img --veriyi-atla COLLATZ.bin
+ceky derle-flow kutuphane/grafik.flow ornekler/masa.flow -o masa.bin
+cargo run --release --features grafik -- kos --grafik masa.bin --disk disk.img \
+    --adim 200000000
+```
+
+Kod bölgesi ikiye ayrılır: masaüstünün kendi kodu (6693 sözcük) ile diskten
+gelen konuğun yükleme alanı.
+
+```text
+0x4000_0000  masa.flow çekirdeği (6693 sözcük)
+0x4000_2000  altprogram yükleme alanı  (--kod-adres 0x2000)
+```
+
+**Kök dizin araması `O(1)`'dir ama iki paketleme düzeni terstir.** Girdi
+satırında glif *i* `7*i` bitinden başlar (stdlib düzeni); disk kök dizininde
+**ilk glif en yüksek bitlerdedir**. `kos ` tam dört glif olduğu için argüman
+sözcük sınırına oturur: `GIRDI_PACK[1..4]` doğrudan dizin adının dört
+sözcüğüdür. `ad_sozcugu` bir sözcüğün dört glifini ters çevirir ve küçük
+harfleri büyütür (dizin adları `program_adi` gereği daima büyük harftir);
+karşılaştırma yine sözcük başına tek `==`'dir.
+
+**DMA ve W^X protokolü.** Kilit yalnızca aktarım süresince açılır:
+
+```
+@io[0xFE15] <~ 1                    -- KOD_YAZMA_IZNI
+  her sektör s: 0xFE10 <~ lba+s ; 0xFE11 <~ 0x40002000 + s*64 ; 0xFE12 <~ 1
+@io[0xFE15] <~ 0
+```
+
+Denetleyici aktarımı `DISK_KOMUT` yazmasının içinde bitirir, `DISK_DURUM`
+hiçbir zaman MEŞGUL okunmaz; bu yüzden bekleme döngüsü yoktur. Kilit
+kapalıyken kod bölgesine DMA `WriteToCode` tuzağıdır — donanım koruması
+yazılımın nezaketine bağlı değildir.
+
+Çağrı, derleyicinin `kod_cagir` gömülü akışıyla yapılır: kodun sonundaki
+`__kod_cagir_trambolin`'deki `CAGIR 0` komutunun 22-bit hedef alanı çalışma
+zamanında yamanır (kilit yine açılıp hemen kapanır). Altprogram `DON` ile
+masaüstüne döner.
+
+**Özet satırı** tam 20 glif ve sözcük hizalıdır; her dört gliflik sözcük ya düz
+metin ya da dört hanedir:
+
+```
+TAMAM D:0000  K:2074      dökülme yok
+BITTI D:0157  K:0001      dökülme var
+HATA: Bulunamadi
+```
+
+`D:` dökülen sözcük sayısı, `K:` bin komut cinsinden yürütülen iş.
+
+**Taban pencere invaryantı.** Trambolinden altprograma geçildiğinde donanım
+penceresinde duran her yuva konuğun yuvasından çalınır. Komut bu yüzden klavye
+işleyicisinin içinde değil, **ana döngüde** koşturulur (`ws[141]` bekleyen
+komutu tutar): klavye zinciri dört kademe derindir ve altprogram oradan
+çağrıldığında ölçülen derinlik 8'di — pencere tamamen doluydu ve `collatz_opt`
+7138 sözcük döküyordu. Ana döngüden çağrıldığında derinlik **3**'tür (`ws`,
+`kare` ve `programi_calistir`'ın tek argümanı); `komut_kos` yedi değişkeni ve
+beş argümanlı `hata_yaz` çağrısıyla pencereye sığmadığı için derleyici onu
+`@data` çerçevesine tahliye eder ve pencerede hiç yuva tutmaz.
+
+Sonuç ölçülebilir: `--taban-pencere 4` ile derlenmiş `collatz_opt` masaüstü
+altında **sıfır** dökülmeyle koşar; aynı disk üzerindeki, bütçe bildirmeden
+derlenmiş `selam` 157 sözcük döker. Fark bütçelemenin ta kendisidir ve
+`masa_kos_taban_penceresi_dort_yuvayi_asmaz` testi invaryantı doğrudan
+donanım penceresinin derinliğinden okur.
 
 ### Çizim hattı ve ölçülen maliyetler
 
@@ -1349,7 +1630,10 @@ satır başına 191 komuttu.
 yapar. Nedeni ölçüldü: beş parametre + iki yerel dokuz yuva eder ve akışı
 çerçeve tahliyesine sokar; o hâlde bir satır 272 komuta çıkıyordu.
 
-Masaüstü karesi bu düzenlemelerle 160 000 komuttan ~80 000'e indi.
+Masaüstü karesi bu düzenlemelerle 160 000 komuttan ~80 000'e indi; terminalin
+üç geçmiş satırı, ayracı ve istemi eklendikten sonra kare ~100 000 komuttur
+(300 karelik koşu 30 000 028 komut). Çağrı zinciri 17 yuva istiyor ama çerçeve
+tahliyesi sayesinde donanımsal dökülme sayacı koşu sonunda **0**'dır.
 
 ## Şartname belirsizliklerinde verilen kararlar
 
@@ -1898,6 +2182,123 @@ Masaüstü karesi bu düzenlemelerle 160 000 komuttan ~80 000'e indi.
 105. **Masaüstü de sonlu kare çiziyor.** `masa.flow` 300 kare sonra sonlanır;
      testler pencereden bağımsız olarak fare olaylarını enjekte edip çalışma
      alanını `@data`'dan okuyabiliyor (karar 99 ile aynı gerekçe).
+
+106. **Klavye kuyruğu sıfır glif kabul etmiyor.** `KLAVYE_KOD` boş kuyruk için
+     sıfır döndüğünden, kuyrukta duran bir sıfır "veri var ama değeri yok" gibi
+     okunurdu. `klavye_tus_bas` 7 bite maskeledikten sonra sıfırı düşürür.
+
+107. **Kuyruk taşınca yeni tuşlar düşer, eskiler korunur.** Bekleyen girdinin
+     bozulması kaybolmasından beterdir: kullanıcı yazdığını yarım görür.
+     Düşen tuş sayısı tanılama için sayılır (`Klavye::dusen`).
+
+108. **`GIRDI_DURUM` bit 1 okundukça temizleniyor.** Şartname bayrağı "mevcut"
+     sayıyordu ama yoktu. "Son yoklamadan beri değişti" anlamı seçildi: aynı
+     fare durumunu yeniden yazmak bayrağı kaldırmaz, okumak temizler.
+
+109. **Girdi aygıtları `src/cevre/girdi.rs`'e toplandı.** Fare `mod.rs`
+     içindeydi; klavye eklenince ikisi de "dışarıdan sürülen, programa salt
+     okunur aygıt" tanımına girdiği için tek modülde birleştiler.
+
+110. **Testler `src/grafik_testleri.rs` içinde kaldı.** Şartname
+     `tests/masa_testleri.rs` öneriyordu; masaüstü testleri `Cpu`'nun
+     çerçeve tamponuna ve çalışma alanına doğrudan bakıyor, bu da `crate::`
+     içi erişim istiyor. Ayrı bir entegrasyon hedefi için bu erişimlerin
+     tamamını yayımlamak gerekirdi.
+
+111. **İmleç yanıp sönme koşulu ters yazılmıştı.** Guard'ın `!koşul`
+     çalıştığını atlayıp `== 0` yazmıştım; imleç hiç görünmüyordu. Testler
+     yalnızca metni sınıyordu, kareyi metne dökünce görüldü. Artık
+     `masa_metin_imleci_odakta_yanip_soner` testi imlecin hem göründüğü hem
+     söndüğü kareleri sınıyor.
+
+112. **Şartnamedeki paketli komut sabitleri kullanılmadı.** Verilen
+     `0x32398679` gibi değerler ne düşük-önce ne yüksek-önce 7 bitlik
+     paketlemeyle uyuşuyordu (beşinin de eleme sonucu "eşleşmiyor"). Sabit
+     elle yazılmak yerine `("yard" as pack) as cell` ile derleyiciye
+     hesaplatıldı: böylece karşılaştırılan değer, `ciz_paket`'in ekrana bastığı
+     düzenle tanım gereği aynı kalıyor.
+
+113. **`as` dilin en gevşek işlecidir.** `ad != ("yard" as pack) as cell`
+     ifadesi `(ad != pack) as cell` diye ayrıştı ve "cell ile pack
+     birleştirilemez" hatası verdi. Çözüm dilde değil çağrı yerinde: sabit
+     `(("yard" as pack) as cell)` diye çift parantezlenir. Öncelik tablosu
+     `&`'in `==`'den gevşek olmasıyla birlikte README'nin dil bölümünde durur.
+
+114. **Pencere kaydı 16'dan 32 sözcüğe çıktı.** Terminalin üç geçmiş
+     satırı pencere başına 15 sözcük daha istiyordu. Adımı 2'nin kuvveti
+     tutmak `id * 32` çarpımını tek kaydırmaya indiriyor; ara değer için
+     yuva açmayan bir çarpım, pencere bütçesi 8 yuva olan bir mimaride
+     bedava değildir.
+
+115. **Konsol yankısı çıktıdan önce kaydırılıyor.** `konsol_komut_calistir`
+     önce kaydırıp girdiyi SATIR3'e kopyalar, komut çıktısını yazarken bir kez
+     daha kaydırır. Alternatif (yankıyı hiç basmamak) üç satırlık geçmişte bir
+     satır kazandırırdı ama kullanıcı hangi komutun hangi sonucu ürettiğini
+     göremezdi.
+
+116. **Tanınmayan komut sessiz kalmıyor.** `BILINMEYEN` yazmak bir satır
+     harcıyor; sessizlik ise "tuş kaydedilmedi mi, komut mu bilinmiyor"
+     sorusunu ayırt edilemez bırakıyordu.
+
+117. **Küçük harfler büyük harf glifine düşürüldü.** 4×6 hücrede iki ayrı
+     alfabe font tablosunu ikiye katlardı ve bu boyutta ayrı ayrı okunamazlardı.
+     Düşürme yalnızca çizimde olur: `+10` sözcüğünde `topl` küçük harfle
+     durur, dolayısıyla komut sabitleriyle karşılaştırma bozulmaz.
+
+118. **`komut_topla` satırı yazmadan önce sıfırlıyor.** `satir_glif_yaz`
+     yuvaya OR'lar; SATIR3'te duran komut yankısı (örn. `topl 3 4 xxxx`)
+     hane yuvasını kirletip sonucu bozabilirdi. Çözüm beş sözcüklük bir
+     `satir_temizle` — beş YAZ komutu, hatanın bedeline göre ücretsiz.
+
+119. **Enter yalnızca konsol kipinde komut çalıştırıyor.** Düz metin
+     kutusunda Enter'ın hiçbir anlamı yok, dolayısıyla yok sayılır.
+     `masa_ozel_tuslar_metne_girmez` testi bu yüzden pencere 0'a taşındı:
+     terminalde aynı tuş dizisi artık — doğru olarak — komut çalıştırıyor.
+
+120. **`kos` komutu ana döngüye ertelendi.** Şartname komutu klavye
+     işleyicisinden çağırmayı ima ediyordu; ölçüm bunu çürüttü. O zincir
+     (`main → klavyeyi_isle → pencere_tus_isle → konsol_komut_calistir →
+     komut_kos`) trambolin anında pencereyi tamamen doldurdu (derinlik 8) ve
+     `collatz_opt` 7138 sözcük döktü. `ws[141]` bekleyen komutu tutar, ana
+     döngü çalıştırır; derinlik 3'e indi ve dökülme sıfırlandı.
+
+121. **Sektör tamponu ayrı bir `alloc` değil.** Şartname
+     `alloc disk_tampon[64] in @data` diyordu. İkinci bir taban adresi çağrı
+     zinciri boyunca argüman olarak taşınırdı ve her akışta bir yuva daha
+     tutardı; tampon çalışma alanının kuyruğuna (`ws[208..271]`) alındı.
+
+122. **Girdi ve dizin paketlemesi ters; sözcük çevrilerek karşılaştırılıyor.**
+     Girdi satırında glif *i* `7*i` bitinden başlar, disk kök dizininde ilk
+     glif en yüksek bitlerdedir. Şartnamenin "dört sözcük doğrudan `==`"
+     iddiası bu yüzden olduğu gibi tutmuyordu. `ad_sozcugu` dört glifi sabit
+     maliyetle ters çevirir; arama hâlâ sözcük başına tek karşılaştırmadır.
+
+123. **Program adı karşılaştırmadan önce büyütülüyor.** Dizin adları
+     `program_adi` gereği daima büyük harftir, terminal ise zaten büyük harf
+     çiziyor: `kos selam` ile `kos SELAM` arasında görünür bir fark yokken
+     birinin çalışmaması yalnızca kafa karıştırırdı.
+
+124. **Şartnamenin `kos ` sabiti de kullanılmadı.** Verilen `0x103E_5F6B`,
+     şartnamenin kendi formülünün (`'k' | 'o'<<7 | 's'<<14 | ' '<<21`)
+     sonucuyla uyuşmuyor. Karar 112'deki gibi sabit derleyiciye
+     hesaplatıldı: `("kos " as pack) as cell`.
+
+125. **Özet satırı sabit alanlı ve sözcük hizalı.** Şartnamenin
+     `"TAMAM DOK:0 K:1008K"` biçimi değişken genişlikte ve sabit alanlı
+     hâlinde 20 glifi aşıyordu. Satır `TAMAM D:` + dört hane + `  K:` + dört
+     hane olarak kuruldu: her dört gliflik sözcük ya düz metin ya da dört
+     hanedir, dolayısıyla `satir_glif_yaz`'ın OR'ladığı yuvalar temiz kalır ve
+     test tam eşitlikle sınayabilir.
+
+126. **Yardım iki satıra yayıldı.** Altı komut 20 glife sığmıyordu. Yankı bir
+     satır daha yukarı kayar; üç satırlık geçmişte yardım metni yankıdan daha
+     değerlidir.
+
+127. **DMA bekleme döngüsü yazılmadı.** Şartname
+     `loop @io[0xFE13] == 1 => yield () [: end :]` öneriyordu. Denetleyici
+     aktarımı `DISK_KOMUT` yazmasının içinde bitirir, `DISK_DURUM` hiçbir
+     zaman MEŞGUL okunmaz; üstelik `.flow` içinde gövdesi `yield ()` olan bir
+     döngü beklemez, akıştan döner.
 
 ## Yığın penceresi
 

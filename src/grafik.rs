@@ -8,7 +8,7 @@
 //! Kare sınırları öykünücünün komut sayacından gelir; pencere yalnızca
 //! `VPU_FPS_LIMIT` ile istenen tempoyu uygular.
 
-use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 
 use crate::cevre::vpu::{renk_cevir_31den_rgb888, EKRAN_GENISLIK, EKRAN_YUKSEKLIK, KARE_SOZCUK};
 use crate::cevre::{FARE_SAG, FARE_SOL};
@@ -68,6 +68,7 @@ pub fn pencerede_kos(cpu: &mut Cpu, azami_adim: u64) -> Result<CalismaDurumu, Cp
         }
 
         fareyi_aktar(&pencere, cpu);
+        klavyeyi_aktar(&pencere, cpu);
         kareyi_cevir(cpu, &mut tampon);
         if let Err(e) = pencere.update_with_buffer(
             &tampon,
@@ -116,6 +117,74 @@ fn fareyi_aktar(pencere: &Window, cpu: &mut Cpu) {
         dugmeler |= FARE_SAG;
     }
     cpu.fare_ayarla(x, y, dugmeler);
+}
+
+/// Basılan tuşları klavyenin donanım kuyruğuna iter.
+///
+/// `KeyRepeat::Yes` ile okunur: basılı tutulan tuş yinelenir, metin girişinde
+/// beklenen davranış budur. Eşlenmeyen tuşlar sessizce yok sayılır.
+fn klavyeyi_aktar(pencere: &Window, cpu: &mut Cpu) {
+    let buyuk = pencere.is_key_down(Key::LeftShift) || pencere.is_key_down(Key::RightShift);
+    for tus in pencere.get_keys_pressed(KeyRepeat::Yes) {
+        if let Some(glif) = glife_cevir(tus, buyuk) {
+            cpu.klavye_tus_bas(glif);
+        }
+    }
+}
+
+/// `minifb` tuşunu 7-bit ASCII glife çevirir.
+fn glife_cevir(tus: Key, buyuk: bool) -> Option<u32> {
+    let harf = |taban: u8| {
+        Some(if buyuk {
+            taban as u32
+        } else {
+            (taban + 32) as u32
+        })
+    };
+    match tus {
+        Key::A => harf(b'A'),
+        Key::B => harf(b'B'),
+        Key::C => harf(b'C'),
+        Key::D => harf(b'D'),
+        Key::E => harf(b'E'),
+        Key::F => harf(b'F'),
+        Key::G => harf(b'G'),
+        Key::H => harf(b'H'),
+        Key::I => harf(b'I'),
+        Key::J => harf(b'J'),
+        Key::K => harf(b'K'),
+        Key::L => harf(b'L'),
+        Key::M => harf(b'M'),
+        Key::N => harf(b'N'),
+        Key::O => harf(b'O'),
+        Key::P => harf(b'P'),
+        Key::Q => harf(b'Q'),
+        Key::R => harf(b'R'),
+        Key::S => harf(b'S'),
+        Key::T => harf(b'T'),
+        Key::U => harf(b'U'),
+        Key::V => harf(b'V'),
+        Key::W => harf(b'W'),
+        Key::X => harf(b'X'),
+        Key::Y => harf(b'Y'),
+        Key::Z => harf(b'Z'),
+        Key::Key0 => Some(b'0' as u32),
+        Key::Key1 => Some(b'1' as u32),
+        Key::Key2 => Some(b'2' as u32),
+        Key::Key3 => Some(b'3' as u32),
+        Key::Key4 => Some(b'4' as u32),
+        Key::Key5 => Some(b'5' as u32),
+        Key::Key6 => Some(b'6' as u32),
+        Key::Key7 => Some(b'7' as u32),
+        Key::Key8 => Some(b'8' as u32),
+        Key::Key9 => Some(b'9' as u32),
+        Key::Space => Some(32),
+        Key::Backspace => Some(8),
+        Key::Enter => Some(10),
+        Key::Minus => Some(b'-' as u32),
+        Key::Period => Some(b'.' as u32),
+        _ => None,
+    }
 }
 
 /// `VPU_FPS_LIMIT` değerini pencereye uygular.

@@ -25,6 +25,7 @@
 //! | `0xFE13` | `DISK_DURUM` | 0 boşta, 1 meşgul, 2 hata | etkisiz |
 //! | `0xFE14` | `DISK_KAPASITE` | disk sektör sayısı (disk yoksa 0) | etkisiz |
 //! | `0xFE15` | `KOD_YAZMA_IZNI` | izin bayrağı | 0 dışında bir değer kod bölgesine yazmayı açar |
+//! | `0xFE16` | `ONYUKLEME_HATASI` | daima 0 | önyükleme ROM'unun ölümcül hata bildirimi (1 disk yok, 2 önyüklenemez) |
 //! | `0xFE30` | `VPU_KONTROL` | denetim bitleri | bit 0 etkin, bit 1 IRQ2, bit 2 takas strobe |
 //! | `0xFE31` | `VPU_DURUM` | bit 0 V-Blank, bit 1 dolgu meşgul | etkisiz |
 //! | `0xFE32` | `VPU_FB_TABAN` | taranan tamponun adresi | tamponu doğrudan seçer |
@@ -38,10 +39,14 @@
 //! | `0xFE40` | `FARE_X` | imlecin yatay konumu | etkisiz |
 //! | `0xFE41` | `FARE_Y` | imlecin dikey konumu | etkisiz |
 //! | `0xFE42` | `FARE_DURUM` | bit 0 sol, bit 1 sağ düğme | etkisiz |
+//! | `0xFE43` | `KLAVYE_KOD` | kuyruktaki en eski glif (okuma onu düşürür) | etkisiz |
+//! | `0xFE44` | `GIRDI_DURUM` | bit 0 klavye hazır, bit 1 fare değişti | etkisiz |
 //!
 //! Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları
 //! etkisizdir.
 
+pub mod girdi;
+pub mod onyukleyici;
 pub mod vpu;
 
 use std::collections::VecDeque;
@@ -105,6 +110,19 @@ pub const MMIO_DISK_KAPASITE: u32 = 0x0000_FE14;
 /// Sıfırdan farklı bir değer kod bölgesine yazmayı açar.
 pub const MMIO_KOD_YAZMA_IZNI: u32 = 0x0000_FE15;
 
+/// Önyükleme ROM'unun ölümcül hata kapısı.
+///
+/// Maske ROM'u dallanamayacağı bir duruma düştüğünde (disk yok, disk
+/// önyüklenemez) buraya bir kod yazar ve işlemci ilgili tuzağı üretir. Kendi
+/// başına bir "hata çıkışı" komutu eklemek yerine MMIO seçildi: ROM sıradan
+/// kod olarak kalır, tuzağın adı ve mesajı ise donanım tarafında durur.
+pub const MMIO_ONYUKLEME_HATASI: u32 = 0x0000_FE16;
+
+/// `ONYUKLEME_HATASI`: hiçbir disk bağlı değil.
+pub const ONYUKLEME_DISK_YOK: u32 = 1;
+/// `ONYUKLEME_HATASI`: disk var ama kök dizinde önyükleme kaydı yok.
+pub const ONYUKLEME_ONYUKLENEMEZ: u32 = 2;
+
 // --- Sanal grafik donanımı ---------------------------------------------------
 
 /// VPU denetim bitleri (etkin / IRQ2 / takas strobe).
@@ -136,26 +154,18 @@ pub const MMIO_FARE_X: u32 = 0x0000_FE40;
 pub const MMIO_FARE_Y: u32 = 0x0000_FE41;
 /// Düğme maskesi: bit 0 sol, bit 1 sağ.
 pub const MMIO_FARE_DURUM: u32 = 0x0000_FE42;
-
-/// `FARE_DURUM` bit 0: sol düğme basılı.
-pub const FARE_SOL: u32 = 1 << 0;
-/// `FARE_DURUM` bit 1: sağ düğme basılı.
-pub const FARE_SAG: u32 = 1 << 1;
-
-/// İşaretleme aygıtının durumu.
+/// Klavye kuyruğundaki en eski glif; **okumak onu kuyruktan düşürür**.
+pub const MMIO_KLAVYE_KOD: u32 = 0x0000_FE43;
+/// Girdi durum bitleri: bit 0 klavye hazır, bit 1 fare değişti.
 ///
-/// Yazmaçlar programa **salt okunurdur**: konum ve düğmeler dışarıdan gelir.
-/// Pencereli kipte `crate::grafik` her karede günceller; testler
-/// [`crate::cpu::Cpu::fare_ayarla`] ile doğrudan sürer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Fare {
-    /// Yatay konum.
-    pub x: u32,
-    /// Dikey konum.
-    pub y: u32,
-    /// Basılı düğmelerin maskesi.
-    pub dugmeler: u32,
-}
+/// Fare bayrağı okundukça temizlenir; "son yoklamadan beri değişti" anlamı
+/// taşır.
+pub const MMIO_GIRDI_DURUM: u32 = 0x0000_FE44;
+
+pub use girdi::{
+    Fare, Klavye, FARE_SAG, FARE_SOL, GIRDI_FARE_DEGISTI, GIRDI_KLAVYE_HAZIR,
+    KLAVYE_KUYRUK_BOYU,
+};
 
 /// `DISK_KOMUT`: sektörü diskten RAM'e oku.
 pub const DISK_KOMUT_OKU: u32 = 1;
@@ -179,7 +189,14 @@ pub const SEKTOR_BAYT: usize = SEKTOR_BOYU * 4;
 // --- Kök dizin (sektör 0) ----------------------------------------------------
 
 /// Bir dizin girdisinin sözcük sayısı.
-pub const DIZIN_GIRDI_BOYU: usize = 8;
+///
+/// Kayıt 8 sözcükten 16'ya çıktı: özerk açılışta işletim sisteminin **veri**
+/// görüntüsünü de diskten getirmek gerekiyor (kod bölgesi yüklenmiş olsa bile
+/// arena ve çerçeve işaretçileri sıfır kalırsa program ilk `alloc`'ta çöker),
+/// 8 sözcüklük kayıtta ise boş alan yoktu. Karşılığında kök dizin 8 değil 4
+/// program taşır — maske ROM'unun baktığı `@data[0x1007]` yeri değişmez,
+/// çünkü kayıt 0 her iki düzende de tamponun başındadır.
+pub const DIZIN_GIRDI_BOYU: usize = 16;
 /// Sektör 0'a sığan dizin girdisi sayısı.
 pub const DIZIN_GIRDI_SAYISI: usize = SEKTOR_BOYU / DIZIN_GIRDI_BOYU;
 /// Girdi içinde ad alanının başlangıcı (`+0..+3`).
@@ -197,11 +214,38 @@ pub const DIZIN_BASLANGIC: usize = 4;
 pub const DIZIN_SEKTOR_SAYISI: usize = 5;
 /// `+6` — giriş noktasının yükleme tabanına göre ofseti.
 pub const DIZIN_GIRIS_OFSETI: usize = 6;
-/// `+7` — programın yükleneceği kod bölgesi ofseti.
+/// `+7` — bayraklar (alt 8 bit) ve yükleme ofseti (bit 8 ve üstü).
 ///
-/// Şartnamede rezerve olan sözcüktür; yükleyicinin hedef adresi tahmin etmek
-/// yerine okuyabilmesi için tanımlanmıştır.
-pub const DIZIN_YUKLEME_OFSETI: usize = 7;
+/// Kayıt 8 sözcüktür ve yedisi doludur; hem yükleyicinin ihtiyaç duyduğu
+/// yükleme ofseti hem de önyükleme bayrakları aynı sözcükte durur. Bölüşüm
+/// bayrakları **alt** bitlere koyar, çünkü maske ROM'u önyükleme bitini
+/// `@data[0x1007] & 0x01` diye sınar; ofset 22 bitlik kod ofsetidir ve
+/// 8 bit kaydırılınca 30 bite sığar.
+pub const DIZIN_BAYRAKLAR: usize = 7;
+/// `+7` içindeki bayrak alanının maskesi.
+pub const DIZIN_BAYRAK_MASKESI: u32 = 0xFF;
+/// `+7` içindeki yükleme ofsetinin kaydırma miktarı.
+pub const DIZIN_YUKLEME_KAYDIRMA: u32 = 8;
+/// `+8` — veri görüntüsünün yükleneceği ilk `@data` adresi.
+pub const DIZIN_VERI_TABANI: usize = 8;
+/// `+9` — veri görüntüsünün başladığı sektör (LBA).
+pub const DIZIN_VERI_BASLANGIC: usize = 9;
+/// `+10` — veri görüntüsünün sektör sayısı; 0 ise veri taşınmıyordur.
+pub const DIZIN_VERI_SEKTOR_SAYISI: usize = 10;
+
+/// Bayrak biti 0: sistem açılışta bu kaydı yükler.
+pub const BAYRAK_OTOMATIK_BOOT: u32 = 0x01;
+/// Bayrak biti 1: kayıt kabuktan silinemez/yazılamaz.
+///
+/// Tanımlıdır ama henüz uygulayıcısı yoktur: dizin girdisi silen ya da
+/// üzerine yazan bir komut mevcut değil. Bitin yeri şimdiden ayrıldı ki
+/// böyle bir komut eklendiğinde imaj biçimi değişmesin.
+pub const BAYRAK_SISTEM_KORUMALI: u32 = 0x02;
+
+/// `+7` sözcüğünü bayrak ve yükleme ofsetinden kurar.
+pub fn dizin_bayrak_sozcugu(bayraklar: u32, yukleme_ofseti: u32) -> u32 {
+    (bayraklar & DIZIN_BAYRAK_MASKESI) | (yukleme_ofseti << DIZIN_YUKLEME_KAYDIRMA)
+}
 
 /// Adı dizin girdisinin 4 sözcüklük alanına paketler (7-bit ASCII, sola dayalı).
 pub fn ad_paketle(ad: &str) -> [u32; DIZIN_AD_SOZCUK] {
