@@ -4,7 +4,7 @@
 ön alımlı çok görevli bir işletim sistemine.**
 
 Bu belge projenin bugünkü hâlini ve oraya nasıl gelindiğini özetler. Ayrıntılı
-gerekçeler — 181 karar kaydının tam metni — [README.md](README.md) içindedir;
+gerekçeler — 196 karar kaydının tam metni — [README.md](README.md) içindedir;
 bu rapor onları gruplayıp aralarındaki bağı kurar. v1.0 raporu
 ([RAPOR.md](RAPOR.md)) ilk 90 kararın anlık görüntüsüdür ve tarihsel kayıt
 olarak duruyor.
@@ -15,18 +15,18 @@ olarak duruyor.
 
 | Ölçüt | Değer |
 | --- | ---: |
-| Karar kaydı (ADR) | 181 |
+| Karar kaydı (ADR) | 196 |
 | Rust kaynağı | 22 064 satır (39 dosya) |
-| `.flow` kaynağı | 3 608 satır |
+| `.flow` kaynağı | 3 917 satır |
 | `.ceky` montaj örnekleri | 508 satır |
-| Verilog (RTL + testbench) | 1 619 satır |
-| Test | 488 birim/entegrasyon + 1 doküman testi |
-| Bağımlılıksız çekirdek | `--no-default-features`: 468 test, sıfır bağımlılık |
+| Verilog (RTL + testbench) | 2 424 satır |
+| Test | 491 birim/entegrasyon + 1 doküman testi |
+| Bağımlılıksız çekirdek | `--no-default-features`: 471 test, sıfır bağımlılık |
 | Komut kümesi | 32 opcode |
 | MMIO yazmacı | 47 |
-| Masaüstü çekirdeği | 11 960 sözcük |
+| Masaüstü çekirdeği | 12 541 sözcük |
 | Maske ROM (IPL) | 76 sözcük |
-| Bağlam geçişi | 208 komut |
+| Bağlam geçişi | 369 komut (bekleyen görev yokken) |
 
 Makine `ceky baslat sistem.img` ile **ana bilgisayarın belleğe hiçbir
 müdahalesi olmadan** açılıyor: maske ROM diski okuyor, işletim sistemini DMA
@@ -267,10 +267,29 @@ verilen yeni vektör (5) bunu "görev bitti" olarak ele alıyor. Alternatif,
 yığına bir çıkış tıkacının adresini koymaktı — ama o adres de dilde ifade
 edilemiyordu.
 
-Ölçüm: bağlam geçişi 208 komut, masaüstünün kullandığı 20000 komutluk dilimde
-~%1 ek yük. Taban periyot bir kilitlenmeyle bulundu — 50 komutluk dilimde IRQ0
+Ölçüm: bağlam geçişi 369 komut, masaüstünün kullandığı 20000 komutluk dilimde
+~%2 ek yük. Taban periyot bir kilitlenmeyle bulundu — 50 komutluk dilimde IRQ0
 çizelgeleyicinin içinde yeniden kalkıyor ve hiçbir görev tek komut bile
 yürütemiyor.
+
+Görev durumu sonradan ikiliden yediye çıktı (`BOS`, `HAZIR`, `KOSUYOR`,
+`BLOKLU_DISK`, `BLOKLU_AG`, `UYKU`, `ZOMBI`). Sebep ölçülebilir bir israftı:
+aygıt bekleyen bir görev 20 000 komutluk dilimini yoklama döngüsünde
+harcıyordu. Çizelgeleyici artık yalnızca `HAZIR` görevleri sıraya alıyor,
+uyandırma taraması bekleyen yokken hiç koşmuyor ve `gorev_birak` kalan dilimi
+zamanlayıcı sayacını 1'e çekerek bırakıyor — ayrı bir "çizelgele" komutu
+eklenmedi. Kazanç `ornekler/uyuyan_gorev.flow` ile ölçülüyor: aynı duvar saati
+boyunca canlı iki görevden uykucu olan, yoğun olanın %8'i kadar komut
+yürütüyor.
+
+Aynı çekirdek **RTL'de de koşuyor.** `donanim/cekirdek.v`'ye kesme birimi
+eklendi ve `coklu_gorev` programı Verilog'da altın modelle bit-tam aynı
+sonucu veriyor: 171 478 komut, 141 bayt, paylaşılan günlükteki yarış deliğine
+kadar. İki tasarım kararı öykünücüden ayrıldı ve ikisi de RTL'in fiziksel
+kısıtından geliyor — zamanlayıcı çevrim değil **komut** sayıyor (çevrim sayısı
+iki gerçeklemede farklı, dolayısıyla eşdeğerliği imkânsız kılardı) ve dökülme
+ile dönüş yığını kopyalanmak yerine bir taban göstergesiyle **taşınıyor**
+(256 + 3 584 sözcük için gölge yazmaç yok).
 
 Beklenmedik kazanç: konuk artık trambolinden değil `KDON` ile giriyor ve
 tahliye edilmiş pencerede uyanıyor. Şartnamenin "tabanda en fazla 4 yuva"
@@ -343,11 +362,20 @@ testleri pencere açmaz.
 - **Ekran kilidi zorlayıcı değil.** İşlemcide kullanıcı/denetçi ayrımı yok; bir
   konuğun VPU yazmaçlarına yazması engellenemez. Sözleşme kural olarak yazıldı:
   ekranı çizen tek süreç PID 0'dır, başkası mesaj kuyruğuna bırakır.
-- **Çizelgeleme sabit dilimli round-robin.** Öncelik, uyku/uyanma ve
-  engelleyen G/Ç yok; bir görev diskten okurken zamanını harcamaya devam eder.
-- **RTL ön alımı desteklemiyor.** `donanim/cekirdek.v` kesme birimini hiç
-  içermiyor; zamanlayıcı bloğu ve tahliye de yok. Öykünücü/RTL eşdeğerliği yine
-  birebir geçiyor çünkü sınanan programlar kesme kullanmıyor.
+- **Çizelgelemede öncelik yok.** Sabit dilimli round-robin; uyku, bloklama ve
+  gönüllü çekilme var ama tüm hazır görevler eşit sırada.
+- **Bloklama öykünücüde gecikme kazandırmıyor.** Disk ve WNIC aktarımları
+  atomiktir; bekleyen görev bir sonraki taramada zaten hazır bulunur. Ölçülebilir
+  kazanç `UYKU` durumundadır.
+- **`IRQ4` yordamı bağlam değiştirmiyor.** Görevi `HAZIR` yapar; seçim bir
+  sonraki `IRQ0`'a kalır. Doğrudan sıçrama, hat başına bir tahliye maskesi
+  ister.
+- **RTL'de iç içe kesme yok.** Kesme çerçevesi tek derinliktir; `SISTEM`
+  yordamı içinden `SISTEM` çağırmak tuzak üretir. Öykünücü 32 çerçeve yığar.
+- **RTL'de `BAGLAM_YUKLE`'den sonra `BAGLAM_KAYDET` tanımsız.** Yükleme
+  yığınları `KDON`'a kadar taşımıyor; çizelgeleyici zaten önce kaydediyor.
+- **RTL'de disk, VPU ve ağ yok.** Kesme birimi geldi ama çevre birimlerinin
+  çoğu hâlâ yalnızca öykünücüde.
 - **Mikro-Flow bir alt kümedir:** `cell`/`yield`, dört işlem, tek harfli
   değişkenler, parantez yok. İlk `yield` programı bitirir.
 - **Özyineleme `--taban-pencere` altında reddedilir:** sıfır dökülme sözü
@@ -360,7 +388,7 @@ testleri pencere açmaz.
 ## 7. Kapanış
 
 Projenin karakteri tek bir cümlede toplanabilir: **donanımın söylediği,
-şartnamenin söylediğinden önce gelir.** 181 kararın en az yirmisi, bir
+şartnamenin söylediğinden önce gelir.** 196 kararın en az yirmisi, bir
 belgenin iddia ettiği şeyin ölçüldüğünde tutmadığını gösterip yerine ölçülebilir
 bir alternatif koyuyor. Sıfır dökülme sözü de, W^X garantisi de, özerk açılışın
 "ana bilgisayar hiç dokunmadı" iddiası da bu yüzden test edilebilir birer olgu

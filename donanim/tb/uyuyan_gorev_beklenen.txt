@@ -1,0 +1,9 @@
+durum   : Durdu(400087)
+komut   : 399883
+dokulme : 498
+dolma   : 498
+uart    : 29 bayt
+---
+yog:177316
+uyk:13853
+bag:206

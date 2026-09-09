@@ -14,6 +14,21 @@
 //
 // Taban gostergesi CAGIR/DON ile DEGIL, PUSH/POP ile bir adim kayar: bu
 // mimaride donus adresi ayri bir yigina gider, pencereye dokunulmaz.
+//
+// TAM TAHLIYE VE DOKULME TABANI (on alimli cizelgeleme)
+//
+// IRQ0'a dallanirken donanim pencereyi bosaltir ki cizelgeleyici derinlik
+// 0'da uyansin. Oykunucu bunu kesilen gorevin dokulmus sozcuklerini bir
+// cerceveye **kopyalayarak** yapar; RTL kopyalamaz, tasinir:
+//
+//   tahliye:  dokulme_taban <= dokulme_taban + dokulme_sayisi
+//             dokulme_sayisi <= 0,  derinlik <= 0,  tos <= 0
+//
+// Kesme yordaminin dokulmeleri boylece kesilen gorevin sozcuklerinin
+// **ustune** yazilir yerine **ardina** yazilir; hicbir sey kopyalanmaz ve
+// `KDON` yalnizca iki sayaci geri koyar. Gorunur fark tek noktadadir: kesme
+// yordami calisirken dokulme alaninin kapasitesi, kesilen gorevin isgal
+// ettigi kadar azdir. Fiziksel gercege oykunucudan daha yakin.
 
 `default_nettype none
 
@@ -39,6 +54,19 @@ module pencere #(
     input  wire [30:0] islem_veri,
     output reg         bitti,          // istek tamamlandi (bir cevrim)
     output wire        mesgul,
+
+    // --- Baglam arayuzu (kesme birimi) ------------------------------------
+    // Ikisi de bir cevrimlik darbedir ve yalnizca modul bostayken verilir;
+    // cekirdek bunu kesme gonderimi / KDON durumlarinda garanti eder.
+    input  wire        tahliye_en,     // pencereyi bosalt, dokulme tabanini kaydir
+    input  wire        yukle_en,       // pencereyi cerceveden kur
+    input  wire [2:0]  yukle_tos,
+    input  wire [3:0]  yukle_drn,
+    input  wire [247:0] yukle_yuva,    // 8 x 31 bit, ham yuva dizisi
+    input  wire [14:0] yukle_dok_taban,
+    input  wire [14:0] yukle_dok_n,
+    output wire [247:0] yuva_duz,      // ham yuva dizisi (BAGLAM_KAYDET icin)
+    output reg  [14:0] dokulme_tabani,
 
     // --- Dokulme/dolma bellek portu ---------------------------------------
     output reg         m_istek,
@@ -74,6 +102,14 @@ module pencere #(
 
     integer i;
 
+    // Ham yuva dizisi tek bir vektore serilir: Verilog-2001'de dizi portu yok.
+    genvar g;
+    generate
+        for (g = 0; g < 8; g = g + 1) begin : yuva_seri
+            assign yuva_duz[31*g +: 31] = yuva[g];
+        end
+    endgenerate
+
     // --- Mantiksal -> fiziksel adres cevirisi (kombinasyonel) -------------
     // mod 8 uc bitte bedavadir: toplayicinin tasmasi zaten atilir.
     wire [2:0] slot_a = tos + oku_a;
@@ -87,6 +123,9 @@ module pencere #(
     assign derinlik = drn;
     assign taban    = tos;
     assign mesgul   = (durum != D_BOSTA);
+
+    // Dokulme alanindaki mutlak konum: taban + o baglama ait sayac.
+    wire [14:0] dok_ofset = dokulme_tabani + dokulme_sayisi;
 
     // En eski eleman: derinlik 8 iken slot(7).
     wire [2:0] en_eski_slot = tos + 3'd7;
@@ -107,9 +146,27 @@ module pencere #(
             sayac_dokulme  <= 31'd0;
             sayac_dolma    <= 31'd0;
             dokulme_sayisi <= 15'd0;
+            dokulme_tabani <= 15'd0;
             tuzak_bosalma  <= 1'b0;
             tuzak_tasma    <= 1'b0;
             for (i = 0; i < 8; i = i + 1) yuva[i] <= 31'd0;
+        end else if (tahliye_en) begin
+            // Kesme gonderimi: pencere bosalir, dokulmus sozcukler yerinde
+            // kalir ve taban onlarin ustune kayar.
+            tos            <= 3'd0;
+            drn            <= 4'd0;
+            dokulme_tabani <= dokulme_tabani + dokulme_sayisi;
+            dokulme_sayisi <= 15'd0;
+            bitti          <= 1'b0;
+            for (i = 0; i < 8; i = i + 1) yuva[i] <= 31'd0;
+        end else if (yukle_en) begin
+            // KDON: cerceve makineye geri konur.
+            tos            <= yukle_tos;
+            drn            <= yukle_drn;
+            dokulme_tabani <= yukle_dok_taban;
+            dokulme_sayisi <= yukle_dok_n;
+            bitti          <= 1'b0;
+            for (i = 0; i < 8; i = i + 1) yuva[i] <= yukle_yuva[31*i +: 31];
         end else begin
             bitti         <= 1'b0;
             tuzak_bosalma <= 1'b0;
@@ -127,13 +184,13 @@ module pencere #(
                 ISLEM_PUSH: begin
                     if (drn == 4'd8) begin
                         // Pencere dolu: en eskiyi RAM'e tasi, sonra it.
-                        if (dokulme_sayisi >= DOKULME_KAPASITESI) begin
+                        if (dok_ofset >= DOKULME_KAPASITESI) begin
                             tuzak_tasma <= 1'b1;
                             bitti       <= 1'b1;
                         end else begin
                             m_istek       <= 1'b1;
                             m_yaz         <= 1'b1;
-                            m_adres       <= DOKULME_TABANI + {16'd0, dokulme_sayisi};
+                            m_adres       <= DOKULME_TABANI + {16'd0, dok_ofset};
                             m_yaz_veri    <= yuva[en_eski_slot];
                             bekleyen_veri <= islem_veri;
                             durum         <= D_DOK;
@@ -157,7 +214,7 @@ module pencere #(
                         if (dokulme_sayisi != 15'd0) begin
                             m_istek <= 1'b1;
                             m_yaz   <= 1'b0;
-                            m_adres <= DOKULME_TABANI + {16'd0, dokulme_sayisi} - 31'd1;
+                            m_adres <= DOKULME_TABANI + {16'd0, dok_ofset} - 31'd1;
                             durum   <= D_DOLDUR;
                         end else begin
                             bitti <= 1'b1;

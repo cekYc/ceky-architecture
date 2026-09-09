@@ -164,6 +164,17 @@ fn program_goruntulerini_uret() {
         ("divmod", &["ornekler/divmod.flow"]),
         ("dokulme", &["donanim/tb/dokulme.flow"]),
         ("demo", &["kutuphane/stdlib.flow", "ornekler/demo_stdlib.flow"]),
+        // On alimli cizelgeleme: RTL'in kesme birimini sinar. Program
+        // zamanlayici kesmesi, tam tahliye, BAGLAM_KAYDET/YUKLE, KDON ve
+        // vektor 5 (gorev bitisi) yollarinin hepsinden gecer.
+        ("coklu_gorev", &["ornekler/coklu_gorev.flow"]),
+        // Kesme cerceve penceresi (0xFE0E/0xFE0F) ve tahliye biti kapali
+        // gonderim: cizelgeleyicinin ugramadigi iki yol.
+        ("kesme", &["donanim/tb/kesme.flow"]),
+        // Gonullu askiya alma: uyku, uyandirma taramasi ve bekleyen gorevin
+        // atlanmasi. RTL'de WNIC yok, DISK_DURUM 0 doner -- oykunucudeki bos
+        // aygit davranisiyla ayni.
+        ("uyuyan_gorev", &["ornekler/uyuyan_gorev.flow"]),
     ];
     for (ad, yollar) in programlar {
         program_uret(ad, yollar);

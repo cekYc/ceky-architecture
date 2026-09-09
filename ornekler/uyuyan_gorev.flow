@@ -1,0 +1,79 @@
+-- uyuyan_gorev.flow -- gonullu askiya alma zaman dilimi harciyor mu?
+--
+-- Iki gorev ayni sayida tur atar ama farkli davranir:
+--
+--   PID 1 (yogun)  hep hesaplar; her turda 500 yineleme
+--   PID 2 (uykucu) az hesaplar, sonra `gorev_uyut` ile askiya alinir
+--
+-- Ikisi de canlidir ve round-robin ikisini de siraya alir. Uyku olmasaydi
+-- cizelgeleyici uykucuya da yogun kadar zaman dilimi verir, o da dilimini
+-- bos bir yoklama dongusunde harcardi. Program bunun olmadigini gosterir:
+-- basilan iki sayi, gorevlerin gercekten yurutttugu komut sayilaridir
+-- (cizelgeleyici her baglam gecisinde donanim sayacinin artisini kesilen
+-- gorevin blogunda biriktirir).
+--
+-- Beklenen: `uyk` degeri `yog`un onda birinden kucuk.
+--
+-- BELLEK
+--   0x2400 gorev 1'in cerceve yigini   0x2800 arenasi
+--   0x2C00 gorev 2'nin cerceve yigini  0x2E00 arenasi
+
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+-- Hic birakmayan gorev: dilimini sonuna kadar kullanir.
+flow yogun() =>
+    0 ~> cell n
+    loop n < 20 =>
+        0 ~> cell i
+        loop i < 500 =>
+            i + 1 ~> i
+        [: end :]
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+-- Az is yapip uyuyan gorev: kalan dilimi cizelgeleyiciye birakir.
+--
+-- `gorev_uyut` zamanlayici sayacini 1'e ceker, yani bir sonraki komutta IRQ0
+-- kalkar ve sira devredilir. Gorev UYKU durumundadir; cizelgeleyici onu
+-- 6000 komut boyunca hic secmez.
+flow uykucu() =>
+    0 ~> cell n
+    loop n < 20 =>
+        0 ~> cell i
+        loop i < 20 =>
+            i + 1 ~> i
+        [: end :]
+        gorev_uyut(6000)
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+entry main =>
+    alloc tablo[360] in @data
+
+    gorev_baslat(tablo, 3)
+    gorev_kur(1, akis_adresi(yogun), 0x2400, 0x2800)
+    gorev_kur(2, akis_adresi(uykucu), 0x2C00, 0x2E00)
+    gorev_on_alim_ac(2000)
+
+    loop (gorev_durumu(1) != 6) | (gorev_durumu(2) != 6) =>
+        0 ~> cell bos
+    [: end :]
+    gorev_on_alim_kapat()
+
+    print_pack("yog:" as pack)
+    gorev_komut_sayisi(1) ~> (cell a)
+    print_int(a)
+    print_nl()
+    print_pack("uyk:" as pack)
+    gorev_komut_sayisi(2) ~> (cell b)
+    print_int(b)
+    print_nl()
+    print_pack("bag:" as pack)
+    gorev_gecis_sayisi() ~> (cell g)
+    print_int(g)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]

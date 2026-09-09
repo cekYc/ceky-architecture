@@ -44,6 +44,11 @@ module ceky31 #(
     wire [30:0] cikis_kodu;
     wire        sayac_komut_sifirla;
 
+    // --- Kesme birimi -------------------------------------------------------
+    wire        irq0_istek, irq0_onay, tam_tahliye_izni;
+    wire        baglam_kaydet, baglam_yukle, komut_bitti;
+    wire [30:0] baglam_tcb, kesme_sk_disari, kesme_bayrak_disari;
+
     // SAYAC_KOMUT bir kronometredir: yazmak tabani simdiki komut sayisina kurar.
     reg [30:0] sayac_tabani;
     always @(posedge clk) begin
@@ -62,6 +67,12 @@ module ceky31 #(
         .b_adres(b_adres), .b_yaz_veri(b_yaz_veri),
         .b_oku_veri(b_oku_veri), .b_hazir(b_hazir_kapili), .b_hata(b_hata),
         .dur_istegi(cikis_istek),
+        .irq0_istek(irq0_istek), .tam_tahliye_izni(tam_tahliye_izni),
+        .baglam_kaydet_istek(baglam_kaydet), .baglam_yukle_istek(baglam_yukle),
+        .baglam_tcb(baglam_tcb), .irq0_onay(irq0_onay),
+        .komut_bitti(komut_bitti), .kesme_sayaci(),
+        .kesme_sk_disari(kesme_sk_disari),
+        .kesme_bayrak_disari(kesme_bayrak_disari),
         .calisiyor(calisiyor), .sk(sk), .dongu(dongu),
         .sayac_dokulme(sayac_dokulme), .sayac_dolma(sayac_dolma),
         .derinlik(derinlik), .tuzak_kod(tuzak_kod), .tuzak(tuzak)
@@ -78,7 +89,12 @@ module ceky31 #(
         .cikis_istek(cikis_istek), .cikis_kodu(cikis_kodu),
         .sayac_komut(sayac_komut),
         .sayac_dokulme(sayac_dokulme), .sayac_dolma(sayac_dolma),
-        .sayac_komut_sifirla(sayac_komut_sifirla)
+        .sayac_komut_sifirla(sayac_komut_sifirla),
+        .komut_bitti(komut_bitti), .irq0_onay(irq0_onay),
+        .irq0_istek(irq0_istek), .tam_tahliye_izni(tam_tahliye_izni),
+        .baglam_kaydet(baglam_kaydet), .baglam_yukle(baglam_yukle),
+        .baglam_tcb(baglam_tcb),
+        .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari)
     );
 
     uart_tx #(.BOLEN(SAAT_HZ / BAUD)) u_uart (

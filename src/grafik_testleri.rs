@@ -1178,12 +1178,14 @@ fn masa_kos_konuk_kosarken_masaustu_kare_cizmeye_devam_eder() {
         cpu.adimi_calistir().expect("tuzaksiz yurumeli");
         // Cekirdegin baglam gecisi sayaci (gorev.flow: cek[3]).
         azami_gecis = azami_gecis.max(cpu.ram_oku(0x203).unwrap_or(0));
+        // Durum kodlari: 1 HAZIR (gorev dogdu), 6 ZOMBI (gorev bitti).
+        // Bkz. kutuphane/gorev.flow durum tablosu.
         let durum = gorev_alani(&cpu, 1, 112);
         let kare = cpu.bellek_oku(MMIO_VPU_KARE_SAYAC).unwrap_or(0);
         if durum == 1 && baslangic_kare.is_none() {
             baslangic_kare = Some(kare);
         }
-        if durum == 2 && baslangic_kare.is_some() && bitis_kare.is_none() {
+        if durum == 6 && baslangic_kare.is_some() && bitis_kare.is_none() {
             bitis_kare = Some(kare);
             break;
         }

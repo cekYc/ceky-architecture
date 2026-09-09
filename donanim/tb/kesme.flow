@@ -1,0 +1,82 @@
+-- kesme.flow -- kesme biriminin dogrudan sinandigi kucuk program.
+--
+-- `coklu_gorev.flow` cizelgeleyicinin tamamini kosturur ama iki yola hic
+-- ugramaz: kesme cerceve penceresinin (0xFE0E / 0xFE0F) okunmasi ve tahliye
+-- biti **kapaliyken** gonderim. Bu program ikisini de kapsar ve sonuclari
+-- konsola basar; RTL ile oykunucu ayni sayilari vermek zorunda.
+--
+-- Her asamada zamanlayici tek atislik kurulur: yordam kendini kapatir,
+-- boylece kesme sayisi zamanlamadan bagimsiz olarak tam 1'dir.
+--
+--   0x2000  kesme sayaci
+--   0x2001  kesilen SK (0xFE0E)
+--   0x2002  cerceve bayraklari (0xFE0F)
+
+include "kutuphane/stdlib.flow"
+
+kesme 16 =>
+    0x2000 ~> cell p
+    (p[0] + 1) ~> p[0]
+    @io[0xFE0E] ~> p[1]
+    @io[0xFE0F] ~> p[2]
+    @io[0xFE50] <~ 0
+[: end :]
+
+-- Zamanlayiciyi verilen denetim bitleriyle kurar ve bir kesme bekler.
+flow tek_kesme(cell kontrol) =>
+    0x2000 ~> cell p
+    0 ~> p[0]
+    0 ~> p[1]
+    0 ~> p[2]
+    @io[0xFE51] <~ 40
+    @io[0xFE52] <~ 40
+    @io[0xFE50] <~ kontrol
+    kesme_ac()
+    0 ~> cell i
+    loop i < 300 =>
+        i + 1 ~> i
+    [: end :]
+    kesme_kapat()
+[: end :]
+
+-- "ad:sayi" satiri.
+flow bas(pack ad, cell v) =>
+    print_pack(ad)
+    print_int(v)
+    print_nl()
+[: end :]
+
+entry main =>
+    0x2000 ~> cell p
+
+    -- 1) Cerceve penceresi bos: kesme yokken ikisi de 0.
+    bas("bos:" as pack, @io[0xFE0E])
+    bas("boy:" as pack, @io[0xFE0F])
+
+    -- 2) Tahliyeli gonderim: bayrak bit 1 kurulu olmali.
+    tek_kesme(7)
+    bas("ade:" as pack, p[0])
+    bas("kod:" as pack, (p[1] >> 30) & 1)
+    bas("tah:" as pack, (p[2] >> 1) & 1)
+    bas("iee:" as pack, p[2] & 1)
+    bas("drn:" as pack, p[2] >> 8)
+
+    -- 3) Tahliyesiz gonderim: ayni yordam, bit 1 dusuk.
+    tek_kesme(3)
+    bas("adk:" as pack, p[0])
+    bas("tak:" as pack, (p[2] >> 1) & 1)
+    bas("drk:" as pack, p[2] >> 8)
+
+    -- 4) Kesme bittikten sonra cerceve yeniden bos.
+    bas("son:" as pack, @io[0xFE0E])
+
+    -- 5) Vektor hucresi silinirse kalkan IRQ dusurulur ve makine takilmaz.
+    -- Zamanlayici bu asamada susturulmadigi icin onlarca kesme kalkar; hicbiri
+    -- gonderilmemeli, yordam bir kez bile calismamali.
+    16 ~> cell v
+    0 ~> v[0]
+    tek_kesme(7)
+    bas("vyk:" as pack, p[0])
+
+    @io[0xFE04] <~ 0
+[: end :]

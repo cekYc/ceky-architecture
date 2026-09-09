@@ -532,11 +532,14 @@ flow konuk_ciktisini_al(cell ws) =>
 
 -- Konuk gorev bitti mi diye bakar; bittiyse on alimi kapatip ozeti yazar.
 --
+-- Durum 6 = ZOMBI: gorev en dis cercevesinden dondu ve blogu temizlik
+-- bekliyor (bkz. kutuphane/gorev.flow durum tablosu).
+--
 -- Ana dongude her karede bir kez cagrilir. Tek argumani vardir: dongude
 -- yalnizca `ws` ve `kare` yasar, ucuncu bir yuva konugun degil ama
 -- masaustunun kendi cizim zincirinin butcesinden yenirdi.
 flow kos_bitisini_yokla(cell ws) =>
-    guard gorev_durumu(1) != 2 else =>
+    guard gorev_durumu(1) != 6 else =>
         gorev_on_alim_kapat()
         -- Konugun son sozleri: kuyrukta kalanlar ozet satirindan once dokulur.
         konuk_ciktisini_al(ws)

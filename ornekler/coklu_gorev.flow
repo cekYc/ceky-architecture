@@ -116,7 +116,8 @@ entry main =>
 
     -- Iki gorev de bitene kadar bekle. Bekleme dongusu de on alinir: bu
     -- gorev sirasini birakmasa A ve B hic calisamazdi.
-    loop (gorev_durumu(1) == 1) | (gorev_durumu(2) == 1) =>
+    -- Gorev bitene kadar durum 6 (ZOMBI) olmaz.
+    loop (gorev_durumu(1) != 6) | (gorev_durumu(2) != 6) =>
         0 ~> cell bos
     [: end :]
     gorev_on_alim_kapat()

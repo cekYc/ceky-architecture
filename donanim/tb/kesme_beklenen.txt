@@ -1,0 +1,18 @@
+durum   : Durdu(16086)
+komut   : 16084
+dokulme : 293
+dolma   : 293
+uart    : 72 bayt
+---
+bos:0
+boy:0
+ade:1
+kod:1
+tah:1
+iee:1
+drn:5
+adk:1
+tak:0
+drk:5
+son:0
+vyk:0

@@ -21,6 +21,26 @@ const CEKIRDEK: u32 = 0x200;
 const AKTIF_PID: u32 = CEKIRDEK + 2;
 /// `cek[3]` — bağlam geçişi sayacı.
 const GECIS_SAYACI: u32 = CEKIRDEK + 3;
+/// `cek[12]` — bekleyen (BLOKLU veya UYKU) görev sayısı.
+const BEKLEYEN_SAYISI: u32 = CEKIRDEK + 12;
+
+/// Görev bloğundaki `DURUM` alanının ofseti.
+const D_DURUM: u32 = 112;
+
+// Görev durumları (`kutuphane/gorev.flow` ile aynı). Tablo eksiksiz tutuluyor:
+// testler hepsini kullanmasa da durum kodlarının tek bir yerde okunabilmesi,
+// bir sayının ne anlama geldiğini aramaktan iyi.
+#[allow(dead_code)]
+mod durum {
+    pub const BOS: u32 = 0;
+    pub const HAZIR: u32 = 1;
+    pub const KOSUYOR: u32 = 2;
+    pub const BLOKLU_DISK: u32 = 3;
+    pub const BLOKLU_AG: u32 = 4;
+    pub const UYKU: u32 = 5;
+    pub const ZOMBI: u32 = 6;
+}
+use durum::{BLOKLU_AG as G_BLOKLU_AG, KOSUYOR as G_KOSUYOR, ZOMBI as G_ZOMBI};
 
 /// `.flow` kaynağını derler; `include` yolları çalışma dizinine göre çözülür.
 fn derle(yol: &str) -> Ikili {
@@ -131,9 +151,9 @@ fn coklu_gorev_ornegi_gorevleri_ic_ice_kosturur() {
     // Iki gorev de kendi en dis cercevesinden donerek bitti (vektor 5).
     for pid in [1u32, 2] {
         let durum = cpu
-            .ram_oku(taban_pid(&cpu, pid) + 112)
+            .ram_oku(taban_pid(&cpu, pid) + D_DURUM)
             .expect("gorev blogu okunmali");
-        assert_eq!(durum, 2, "PID {pid} bitmis isaretlenmeli");
+        assert_eq!(durum, G_ZOMBI, "PID {pid} zombi isaretlenmeli");
     }
     assert_eq!(
         cpu.ram_oku(AKTIF_PID).unwrap(),
@@ -203,7 +223,7 @@ entry main =>
     gorev_kur(1, akis_adresi(kisa_gorev), 0x2400, 0x2800)
     gorev_on_alim_ac(2000)
     0 ~> cell i
-    loop (gorev_durumu(1) == 1) & (i < 20000) =>
+    loop (gorev_durumu(1) != 6) & (i < 20000) =>
         i + 1 ~> i
     [: end :]
     gorev_on_alim_kapat()
@@ -219,7 +239,11 @@ entry main =>
 "#;
     let (metin, _) = kos(&gecici_derle("bitis", kaynak), 3_000_000);
     assert_eq!(alan(&metin, "izi:"), 7, "gorev govdesi calismali");
-    assert_eq!(alan(&metin, "dur:"), 2, "gorev bitmis isaretlenmeli");
+    assert_eq!(
+        alan(&metin, "dur:") as u32,
+        G_ZOMBI,
+        "gorev zombi isaretlenmeli"
+    );
 }
 
 /// PID 0'dan gelen dönüş boşalması görev bitişi değil, çekirdek hatasıdır.
@@ -328,11 +352,196 @@ entry main =>
     );
 }
 
-/// Bağlam geçişinin komut cinsinden bedeli.
+// --- Askıya alma: uyku, bloklama, uyandırma -----------------------------------
+
+/// Uyuyan görev zaman dilimi harcamıyor.
 ///
-/// `gorev_on_alim_ac`'ın taban periyodu (1000) bu ölçüme dayanır: zaman dilimi
+/// İki görev aynı duvar saati boyunca canlıdır ve round-robin ikisini de sıraya
+/// alır. Uyku olmasaydı çizelgeleyici ikisine de eşit dilim verirdi ve uykucu
+/// dilimini boş bir yoklama döngüsünde harcardı.
+#[test]
+fn uyuyan_gorev_zaman_dilimi_harcamaz() {
+    let (metin, cpu) = kos(&derle("ornekler/uyuyan_gorev.flow"), 5_000_000);
+    let yogun = alan(&metin, "yog:");
+    let uykucu = alan(&metin, "uyk:");
+    assert!(yogun > 50_000, "yogun gorev gercekten calismali: {yogun}");
+    assert!(
+        uykucu * 5 < yogun,
+        "uykucu, yogunun bestebirinden az komut yurutmeli ({uykucu} vs {yogun})"
+    );
+    assert!(
+        alan(&metin, "bag:") > 50,
+        "olcum boyunca bol baglam gecisi olmali:\n{metin}"
+    );
+    // Ikisi de bitti; bekleyen sayaci sifira dondu.
+    assert_eq!(cpu.ram_oku(BEKLEYEN_SAYISI).unwrap(), 0);
+    for pid in [1u32, 2] {
+        assert_eq!(
+            cpu.ram_oku(taban_pid(&cpu, pid) + D_DURUM).unwrap(),
+            G_ZOMBI
+        );
+    }
+}
+
+/// Ağ bekleyen görev çizelgelenmez; aygıt bitince uyanır ve durum kodunu bulur.
+///
+/// WNIC durumu başlangıçta boştur, dolayısıyla görev gerçekten askıda kalır.
+/// PID 0 isteği gönderdiğinde `WNIC_DURUM`'un TAMAM biti kalkar ve
+/// çizelgeleyicinin taraması görevi uyandırıp durum sözcüğünü `BEKLEME_KODU`'na
+/// kopyalar.
+#[test]
+fn ag_bekleyen_gorev_aygit_bitince_uyanir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+flow bekleyen() =>
+    0x2000 ~> cell p
+    1 ~> p[0]
+    gorev_ag_bekle(0x2200)
+    -- Buraya ancak uyandirilinca gelinir.
+    2 ~> p[0]
+    gorev_bekleme_kodu(1) ~> (cell k)
+    k ~> p[1]
+[: end :]
+
+entry main =>
+    alloc tablo[240] in @data
+    0x2000 ~> cell p
+    0 ~> p[0]
+    0 ~> p[1]
+    gorev_baslat(tablo, 2)
+    gorev_kur(1, akis_adresi(bekleyen), 0x2400, 0x2800)
+    gorev_on_alim_ac(2000)
+
+    -- Gorev bloklanana kadar bekle.
+    0 ~> cell i
+    loop (gorev_durumu(1) != 4) & (i < 40000) =>
+        i + 1 ~> i
+    [: end :]
+    print_pack("blk:" as pack)
+    print_int(gorev_durumu(1))
+    print_nl()
+
+    -- Bloklu gorev hicbir sey yapamamali: isaret hala 1.
+    0 ~> i
+    loop i < 40000 =>
+        i + 1 ~> i
+    [: end :]
+    print_pack("don:" as pack)
+    print_int(p[0])
+    print_nl()
+
+    -- Simdi istegi gonder: WNIC_DURUM TAMAM olur ve gorev uyanir.
+    @io[0xFE25] <~ 2
+    ("http" as pack) as cell ~> p[16]
+    ("://a" as pack) as cell ~> p[17]
+    (".b/c" as pack) as cell ~> p[18]
+    0 ~> p[19]
+    @io[0xFE22] <~ 0x2010
+    @io[0xFE23] <~ 0x2100
+    @io[0xFE24] <~ 32
+    @io[0xFE20] <~ 1
+
+    0 ~> i
+    loop (gorev_durumu(1) != 6) & (i < 200000) =>
+        i + 1 ~> i
+    [: end :]
+    gorev_on_alim_kapat()
+    print_pack("son:" as pack)
+    print_int(p[0])
+    print_nl()
+    print_pack("kod:" as pack)
+    print_int(p[1] >> 3)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let ikili = gecici_derle("agbekle", kaynak);
+    let mut cpu = Cpu::yeni();
+    let io = TamponIo::yeni();
+    let cikti = io.cikti_tutamaci();
+    cpu.io_ayarla(Box::new(io));
+    cpu.wnic_mock_ekle("http://a.b/c", "SELAM");
+    cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+    let durum = cpu.calistir(9_000_000).expect("tuzaksiz");
+    assert!(matches!(durum, CalismaDurumu::Durdu(_)), "{durum:?}");
+    let metin = String::from_utf8_lossy(&cikti.lock().unwrap()).to_string();
+
+    assert_eq!(
+        alan(&metin, "blk:") as u32,
+        G_BLOKLU_AG,
+        "gorev ag bekler durumda olmali:\n{metin}"
+    );
+    assert_eq!(
+        alan(&metin, "don:"),
+        1,
+        "bloklu gorev hic calismamali:\n{metin}"
+    );
+    assert_eq!(
+        alan(&metin, "son:"),
+        2,
+        "aygit bitince gorev uyanmali:\n{metin}"
+    );
+    assert_eq!(
+        alan(&metin, "kod:"),
+        200,
+        "BEKLEME_KODU aygitin durum sozcugunu tasimali:\n{metin}"
+    );
+}
+
+/// `gorev_blokla` PID 0 için etkisizdir: boş görev askıya alınamaz.
+///
+/// Alınabilseydi çalıştırılabilir hiçbir görevin kalmadığı bir durum
+/// oluşabilirdi ve çizelgeleyicinin dönecek yeri olmazdı.
+#[test]
+fn bos_gorev_bloklanamaz() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+entry main =>
+    alloc tablo[120] in @data
+    gorev_baslat(tablo, 1)
+    gorev_on_alim_ac(2000)
+    gorev_uyut(100000)
+    0 ~> cell i
+    loop i < 30000 =>
+        i + 1 ~> i
+    [: end :]
+    gorev_on_alim_kapat()
+    print_pack("dur:" as pack)
+    print_int(gorev_durumu(0))
+    print_nl()
+    print_pack("bek:" as pack)
+    0x200 ~> cell cek
+    print_int(cek[12])
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (metin, _) = kos(&gecici_derle("bosgorev", kaynak), 9_000_000);
+    assert_eq!(
+        alan(&metin, "dur:") as u32,
+        G_KOSUYOR,
+        "PID 0 uyutulamaz, kosuyor kalmali:\n{metin}"
+    );
+    assert_eq!(
+        alan(&metin, "bek:"),
+        0,
+        "bekleyen sayaci artmamali:\n{metin}"
+    );
+}
+
+/// Bağlam geçişinin komut cinsinden bedeli (bekleyen görev yokken).
+///
+/// `gorev_on_alim_ac`'ın taban periyodu (2000) bu ölçüme dayanır: zaman dilimi
 /// geçişin kendisinden kısa olursa IRQ0 çizelgeleyicinin içinde yeniden kalkar
 /// ve hiçbir görev ilerleyemez.
+///
+/// Yedi durumlu modelle bedel 208'den ~370'e çıktı: koşan görevin durumunun
+/// çevrilmesi, sarma denetimi ve sıranın blok adresinden geri hesaplanması.
+/// Bekleyen görev varken uyandırma taraması `O(görev)` kadar daha ekler.
 #[test]
 fn gorev_baglam_gecisi_olcusu() {
     let govde = r#"
@@ -376,8 +585,8 @@ entry main =>
     assert!(gecis > 100, "olcum icin yeterli gecis olmali: {gecis}");
     let bedel = (alan(&acik, "kom:") - alan(&kapali, "kom:")) / gecis;
     assert!(
-        (150..=350).contains(&bedel),
-        "baglam gecisi bedeli 150..350 komut araliginda beklenir, olculen {bedel}"
+        (250..=550).contains(&bedel),
+        "baglam gecisi bedeli 250..550 komut araliginda beklenir, olculen {bedel}"
     );
 }
 

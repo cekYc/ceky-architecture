@@ -10,8 +10,41 @@
 // mantigi ekler. Once altin modele bit-tam esitlik kilitlendi; boru hatti
 // ayni testbench'in altinda guvenle eklenebilir (bkz. DONANIM_PLANI.md).
 //
-// KAPSAM: kesme birimi (SISTEM/KDON/IRQ, baglam serilestirme) bu surumde yok;
-// bu opcode'lar tuzak uretir. `.flow` programlari kesme kullanmaz.
+// KESME BIRIMI
+//
+// Kesme gonderimi komut sinirindadir: `S_GETIR`'de, komut getirilmeden once
+// IE ve `irq0_istek` sinanir. Oykunucu de tam olarak boyle yapar -- once
+// bekleyen kesmeye bakar, sonra getirir -- ve zamanlayici komut saydigi icin
+// iki gerceklem ayni komutta kesilir.
+//
+// CERCEVE TEK DERINLIKTIR. Oykunucu 32 kesme cercevesi yigar; burada bir
+// tane var ve ic ice kesme tuzak uretir. Gerekcesi olcumdur: IRQ gonderimi
+// IE'yi kapatir, dolayisiyla ic ice kesme yalnizca kesme yordami icinden
+// SISTEM/vektor 5 ile olusabilir. Cizelgeleyici ikisini de yapmaz.
+//
+// BAGLAM SERILESTIRME (0xFE07 / 0xFE08)
+//
+// Cerceve 112 sozcukluk TCB'ye yazilir; is bir donguyle yurutulur ve
+// `S_SER`/`S_SER_BEK` cifti her sozcuk icin bir bellek islemi yapar.
+//
+// DOKULME VE DONUS YIGINI KOPYALANMAZ, TASINIR
+//
+// Oykunucunun cercevesi dokulmus sozcukleri ve donus adreslerini **kopyalar**
+// (Vec). RTL'de 256 donus + 3584 dokulme sozcugu icin golge yazmac yok. Onun
+// yerine ikisi de bir taban gostergesiyle yeniden konumlandirilir:
+//
+//   tahliye:  taban += sayac;  sayac = 0
+//   KDON:     taban, sayac cerceveden geri
+//
+// Kesme yordami boylece kesilen gorevin verisinin **ustune** degil **ardina**
+// yazar; kopyalama yok, geri yukleme iki sayacin geri konmasi. Gorunur tek
+// fark: kesme yordami calisirken dokulme kapasitesi kesilen gorevin isgali
+// kadar azdir.
+//
+// SINIR: `BAGLAM_YUKLE`'den sonra `BAGLAM_KAYDET` tanimsizdir. Yukleme
+// dokulme ve donus sozcuklerini hemen tasimaz (tasisaydi kesme yordaminin
+// kendi bolgesini ezerdi); onlari `KDON` sirasinda getirir. Cizelgeleyici
+// zaten once kaydedip sonra yukluyor.
 
 `default_nettype none
 
@@ -31,6 +64,18 @@ module cekirdek #(
     input  wire        b_hazir,
     input  wire [2:0]  b_hata,        // 0 = yok
     input  wire        dur_istegi,    // CIKIS yazmaci: makineyi durdur
+
+    // --- Kesme birimi ------------------------------------------------------
+    input  wire        irq0_istek,          // zamanlayici hatti (seviye)
+    input  wire        tam_tahliye_izni,    // ZAMANLAYICI_KONTROL bit 2
+    input  wire        baglam_kaydet_istek, // 0xFE07 yazildi (bir cevrim)
+    input  wire        baglam_yukle_istek,  // 0xFE08 yazildi (bir cevrim)
+    input  wire [30:0] baglam_tcb,
+    output reg         irq0_onay,           // hatti dusur (bir cevrim)
+    output reg         komut_bitti,         // bir komut tamamlandi (bir cevrim)
+    output reg  [30:0] kesme_sayaci,        // gonderilen IRQ sayisi
+    output wire [30:0] kesme_sk_disari,     // 0xFE0E
+    output wire [30:0] kesme_bayrak_disari, // 0xFE0F
 
     // --- Durum -------------------------------------------------------------
     output reg         calisiyor,
@@ -58,14 +103,32 @@ module cekirdek #(
     localparam [3:0] TUZAK_YOK=4'd0, TUZAK_OPKOD=4'd1, TUZAK_BELLEK=4'd2,
                      TUZAK_SIFIR_BOLME=4'd3, TUZAK_YIGIN_BOSALMA=4'd4,
                      TUZAK_YIGIN_TASMA=4'd5, TUZAK_DONUS_BOSALMA=4'd6,
-                     TUZAK_DONUS_TASMA=4'd7, TUZAK_SK_VERIDE=4'd8;
+                     TUZAK_DONUS_TASMA=4'd7, TUZAK_SK_VERIDE=4'd8,
+                     TUZAK_KESME_TASMA=4'd9, TUZAK_KESME_BOSALMA=4'd10,
+                     TUZAK_VEKTOR_YOK=4'd11;
 
     localparam KOD_BITI = 31'h4000_0000;
+    localparam [30:0] DOKULME_TABANI = 31'h0000_F000;
+
+    // Vektor numaralari (veri belleginin ilk 256 sozcugu).
+    localparam [7:0] VEK_DONUS_BOSALMA = 8'd5;
+    localparam [7:0] VEK_IRQ0          = 8'd16;
+    localparam [7:0] VEK_SISTEM        = 8'd32;
+
+    // TCB yerlesimi (oykunucudaki TCB_* sabitleriyle ayni).
+    localparam [30:0] TCB_DOKULME_ALANI = 31'd16;
+    localparam [30:0] TCB_DONUS_ALANI   = 31'd80;
+    localparam [14:0] TCB_DOKULME_KAP   = 15'd64;
+    localparam [8:0]  TCB_DONUS_KAP     = 9'd32;
 
     // --- Durumlar -----------------------------------------------------------
     localparam [3:0] S_GETIR=4'd0, S_GETIR_BEK=4'd1, S_YURUT=4'd2,
                      S_PEN_BEK=4'd3, S_VERI_BEK=4'd4, S_BOL_BEK=4'd5,
-                     S_YAZGERI=4'd6, S_PEN_BEK2=4'd7, S_DUR=4'd8;
+                     S_YAZGERI=4'd6, S_PEN_BEK2=4'd7, S_DUR=4'd8,
+                     S_KESME_VEK=4'd9, S_KESME_VEK_BEK=4'd10,
+                     S_SER=4'd11, S_SER_BEK=4'd12, S_KDON=4'd13;
+
+    localparam [1:0] SER_KAYDET=2'd0, SER_YUKLE=2'd1, SER_KDON=2'd2;
 
     reg [3:0]  durum;
     reg [30:0] komut, komut_sk;
@@ -99,6 +162,25 @@ module cekirdek #(
 
     localparam [1:0] PEN_PUSH=2'd0, PEN_POP=2'd1, PEN_YAZ=2'd2;
 
+    // --- Kesme cercevesi (tek derinlik) -------------------------------------
+    reg         ie;             // kuresel kesme izni (KES_AC / KES_KAP)
+    reg         cerceve_var;
+    reg  [30:0] c_sk;
+    reg         c_ie, c_tahliye;
+    reg  [2:0]  c_tos;
+    reg  [3:0]  c_drn;
+    reg  [247:0] c_yuva;
+    reg  [14:0] c_dok_taban, c_dok_n;
+    reg  [8:0]  c_don_taban, c_don_n;
+
+    reg         pen_tahliye, pen_yukle;
+    wire [2:0]  pen_taban;
+    wire [14:0] pen_dok_n, pen_dok_taban;
+    wire [247:0] pen_yuva;
+
+    // Degismez kural: dokulmus eleman varsa pencere doludur.
+    wire [3:0] kdon_drn = (c_dok_n != 15'd0) ? 4'd8 : c_drn;
+
     pencere u_pencere (
         .clk(clk), .rst(rst),
         .oku_a(p_oku_a), .oku_b(p_oku_b),
@@ -107,13 +189,23 @@ module cekirdek #(
         .istek(p_istek), .islem(p_islem), .islem_y(p_islem_y),
         .islem_veri(p_islem_veri),
         .bitti(p_bitti), .mesgul(p_mesgul),
+        .tahliye_en(pen_tahliye), .yukle_en(pen_yukle),
+        .yukle_tos(c_tos), .yukle_drn(kdon_drn), .yukle_yuva(c_yuva),
+        .yukle_dok_taban(c_dok_taban), .yukle_dok_n(c_dok_n),
+        .yuva_duz(pen_yuva), .dokulme_tabani(pen_dok_taban),
         .m_istek(p_m_istek), .m_yaz(p_m_yaz), .m_adres(p_m_adres),
         .m_yaz_veri(p_m_yaz_veri), .m_oku_veri(b_oku_veri), .m_hazir(b_hazir),
-        .derinlik(derinlik), .taban(),
+        .derinlik(derinlik), .taban(pen_taban),
         .sayac_dokulme(sayac_dokulme), .sayac_dolma(sayac_dolma),
-        .dokulme_sayisi(),
+        .dokulme_sayisi(pen_dok_n),
         .tuzak_bosalma(p_tuzak_bosalma), .tuzak_tasma(p_tuzak_tasma)
     );
+
+    // 0xFE0E / 0xFE0F: kesme yiginin tepesindeki cerceveye salt okunur bakis.
+    assign kesme_sk_disari     = cerceve_var ? c_sk : 31'd0;
+    assign kesme_bayrak_disari = cerceve_var
+        ? (({27'd0, c_drn} << 8) | {30'd0, c_ie} | {29'd0, c_tahliye, 1'b0})
+        : 31'd0;
 
     // --- ALU ----------------------------------------------------------------
     wire [30:0] alu_sonuc;
@@ -132,8 +224,57 @@ module cekirdek #(
     );
 
     // --- Donus yigini -------------------------------------------------------
+    //
+    // `donus_taban` kesme gonderiminde kayar: kesme yordami kesilen gorevin
+    // adreslerinin ustune degil ardina yazar, boylece hicbir sey kopyalanmaz.
     reg [30:0] donus [0:255];
-    reg [8:0]  donus_sp;
+    reg [8:0]  donus_sp;        // o baglama ait eleman sayisi
+    reg [8:0]  donus_taban;     // baglamin dip indeksi
+    wire [8:0] donus_tepe = donus_taban + donus_sp;
+
+    // --- Baglam serilestirme motoru -----------------------------------------
+    reg [1:0]  ser_mod;         // SER_KAYDET / SER_YUKLE / SER_KDON
+    reg [1:0]  ser_faz;         // 0 baslik, 1 dokulme, 2 donus, 3 bitti
+    reg        ser_alt;         // iki adimli fazlarda 0 oku, 1 yaz
+    reg [8:0]  ser_i;
+    reg [30:0] ser_tcb, ser_gecici;
+    reg        yukle_var;       // KDON'da TCB'den getirilecek yigin var mi
+    reg [30:0] yukle_tcb;
+
+    // --- Vektor gonderimi ----------------------------------------------------
+    reg [7:0]  vek_no;
+    reg        vek_irq;         // 1 = IRQ (kurulu degilse dusurulur)
+    reg [3:0]  vek_tuzak;       // vektor kurulu degilse uretilecek tuzak
+
+    wire tahliye_yapilacak = vek_irq && tam_tahliye_izni;
+
+    // TCB basligindaki i. sozcugun degeri (BAGLAM_KAYDET).
+    reg [30:0] ser_baslik;
+    always @* begin
+        case (ser_i[3:0])
+            4'd0:  ser_baslik = c_sk;
+            4'd1:  ser_baslik = {28'd0, c_tos};
+            4'd2:  ser_baslik = c_yuva[31*0 +: 31];
+            4'd3:  ser_baslik = c_yuva[31*1 +: 31];
+            4'd4:  ser_baslik = c_yuva[31*2 +: 31];
+            4'd5:  ser_baslik = c_yuva[31*3 +: 31];
+            4'd6:  ser_baslik = c_yuva[31*4 +: 31];
+            4'd7:  ser_baslik = c_yuva[31*5 +: 31];
+            4'd8:  ser_baslik = c_yuva[31*6 +: 31];
+            4'd9:  ser_baslik = c_yuva[31*7 +: 31];
+            4'd10: ser_baslik = {16'd0, c_dok_n};
+            4'd11: ser_baslik = {22'd0, c_don_n};
+            4'd12: ser_baslik = {27'd0, c_drn};
+            4'd13: ser_baslik = {30'd0, c_ie};
+            default: ser_baslik = 31'd0;
+        endcase
+    end
+
+    wire [8:0]  yuva_indeks = ser_i - 9'd2;
+    wire [30:0] dok_adresi  = DOKULME_TABANI + {16'd0, c_dok_taban} + {22'd0, ser_i};
+    wire [30:0] tcb_dok_adr = ser_tcb + TCB_DOKULME_ALANI + {22'd0, ser_i};
+    wire [30:0] tcb_don_adr = ser_tcb + TCB_DONUS_ALANI + {22'd0, ser_i};
+    wire [7:0]  don_indeks  = (c_don_taban + ser_i) & 9'h0FF;
 
     // --- Yazgeri ara kaydi --------------------------------------------------
     reg [30:0] yazgeri_veri;
@@ -210,24 +351,69 @@ module cekirdek #(
             p_oku_b      <= 3'd0;
             bol_basla    <= 1'b0;
             donus_sp     <= 9'd0;
+            donus_taban  <= 9'd0;
             deg_ikinci   <= 1'b0;
             yazgeri_push <= 1'b0;
+            ie           <= 1'b0;
+            cerceve_var  <= 1'b0;
+            c_sk         <= 31'd0;
+            c_ie         <= 1'b0;
+            c_tahliye    <= 1'b0;
+            c_tos        <= 3'd0;
+            c_drn        <= 4'd0;
+            c_yuva       <= 248'd0;
+            c_dok_taban  <= 15'd0;
+            c_dok_n      <= 15'd0;
+            c_don_taban  <= 9'd0;
+            c_don_n      <= 9'd0;
+            pen_tahliye  <= 1'b0;
+            pen_yukle    <= 1'b0;
+            yukle_var    <= 1'b0;
+            yukle_tcb    <= 31'd0;
+            ser_mod      <= 2'd0;
+            ser_faz      <= 2'd0;
+            ser_alt      <= 1'b0;
+            ser_i        <= 9'd0;
+            ser_tcb      <= 31'd0;
+            ser_gecici   <= 31'd0;
+            vek_no       <= 8'd0;
+            vek_irq      <= 1'b0;
+            vek_tuzak    <= TUZAK_YOK;
+            irq0_onay    <= 1'b0;
+            komut_bitti  <= 1'b0;
+            kesme_sayaci <= 31'd0;
         end else if (dur_istegi) begin
             // CIKIS yazmacina yazildi: islemci durur (oykunucudeki gibi,
             // yazan komut tamamlanmis sayilir).
-            calisiyor <= 1'b0;
-            cek_istek <= 1'b0;
-            p_istek   <= 1'b0;
-            durum     <= S_DUR;
+            calisiyor   <= 1'b0;
+            cek_istek   <= 1'b0;
+            p_istek     <= 1'b0;
+            pen_tahliye <= 1'b0;
+            pen_yukle   <= 1'b0;
+            irq0_onay   <= 1'b0;
+            komut_bitti <= 1'b0;
+            durum       <= S_DUR;
         end else begin
-            p_istek   <= 1'b0;
-            bol_basla <= 1'b0;
+            p_istek     <= 1'b0;
+            bol_basla   <= 1'b0;
+            pen_tahliye <= 1'b0;
+            pen_yukle   <= 1'b0;
+            irq0_onay   <= 1'b0;
+            komut_bitti <= 1'b0;
 
             case (durum)
             // ================= GETIR ==========================
             S_GETIR: begin
                 if (!calisiyor) begin
                     durum <= S_DUR;
+                end else if (ie && irq0_istek) begin
+                    // Kesme komut sinirinda gonderilir: bu adimda komut
+                    // yurutulmez ve `dongu` ilerlemez (oykunucudaki gibi).
+                    irq0_onay <= 1'b1;
+                    vek_no    <= VEK_IRQ0;
+                    vek_irq   <= 1'b1;
+                    vek_tuzak <= TUZAK_YOK;
+                    durum     <= S_KESME_VEK;
                 end else if (sk[30] == 1'b0) begin
                     tuzak_kur(TUZAK_SK_VERIDE);
                 end else begin
@@ -245,10 +431,11 @@ module cekirdek #(
                 if (b_hata != 3'd0) begin
                     tuzak_kur(TUZAK_BELLEK);
                 end else begin
-                    komut    <= b_oku_veri;
-                    komut_sk <= sk;
-                    sk       <= sk + 31'd1;
-                    dongu    <= dongu + 31'd1;
+                    komut       <= b_oku_veri;
+                    komut_sk    <= sk;
+                    sk          <= sk + 31'd1;
+                    dongu       <= dongu + 31'd1;
+                    komut_bitti <= 1'b1;   // zamanlayici darbesi
                     // Operand okuma adresleri bir sonraki cevrimde gecerli olur.
                     p_oku_a  <= b_oku_veri[24:22];
                     p_oku_b  <= b_oku_veri[21:19];
@@ -267,7 +454,12 @@ module cekirdek #(
                     durum     <= S_DUR;
                 end
 
-                OP_SISKON: durum <= S_GETIR;   // kesme ac/kapa: kesme birimi yok
+                // KES_AC / KES_KAP: alt islem SRC_A alanindadir.
+                OP_SISKON: begin
+                    if (alan_a == 3'd1)      begin ie <= 1'b1; durum <= S_GETIR; end
+                    else if (alan_a == 3'd2) begin ie <= 1'b0; durum <= S_GETIR; end
+                    else                     tuzak_kur(TUZAK_OPKOD);
+                end
 
                 OP_AT: begin
                     p_istek <= 1'b1;
@@ -350,19 +542,26 @@ module cekirdek #(
                 end
 
                 OP_CAGIR: begin
-                    if (donus_sp == 9'd256) tuzak_kur(TUZAK_DONUS_TASMA);
+                    if (donus_tepe == 9'd256) tuzak_kur(TUZAK_DONUS_TASMA);
                     else begin
-                        donus[donus_sp[7:0]] <= sk;
+                        donus[donus_tepe[7:0]] <= sk;
                         donus_sp <= donus_sp + 9'd1;
                         sk       <= KOD_BITI | {9'd0, imm22};
                         durum    <= S_GETIR;
                     end
                 end
 
+                // Bos donus yigininda DON, vektor 5'e dallanir. Cekirdek bunu
+                // "gorev bitti" olarak kullanir; vektor kurulu degilse eski
+                // davranis surer ve tuzak yayilir.
                 OP_DON: begin
-                    if (donus_sp == 9'd0) tuzak_kur(TUZAK_DONUS_BOSALMA);
-                    else begin
-                        sk       <= donus[donus_sp[7:0] - 8'd1];
+                    if (donus_sp == 9'd0) begin
+                        vek_no    <= VEK_DONUS_BOSALMA;
+                        vek_irq   <= 1'b0;
+                        vek_tuzak <= TUZAK_DONUS_BOSALMA;
+                        durum     <= S_KESME_VEK;
+                    end else begin
+                        sk       <= donus[donus_tepe[7:0] - 8'd1];
                         donus_sp <= donus_sp - 9'd1;
                         durum    <= S_GETIR;
                     end
@@ -376,7 +575,28 @@ module cekirdek #(
                     end
                 end
 
-                OP_SISTEM, OP_KDON: tuzak_kur(TUZAK_OPKOD);
+                OP_SISTEM: begin
+                    vek_no    <= VEK_SISTEM;
+                    vek_irq   <= 1'b0;
+                    vek_tuzak <= TUZAK_VEKTOR_YOK;
+                    durum     <= S_KESME_VEK;
+                end
+
+                OP_KDON: begin
+                    if (!cerceve_var) begin
+                        tuzak_kur(TUZAK_KESME_BOSALMA);
+                    end else if (yukle_var) begin
+                        // BAGLAM_YUKLE'nin ertelenmis yigin tasimasi.
+                        ser_mod <= SER_KDON;
+                        ser_faz <= 2'd1;
+                        ser_alt <= 1'b0;
+                        ser_i   <= 9'd0;
+                        ser_tcb <= yukle_tcb;
+                        durum   <= S_SER;
+                    end else begin
+                        durum <= S_KDON;
+                    end
+                end
 
                 default: begin
                     if (alu_araligi) begin
@@ -414,6 +634,33 @@ module cekirdek #(
                 cek_yaz   <= 1'b0;
                 if (b_hata != 3'd0) begin
                     tuzak_kur(TUZAK_BELLEK);
+                end else if (baglam_kaydet_istek) begin
+                    // 0xFE07: kesme cercevesini TCB'ye dok.
+                    if (!cerceve_var)                    tuzak_kur(TUZAK_KESME_BOSALMA);
+                    else if (c_dok_n > TCB_DOKULME_KAP)  tuzak_kur(TUZAK_YIGIN_TASMA);
+                    else if (c_don_n > TCB_DONUS_KAP)    tuzak_kur(TUZAK_DONUS_TASMA);
+                    else begin
+                        ser_mod <= SER_KAYDET;
+                        ser_faz <= 2'd0;
+                        ser_alt <= 1'b0;
+                        ser_i   <= 9'd0;
+                        ser_tcb <= baglam_tcb;
+                        durum   <= S_SER;
+                    end
+                end else if (baglam_yukle_istek) begin
+                    // 0xFE08: cerceveyi TCB'den kur. Dokulme ve donus
+                    // sozcukleri KDON'a birakilir (bkz. modul basligi).
+                    if (!cerceve_var) tuzak_kur(TUZAK_KESME_BOSALMA);
+                    else begin
+                        ser_mod   <= SER_YUKLE;
+                        ser_faz   <= 2'd0;
+                        ser_alt   <= 1'b0;
+                        ser_i     <= 9'd0;
+                        ser_tcb   <= baglam_tcb;
+                        yukle_tcb <= baglam_tcb;
+                        yukle_var <= 1'b1;
+                        durum     <= S_SER;
+                    end
                 end else if (opkod == OP_YAZ) begin
                     durum <= S_GETIR;
                 end else begin
@@ -453,6 +700,188 @@ module cekirdek #(
                 if (p_tuzak_bosalma)    tuzak_kur(TUZAK_YIGIN_BOSALMA);
                 else if (p_tuzak_tasma) tuzak_kur(TUZAK_YIGIN_TASMA);
                 else                    durum <= S_GETIR;
+            end
+
+            // ================= KESME GONDERIMI ==========================
+            //
+            // Vektor hucresi dolayli okunur: hucre isleyicinin adresini
+            // tasir. Bit 30 (kod biti) kurulu degilse vektor "kurulmamis"
+            // sayilir -- IRQ dusurulur, tuzak ise yayilir.
+            S_KESME_VEK: begin
+                cek_istek <= 1'b1;
+                cek_yaz   <= 1'b0;
+                cek_getir <= 1'b0;
+                cek_adres <= {23'd0, vek_no};
+                durum     <= S_KESME_VEK_BEK;
+            end
+
+            S_KESME_VEK_BEK: if (b_hazir) begin
+                cek_istek <= 1'b0;
+                if (b_hata != 3'd0) begin
+                    tuzak_kur(TUZAK_BELLEK);
+                end else if (b_oku_veri[30] == 1'b0) begin
+                    if (vek_irq) durum <= S_GETIR;   // kurulu degil: dusur
+                    else         tuzak_kur(vek_tuzak);
+                end else if (cerceve_var) begin
+                    // Cerceve tek derinliktir; ic ice kesme desteklenmiyor.
+                    tuzak_kur(TUZAK_KESME_TASMA);
+                end else begin
+                    c_sk        <= sk;
+                    c_ie        <= ie;
+                    c_tos       <= pen_taban;
+                    c_drn       <= derinlik;
+                    c_yuva      <= pen_yuva;
+                    c_dok_taban <= pen_dok_taban;
+                    c_dok_n     <= pen_dok_n;
+                    c_don_taban <= donus_taban;
+                    c_don_n     <= donus_sp;
+                    c_tahliye   <= tahliye_yapilacak;
+                    cerceve_var <= 1'b1;
+                    ie          <= 1'b0;
+                    if (tahliye_yapilacak) begin
+                        // Pencere bosalir; donus yigini da yeni bir bolgeye
+                        // kayar. Hicbir sozcuk kopyalanmaz.
+                        pen_tahliye <= 1'b1;
+                        donus_taban <= donus_taban + donus_sp;
+                        donus_sp    <= 9'd0;
+                    end
+                    // Oykunucu kesme gonderimini bir "adim" sayar ama komut
+                    // saymaz; bu sayac iki bicimi karsilastirilabilir kilar.
+                    if (vek_irq) kesme_sayaci <= kesme_sayaci + 31'd1;
+                    sk    <= b_oku_veri;
+                    durum <= S_GETIR;
+                end
+            end
+
+            // ================= BAGLAM SERILESTIRME ======================
+            S_SER: begin
+                case (ser_faz)
+                2'd0: begin
+                    if (ser_i < 9'd14) begin
+                        cek_istek <= 1'b1;
+                        cek_getir <= 1'b0;
+                        cek_adres <= ser_tcb + {22'd0, ser_i};
+                        if (ser_mod == SER_KAYDET) begin
+                            cek_yaz      <= 1'b1;
+                            cek_yaz_veri <= ser_baslik;
+                        end else begin
+                            cek_yaz <= 1'b0;
+                        end
+                        durum <= S_SER_BEK;
+                    end else begin
+                        ser_i   <= 9'd0;
+                        ser_alt <= 1'b0;
+                        // BAGLAM_YUKLE burada biter: yiginlar KDON'da tasinir.
+                        ser_faz <= (ser_mod == SER_YUKLE) ? 2'd3 : 2'd1;
+                    end
+                end
+
+                2'd1: begin
+                    if (ser_i < c_dok_n[8:0]) begin
+                        cek_istek <= 1'b1;
+                        cek_getir <= 1'b0;
+                        if (ser_alt == 1'b0) begin
+                            cek_yaz   <= 1'b0;
+                            cek_adres <= (ser_mod == SER_KAYDET) ? dok_adresi
+                                                                 : tcb_dok_adr;
+                        end else begin
+                            cek_yaz      <= 1'b1;
+                            cek_adres    <= (ser_mod == SER_KAYDET) ? tcb_dok_adr
+                                                                    : dok_adresi;
+                            cek_yaz_veri <= ser_gecici;
+                        end
+                        durum <= S_SER_BEK;
+                    end else begin
+                        ser_i   <= 9'd0;
+                        ser_alt <= 1'b0;
+                        ser_faz <= 2'd2;
+                    end
+                end
+
+                2'd2: begin
+                    if (ser_i < c_don_n) begin
+                        cek_istek <= 1'b1;
+                        cek_getir <= 1'b0;
+                        cek_adres <= tcb_don_adr;
+                        if (ser_mod == SER_KAYDET) begin
+                            cek_yaz      <= 1'b1;
+                            cek_yaz_veri <= donus[don_indeks];
+                        end else begin
+                            cek_yaz <= 1'b0;
+                        end
+                        durum <= S_SER_BEK;
+                    end else begin
+                        ser_i   <= 9'd0;
+                        ser_faz <= 2'd3;
+                    end
+                end
+
+                default: durum <= (ser_mod == SER_KDON) ? S_KDON : S_GETIR;
+                endcase
+            end
+
+            S_SER_BEK: if (b_hazir) begin
+                cek_istek <= 1'b0;
+                cek_yaz   <= 1'b0;
+                if (b_hata != 3'd0) begin
+                    tuzak_kur(TUZAK_BELLEK);
+                end else begin
+                    durum <= S_SER;
+                    case (ser_faz)
+                    2'd0: begin
+                        if (ser_mod == SER_YUKLE) begin
+                            if (ser_i >= 9'd2 && ser_i <= 9'd9)
+                                c_yuva[yuva_indeks*31 +: 31] <= b_oku_veri;
+                            else case (ser_i[3:0])
+                                4'd0:  c_sk    <= b_oku_veri;
+                                4'd1:  c_tos   <= b_oku_veri[2:0];
+                                4'd10: c_dok_n <= b_oku_veri[14:0];
+                                4'd11: c_don_n <= b_oku_veri[8:0];
+                                // Derinlik 8'i asamaz; dokulme varsa zaten 8.
+                                4'd12: c_drn   <= (b_oku_veri > 31'd8) ? 4'd8
+                                                                       : b_oku_veri[3:0];
+                                4'd13: c_ie    <= b_oku_veri[0];
+                                default: ;
+                            endcase
+                            // Yedekleme alanlarinin siniri TCB bicimindedir.
+                            if (ser_i == 9'd10 && b_oku_veri > {16'd0, TCB_DOKULME_KAP})
+                                tuzak_kur(TUZAK_YIGIN_TASMA);
+                            if (ser_i == 9'd11 && b_oku_veri > {22'd0, TCB_DONUS_KAP})
+                                tuzak_kur(TUZAK_DONUS_TASMA);
+                        end
+                        ser_i <= ser_i + 9'd1;
+                    end
+
+                    2'd1: begin
+                        if (ser_alt == 1'b0) begin
+                            ser_gecici <= b_oku_veri;
+                            ser_alt    <= 1'b1;
+                        end else begin
+                            ser_alt <= 1'b0;
+                            ser_i   <= ser_i + 9'd1;
+                        end
+                    end
+
+                    2'd2: begin
+                        if (ser_mod != SER_KAYDET) donus[don_indeks] <= b_oku_veri;
+                        ser_i <= ser_i + 9'd1;
+                    end
+
+                    default: ;
+                    endcase
+                end
+            end
+
+            // KDON: cerceve makineye geri konur.
+            S_KDON: begin
+                sk          <= c_sk;
+                ie          <= c_ie;
+                donus_taban <= c_don_taban;
+                donus_sp    <= c_don_n;
+                pen_yukle   <= 1'b1;
+                cerceve_var <= 1'b0;
+                yukle_var   <= 1'b0;
+                durum       <= S_GETIR;
             end
 
             S_DUR: begin

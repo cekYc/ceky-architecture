@@ -32,6 +32,12 @@ module pencere_tb;
     wire [30:0] sayac_dokulme, sayac_dolma;
     wire [14:0] dokulme_sayisi;
     wire        tuzak_bosalma, tuzak_tasma;
+    reg         tahliye_en = 0, yukle_en = 0;
+    reg  [2:0]  yukle_tos = 0;
+    reg  [3:0]  yukle_drn = 0;
+    reg  [247:0] yukle_yuva = 0;
+    wire [247:0] yuva_duz;
+    wire [14:0]  dokulme_tabani;
 
     integer hata = 0;
     integer k;
@@ -49,6 +55,10 @@ module pencere_tb;
         .gecerli_a(gecerli_a), .gecerli_b(gecerli_b),
         .istek(istek), .islem(islem), .islem_y(islem_y), .islem_veri(islem_veri),
         .bitti(bitti), .mesgul(mesgul),
+        .tahliye_en(tahliye_en), .yukle_en(yukle_en),
+        .yukle_tos(yukle_tos), .yukle_drn(yukle_drn), .yukle_yuva(yukle_yuva),
+        .yukle_dok_taban(15'd0), .yukle_dok_n(15'd0),
+        .yuva_duz(yuva_duz), .dokulme_tabani(dokulme_tabani),
         .m_istek(m_istek), .m_yaz(m_yaz), .m_adres(m_adres),
         .m_yaz_veri(m_yaz_veri), .m_oku_veri(m_oku_veri), .m_hazir(m_hazir),
         .derinlik(derinlik), .taban(taban),

@@ -24,6 +24,12 @@ module cekirdek_tb;
     wire [3:0]  derinlik, tuzak_kod;
     wire        tuzak;
 
+    // --- Kesme birimi ---------------------------------------------------
+    wire        irq0_istek, irq0_onay, tam_tahliye_izni;
+    wire        baglam_kaydet, baglam_yukle, komut_bitti;
+    wire [30:0] baglam_tcb, kesme_sk_disari, kesme_bayrak_disari;
+    wire [30:0] kesme_sayaci;
+
     wire        uart_yaz;
     wire [7:0]  uart_veri;
     wire        cikis_istek;
@@ -42,6 +48,12 @@ module cekirdek_tb;
         .b_adres(b_adres), .b_yaz_veri(b_yaz_veri),
         .b_oku_veri(b_oku_veri), .b_hazir(b_hazir), .b_hata(b_hata),
         .dur_istegi(cikis_istek),
+        .irq0_istek(irq0_istek), .tam_tahliye_izni(tam_tahliye_izni),
+        .baglam_kaydet_istek(baglam_kaydet), .baglam_yukle_istek(baglam_yukle),
+        .baglam_tcb(baglam_tcb), .irq0_onay(irq0_onay),
+        .komut_bitti(komut_bitti), .kesme_sayaci(kesme_sayaci),
+        .kesme_sk_disari(kesme_sk_disari),
+        .kesme_bayrak_disari(kesme_bayrak_disari),
         .calisiyor(calisiyor), .sk(sk), .dongu(dongu),
         .sayac_dokulme(sayac_dokulme), .sayac_dolma(sayac_dolma),
         .derinlik(derinlik), .tuzak_kod(tuzak_kod), .tuzak(tuzak)
@@ -56,7 +68,12 @@ module cekirdek_tb;
         .cikis_istek(cikis_istek), .cikis_kodu(cikis_kodu),
         .sayac_komut(sayac_komut),
         .sayac_dokulme(sayac_dokulme), .sayac_dolma(sayac_dolma),
-        .sayac_komut_sifirla(sayac_komut_sifirla)
+        .sayac_komut_sifirla(sayac_komut_sifirla),
+        .komut_bitti(komut_bitti), .irq0_onay(irq0_onay),
+        .irq0_istek(irq0_istek), .tam_tahliye_izni(tam_tahliye_izni),
+        .baglam_kaydet(baglam_kaydet), .baglam_yukle(baglam_yukle),
+        .baglam_tcb(baglam_tcb),
+        .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari)
     );
 
     always #5 clk = ~clk;
@@ -85,8 +102,10 @@ module cekirdek_tb;
 
         // Altin modelin bicimiyle yaz ki dogrudan karsilastirilabilsin.
         cikti_dosya = $fopen(`RTL_CIKTI, "w");
+        // Altin model "adim" sayar: her komut bir adim, her kesme gonderimi
+        // de bir adim (o adimda komut yurutulmez). Ikisinin toplami.
         $fdisplay(cikti_dosya, "durum   : %0s(%0d)",
-                  calisiyor ? "SinirAsildi" : "Durdu", dongu);
+                  calisiyor ? "SinirAsildi" : "Durdu", dongu + kesme_sayaci);
         $fdisplay(cikti_dosya, "komut   : %0d", dongu);
         $fdisplay(cikti_dosya, "dokulme : %0d", sayac_dokulme);
         $fdisplay(cikti_dosya, "dolma   : %0d", sayac_dolma);

@@ -372,23 +372,38 @@ Sözleşme uygulandı; modüller ve doğrulama sonuçları
 | `cekirdek.v` | ✅ dört `.flow` programı bit-tam |
 | `bellek.v` | ✅ adres kod çözücü, W^X, MMIO |
 | `uart_tx.v`, `ceky31.v` | ✅ pinden çıkan bayt dizisi doğrulandı |
-| Kesme birimi | ⛔ `SISTEM`/`KDON`/IRQ tuzak üretir |
-
-Kesme birimi boşluğu bu arada **büyüdü**. Öykünücü artık ön alımlı çoklu görev
-çalıştırıyor (bkz. README, *Ön alımlı çoklu görev*) ve bunun için üç yeni
-donanım parçası kullanıyor:
-
-| Parça | Adres | RTL'de |
-| --- | --- | --- |
-| Zamanlayıcı bloğu (denetim / periyot / sayaç) | `0xFE50..0xFE52` | ⛔ |
-| Kesme çerçevesi penceresi (`KESME_SK`, `KESME_BAYRAK`) | `0xFE0E`, `0xFE0F` | ⛔ |
-| IRQ0 gönderiminde tam pencere tahliyesi | `KONTROL` bit 2 | ⛔ |
-
-Üçü de kesme biriminin üstüne oturur; onsuz tek başlarına anlamsızdır.
-Eşdeğerlik testleri (`sina.sh`) yine birebir geçiyor çünkü sınadıkları dört
-program kesme kullanmıyor — RTL'in doğruluğu değil, **kapsamı** eksik.
+| Kesme birimi | ✅ IRQ0/`KDON`/`SISTEM`, bağlam serileştirme, tam tahliye |
 | Boru hattı | ⛔ çok çevrimli FSM ile bring-up yapıldı |
 | Disk / VPU / ağ | ⛔ RTL'e taşınmadı |
+
+### Kesme birimi (sonradan eklendi)
+
+Bring-up sırasında kapsam dışı bırakılmıştı: `SISTEM`/`KDON`/IRQ tuzak
+üretiyordu ve gerekçe "`.flow` programları kesme kullanmaz" idi. Öykünücü ön
+alımlı çizelgelemeye geçince bu gerekçe düştü ve birim eklendi:
+
+| Parça | Adres / komut | Durum |
+| --- | --- | --- |
+| Küresel `IE` | `KES_AC` / `KES_KAP` | ✅ |
+| IRQ0 gönderimi (vektörden dolaylı sıçrama) | vektör 16 | ✅ |
+| Zamanlayıcı bloğu | `0xFE50..0xFE52` (+`0xFE05` takma ad) | ✅ |
+| Tam pencere tahliyesi | `KONTROL` bit 2 | ✅ |
+| Kesme çerçevesi penceresi | `0xFE0E` / `0xFE0F` | ✅ |
+| Bağlam serileştirme | `0xFE07` / `0xFE08` | ✅ |
+| Kesmeden dönüş | `KDON` | ✅ |
+| Görev bitişi (dönüş yığını boşalması) | vektör 5 | ✅ |
+| Yazılım kesmesi | `SISTEM` → vektör 32 | ✅ |
+| İç içe kesme | — | ⛔ çerçeve tek derinlik |
+
+Üç tasarım kararı plandan ayrıldı ve gerekçeleri
+[`donanim/OKUBENI.md`](donanim/OKUBENI.md) içindedir: sayacın çevrim yerine
+**komut** sayması, dökülme/dönüş yığınlarının kopyalanmak yerine bir taban
+göstergesiyle **taşınması**, ve çerçevenin tek derinlik olması.
+
+Doğrulama iki katmanlıdır. `coklu_gorev` programı altın modelle bit-tam aynı
+koşar (171 478 komut, 141 bayt); `coklu_gorev_tb.v` ise pin seviyesinde
+gönderim sayısını, vektör okumasını ve çizelgeleyicinin derinlik 0'da uyanıp
+uyanmadığını sınar.
 
 **Boru hattı neden ertelendi?** Bu ISA'da komutların çoğu zaten duraklatıyor
 (§6): pencere dökülmesi, veri erişimi, bölme, kesme vektörü. Nerdeyse her

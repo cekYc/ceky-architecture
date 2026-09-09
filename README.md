@@ -20,13 +20,14 @@ bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 > öykünücünün ölçülmüş davranışıyla çelişen noktalar.
 >
 > **[donanim/](donanim/OKUBENI.md)** — Verilog uygulaması: döner pencere, ALU,
-> bölücü, çekirdek, bellek/MMIO, UART ve üst modül. Testbench'ler beklenen
-> değerleri kendi hesaplamaz; öykünücüden üretilen altın model vektörlerini
-> kullanır ve dört gerçek `.flow` programını bit-tam koşturur.
+> bölücü, çekirdek, kesme birimi, bellek/MMIO, UART ve üst modül. Testbench'ler
+> beklenen değerleri kendi hesaplamaz; öykünücüden üretilen altın model
+> vektörlerini kullanır ve yedi gerçek `.flow` programını bit-tam koşturur —
+> ön alımlı çizelgeleyici ve gönüllü askıya alma dâhil.
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 488 birim testi + 1 doküman testi
+cargo test                            # 491 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -82,6 +83,7 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `ornekler/ag_getir.flow` | WNIC ile yerel bir HTTP sunucusundan gövde çeker |
 | `ornekler/coklu_gorev.flow` | Ön alımlı çizelgelemenin kendi başına gösterimi (üç görev) |
 | `ornekler/gorev_selam.flow` | Çıktısını mesaj kuyruğuyla masaüstü konsoluna yazan konuk |
+| `ornekler/uyuyan_gorev.flow` | Gönüllü askıya alma: uyuyan görev zaman dilimi harcamıyor |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
 | `src/bin/ceky.rs` | `ceky` komut satırı aracı |
@@ -506,6 +508,8 @@ kalanı yazılımındır:
 | `+115` | Görevin giriş adresi |
 | `+116` | Görevin yürüttüğü toplam komut |
 | `+117` | Görevin sebep olduğu toplam dökülme |
+| `+118` | `ENGEL_ARG` — uykuda kalan komut / beklenen aygıt işlemi |
+| `+119` | `BEKLEME_KODU` — aygıtın döndürdüğü durum kodu |
 
 `+113` ve `+114` isteğe bağlı değildir. `__cerceve_ptr` (0x0204) ve
 `__arena_ptr` (0x0300) **tek** küresel hücrelerdir; iki görev onları paylaşsa
@@ -514,12 +518,65 @@ tabanı bu yüzden `0x0200` seçildi: `cek[4]` tam olarak `__cerceve_ptr`,
 `cek[256]` tam olarak `__arena_ptr`. Kesme yordamı parametre alamaz, durumu
 sabit adreslerden okumak zorundadır.
 
+### Görev durumları
+
+İkili model (hazır/bitti) yetmiyordu: aygıt bekleyen bir görev 20 000 komutluk
+zaman dilimini bir yoklama döngüsünde harcıyordu. Yedi duruma ayrıldı:
+
+| Kod | Durum | Anlamı |
+| --- | --- | --- |
+| 0 | `BOS` | Blok tahsis edilmemiş |
+| 1 | `HAZIR` | Çalıştırılabilir, CPU bekliyor |
+| 2 | `KOSUYOR` | İşlemcide aktif |
+| 3 | `BLOKLU_DISK` | Sektör aktarımını bekliyor |
+| 4 | `BLOKLU_AG` | WNIC yanıtını bekliyor |
+| 5 | `UYKU` | `ENGEL_ARG` komut kadar askıda |
+| 6 | `ZOMBI` | En dış çerçeveden döndü, temizlik bekliyor |
+
+Çizelgeleyici yalnızca `HAZIR` görevleri sıraya alır; diğerleri tek koşul
+sınamasıyla atlanır. Koşan görev arama başında `HAZIR`'a döndürülür, böylece
+"tek koşabilir görev kaldı" hâli kendiliğinden doğru çalışır — arama tam tur
+atıp ona geri döner.
+
+### Gönüllü çekilme ve askıya alma
+
+| Akış | İşlev |
+| --- | --- |
+| `gorev_birak()` | Kalan dilimi bırakır, durum değişmez |
+| `gorev_uyut(komut)` | `UYKU`, verilen komut bütçesi kadar |
+| `gorev_disk_bekle(lba)` | `BLOKLU_DISK` |
+| `gorev_ag_bekle(hedef)` | `BLOKLU_AG` |
+| `gorev_bekleme_kodu(pid)` | Uyandıran aygıtın durum kodu |
+
+Erken bağlam geçişi için ayrı bir "çizelgele" komutu yok: `gorev_birak`
+zamanlayıcı sayacını (`0xFE52`) 1'e çeker ve bir sonraki komutta IRQ0 kalkar.
+Var olan ön alım yolu yeniden kullanılıyor.
+
+Uyandırma çizelgeleyicinin içindedir. Her bağlam geçişinde `UYKU` görevlerinin
+`ENGEL_ARG` değerinden geçen dilim süresi düşülür, `BLOKLU_DISK` için
+`DISK_DURUM`, `BLOKLU_AG` için `WNIC_DURUM` okunur; aygıtın durum sözcüğü
+`BEKLEME_KODU`'na kopyalanır, böylece görev uyandığında yoklama yapmadan
+sonucu öğrenir.
+
+**Bekleyen yoksa tarama hiç koşmaz.** `cek[12]` bekleyen görev sayısıdır;
+`gorev_blokla` artırır, uyandıran her yol azaltır. Sayaç sıfırken çizelgeleyici
+döngüyü kurmaz bile.
+
+**Boş görev PID 0'dır** ve bloklanamaz — `gorev_blokla` onun için sessizce
+etkisizdir. Böylece "çalıştırılabilir hiçbir görev yok" hâli oluşamaz;
+masaüstü çekirdeği beklerken zaten girdiyi yokluyor ve ekranı tazeliyor.
+
+`IRQ4` (vektör 20) erken uyandırma hattıdır: WNIC işi bitirdiğinde bir sonraki
+`IRQ0`'ı beklemeden `BLOKLU_AG` görevi `HAZIR` yapılır. İki sapma var —
+yordam derinlik 0'da uyanmaz (tam tahliye biti `IRQ0` hattına bağlıdır, hat
+başına bir tahliye maskesi ister) ve bağlam değiştirmez.
+
 ### Görev nasıl biter
 
 Görevin dönüş yığını **boş** başlatılır. En dış çerçevesinden döndüğünde `DON`
 boş yığına düşer ve donanım `ReturnStackUnderflow` üretir. Bu tuzağa yeni bir
 vektör verildi (`5`); çekirdek onu "görev bitti" olarak ele alır, bloğu
-`DURUM = 2` işaretler ve sırayı devreder. Vektör kurulu değilken davranış
+`ZOMBI` işaretler ve sırayı devreder. Vektör kurulu değilken davranış
 değişmez: tuzak yayılır ve makine durur.
 
 Bir görevi başlatmak için ayrı bir "iş parçacığı fırlat" komutu yoktur:
@@ -531,8 +588,9 @@ dönüş yığını boş, `SK` = giriş, `IE` = 1) ve ilk zamanlayıcı kesmesin
 
 | Ölçü | Değer |
 | --- | --- |
-| Bağlam geçişi | **208 komut** (kaydet + seç + muhasebe + yükle) |
-| Taban zaman dilimi | 1000 komut (`gorev_on_alim_ac` alttan kırpar) |
+| Bağlam geçişi (bekleyen yokken) | **369 komut** (kaydet + seç + muhasebe + yükle) |
+| Uyandırma taraması | Bekleyen varken görev başına birkaç on komut |
+| Taban zaman dilimi | 2000 komut (`gorev_on_alim_ac` alttan kırpar) |
 | Masaüstünün kullandığı dilim | 20000 komut (~%1 ek yük) |
 | Görev başına dökülme yedeği | 64 sözcük |
 | Görev başına dönüş yığını yedeği | 32 sözcük |
@@ -541,6 +599,39 @@ Taban periyot bir kaza sonucu bulundu: ilk sürümde 50 komut verilmişti ve
 makine kilitlendi. Zaman dilimi geçişin kendisinden kısa olunca IRQ0
 çizelgeleyicinin içinde yeniden kalkıyor, `KDON`'dan sonra hemen tekrar
 dallanıyor ve hiçbir görev tek komut bile yürütemiyor.
+
+Geçiş maliyeti ikili modeldeki 208'den 369'a çıktı: koşan görevin durumunun
+çevrilmesi, sarma denetimi ve sıranın blok adresinden geri hesaplanması. Taban
+periyot da bu yüzden 1000'den 2000'e alındı.
+
+**Çizelgeleyici hâlâ dökülmüyor** ve bu ucu ucuna sağlandı. `cizelge_sec` üç
+yerelle yazılmak zorunda: dördüncüsü (sıranın kendisi) zirveyi yediye çıkarıyor
+ve kesme yordamının iki yuvasıyla birlikte sekizi aşıyordu — ölçmeye çalıştığı
+şeyi bozan bir ölçüm aleti. Sıra artık taşınmıyor, sondaki tek bölmeyle blok
+adresinden geri hesaplanıyor. Görev tablosunun bitiş adresi de bu yüzden ayrı
+bir küresel (`cek[11]`): sarma denetimi onsuz bir çarpma, çarpma da pencerede
+bir yuva daha ister.
+
+### Uyku gerçekten dilim kazandırıyor mu?
+
+`ornekler/uyuyan_gorev.flow` iki görevi aynı duvar saati boyunca canlı tutar.
+Biri hep hesaplar, diğeri az iş yapıp `gorev_uyut(6000)` ile çekilir:
+
+```
+$ ceky kos uyuyan_gorev.bin
+yog:177316
+uyk:13853
+bag:206
+```
+
+Sayılar görevlerin **gerçekten yürüttüğü** komutlardır (çizelgeleyici her
+geçişte donanım sayacının artışını kesilen görevin bloğunda biriktirir). Uyku
+olmasaydı round-robin ikisine de yaklaşık eşit dilim verirdi; uykucu %8'inde
+kalıyor.
+
+Bir muhasebe ayrıntısı: geçişin kendi maliyeti, kesilen değil **sonraki**
+göreve yazılır (sayaç çizelgeleyicinin içinde güncelleniyor). Uykucunun 13 853
+komutunun büyük kısmı kendi işi değil, uyandığı ~20 dilimin geçiş bedelidir.
 
 ### Görev başına muhasebe
 
@@ -592,15 +683,37 @@ beklerken masaüstü de bekleyemez, iki görev birbirini kilitlerdi.
 `ornekler/gorev_selam.flow` bunu kullanır ve hiçbir VPU yazmacına dokunmadan
 terminal penceresine yazar.
 
+### Aynısı RTL'de
+
+Çekirdek yalnızca öykünücüde değil, `donanim/` altındaki Verilog uygulamasında
+da koşuyor. `cekirdek.v`'ye kesme birimi eklendi (IE, IRQ0 gönderimi, `KDON`,
+`SISTEM`, vektör 5, bağlam serileştirme), `bellek.v`'ye zamanlayıcı bloğu ve
+kesme çerçevesi penceresi. `coklu_gorev` programı RTL'de **171 478 komut**
+yürütüp 141 baytı altın modelle bit-tam aynı basıyor — paylaşılan günlükteki
+yarış deliğine kadar.
+
+İki tasarım kararı öykünücüden ayrıldı ve ikisi de RTL'in fiziksel kısıtından
+geliyor:
+
+- **Zamanlayıcı çevrim değil komut sayar.** Aynı program iki gerçeklemede
+  farklı çevrim sayısında koşar; çevrim tabanlı bir sayaç farklı komutta
+  keserdi. 3 çevrimlik bellek gecikmesiyle `coklu_gorev` 1 051 005 yerine
+  1 603 449 çevrim sürüyor ama aynı 171 478 komutu yürütüyor.
+- **Dökülme ve dönüş yığını kopyalanmaz, taşınır.** 256 dönüş + 3 584 dökülme
+  sözcüğü için gölge yazmaç yok; tahliyede taban gösterge kayar, `KDON`'da geri
+  konur. Kesme yordamı kesilen görevin verisinin üstüne değil ardına yazar.
+
+Ayrıntı ve bilinen sınırlar: [donanim/OKUBENI.md](donanim/OKUBENI.md).
+
 ### Kendi başına örnek: `ornekler/coklu_gorev.flow`
 
 Masaüstü olmadan, üç görevle:
 
 ```
 $ ceky kos coklu_gorev.bin
-AAABBBAAABBBAAABBBAABBAAABBBAAABBBAABBAAABBBAAABBB...
-gec:44
-bag:69
+AAABBBAAABBBAABBAAABBBAABBAAABBBAAABBBAABBAAABBBAABB...
+gec:46
+bag:72
 yar:1
 ```
 
@@ -3159,7 +3272,7 @@ dökülme sayacı koşu sonunda **0**'dır.
      değilken davranış hiç değişmiyor, kurulduğunda "görev bitti" oluyor.
 
 175. **Zaman dilimi 1000 komutun altına inemez.** İlk denemede 50 verildi ve
-     makine kilitlendi: ölçülen bağlam geçişi 208 komut, dilim ondan kısa
+     makine kilitlendi: o sürümde ölçülen bağlam geçişi 208 komut, dilim ondan kısa
      olunca IRQ0 çizelgeleyicinin içinde yeniden kalkıyor ve hiçbir görev tek
      komut yürütemiyor. `gorev_on_alim_ac` periyodu sessizce alttan kırpar —
      hatayı bildirecek bir yol yok, kilitlenmek ise en kötü sonuç.
@@ -3198,11 +3311,122 @@ dökülme sayacı koşu sonunda **0**'dır.
      aynı kalıyor, çizelgeleyicinin bedeli hiç ödenmiyor ve mevcut otuz
      masaüstü testi zamanlamadan etkilenmiyor.
 
-181. **RTL çekirdeği ön alımı desteklemiyor.** `donanim/cekirdek.v` kesme
-     birimini hiç içermiyordu (`SISTEM`/`KDON` tuzak üretir); zamanlayıcı
-     bloğu ve tahliye de eklenmedi. Öykünücü ile RTL arasındaki eşdeğerlik
-     testleri bu yüzden hâlâ birebir geçiyor — sınadıkları programlar kesme
-     kullanmıyor. Boşluk `DONANIM_PLANI.md`'de duruyor ve büyüdü.
+181. **RTL çekirdeği ön alımı destekliyor.** Kayıt ilk yazıldığında
+     `donanim/cekirdek.v` kesme birimini hiç içermiyordu; bring-up
+     gerekçesi "`.flow` programları kesme kullanmaz" idi ve ön alım o
+     gerekçeyi düşürdü. Birim sonradan eklendi: `IE`, IRQ0 gönderimi,
+     zamanlayıcı bloğu, tam tahliye, `KDON`, `SISTEM`, vektör 5 ve bağlam
+     serileştirme. `coklu_gorev` artık RTL'de de koşuyor — 171 478 komut,
+     141 bayt, altın modelle bit-tam aynı (kararlar 182-188).
+
+182. **RTL zamanlayıcısı çevrim değil komut sayıyor.** Çevrim tabanlı bir
+     sayaç eşdeğerliği imkânsız kılardı: aynı program öykünücüde ve RTL'de
+     farklı çevrim sayısında koşar, dolayısıyla farklı komutta kesilirdi.
+     `komut_bitti` darbesi çekirdekten gelir. Ölçüm bunu doğruluyor: 3
+     çevrimlik bellek gecikmesiyle `coklu_gorev` 1 051 005 yerine 1 603 449
+     çevrim sürüyor ama **aynı 171 478 komutu** yürütüyor ve aynı baytları
+     basıyor.
+
+183. **RTL'de dökülme ve dönüş yığını kopyalanmıyor, taşınıyor.** Öykünücünün
+     kesme çerçevesi ikisini de bir `Vec`'e kopyalar; RTL'de 256 dönüş +
+     3 584 dökülme sözcüğü için gölge yazmaç yok. İkisi de bir taban
+     göstergesiyle yeniden konumlandırılıyor — tahliyede `taban += sayac`,
+     `KDON`'da geri. Kesme yordamı kesilen görevin verisinin üstüne değil
+     ardına yazıyor; kopyalama sıfır. Görünür tek fark, yordam koşarken
+     dökülme kapasitesinin kesilen görevin işgali kadar az olması. Fiziksel
+     gerçeğe öykünücüden daha yakın.
+
+184. **RTL'de kesme çerçevesi tek derinlik.** Öykünücü 32 çerçeve yığar;
+     RTL'de bir tane var ve iç içe kesme tuzak üretiyor. Gerekçe ölçüm: IRQ
+     gönderimi `IE`'yi kapattığı için iç içe kesme yalnızca yordam içinden
+     `SISTEM` veya vektör 5 ile olabilir ve çizelgeleyici ikisini de yapmaz.
+     Gerçek bir yığın RAM'e serileştirme ister — `BAGLAM_KAYDET` altyapısı
+     zaten orada, iş bir sonraki adıma bırakıldı.
+
+185. **`BAGLAM_YUKLE` yığınları hemen taşımıyor.** Yükleme dökülme ve dönüş
+     sözcüklerini o an kopyalasaydı, kesme yordamının kendi bölgesini ezerdi
+     (yeni görevin yığını eskisinden büyük olabilir). RTL onları `KDON`
+     sırasında getiriyor, yordamın durumu zaten atılırken. Bedeli bir
+     sınırdır: `BAGLAM_YUKLE`'den sonra `BAGLAM_KAYDET` tanımsız.
+     Çizelgeleyici zaten önce kaydedip sonra yüklüyor.
+
+186. **Tahliye biti şartnamede yanlış adresteydi.** Verilen plan
+     `tam_tahliye_izni`'ni `0xFE00` bit 2'ye koyuyordu; `0xFE00` bu
+     mimaride UART verici yazmacıdır ve planın kendi başlığı biti
+     `ZAMANLAYICI_KONTROL` altında sayıyordu. Öykünücüdeki yer esas alındı:
+     `0xFE50` bit 2.
+
+187. **`KESME_SK`/`KESME_BAYRAK` çekirdek yazmacı değil, çerçeve penceresi.**
+     Plan bu ikisini "çekirdek tarafından yazılan MMIO hücreleri" diye
+     tarifliyordu. Öykünücüde ikisi de kesme yığınının tepesindeki çerçeveye
+     bakan salt okunur görünümlerdir ve çerçeve yokken 0 döner. RTL de öyle
+     yapıldı: `bellek.v` değeri çekirdekten tel üzerinden okuyor. Aradaki
+     fark gözlemlenebilir — `KDON`'dan sonra hücre 0'a dönmeli, mandal
+     olsaydı eski değeri tutardı. `donanim/tb/kesme.flow` bunu sınıyor.
+
+188. **Pin seviyesinde ayrı bir testbench yazıldı.** Çıktı eşitliği "doğru
+     sonuç" der; bir çizelgeleyici kesme hiç gönderilmeden de tesadüfen
+     doğru çıktıyı üretebilirdi. `coklu_gorev_tb.v` yolu sınıyor: gönderim
+     sayısı, her gönderimde vektör 16'nın dolaylı okunması, `BAGLAM_KAYDET`/
+     `BAGLAM_YUKLE` çağrıları, iki vektör 5 (görev bitişi) ve tahliyeli her
+     gönderimde yordamın **derinlik 0'da** uyanması — 67 ölçüm, 0 ihlal.
+
+189. **`ENGEL_ARG` ve `BEKLEME_KODU` şartnamedeki ofsetlere konmadı.**
+     Şartname ikisini `+112` ve `+113`'e koyuyor ve bloğu 114 sözcük
+     sayıyordu; o iki ofset burada `DURUM` ve `__cerceve_ptr` tarafından
+     tutuluyor — ikisi de çalışan kodun temeli. Yeni alanlar bloğun zaten
+     rezerve olan son iki sözcüğüne (`+118`, `+119`) yerleşti; blok 120
+     sözcük kaldı ve masaüstü ile testler yeniden numaralanmadı.
+
+190. **`KOSUYOR` ayrı bir durum oldu.** Koşan görevi `HAZIR` bırakmak daha
+     ucuzdu ama "hangi görev şu an işlemcide" sorusunun cevabı yalnızca
+     `AKTIF_PID`'de kalırdı. Ayrı durum, arama döngüsünü de basitleştiriyor:
+     koşan görev başta `HAZIR`'a çevriliyor, dolayısıyla "tek koşabilir görev
+     kaldı" hâli özel bir dal istemiyor — arama tam tur atıp ona dönüyor.
+
+191. **Erken bağlam geçişi için yeni komut eklenmedi.** `gorev_birak`
+     zamanlayıcı sayacını (`0xFE52`) 1'e çekiyor; bir sonraki komutta IRQ0
+     kalkıyor ve var olan ön alım yolu işliyor. Ayrı bir "çizelgele" komutu
+     ISA'ya bir opcode, RTL'e bir durum daha eklerdi. Bedeli bir sınırdır:
+     ön alım kapalıyken çekilme etkisizdir ve görev bir sonraki `IRQ0`'a
+     kadar koşmaya devam eder.
+
+192. **Bekleyen görev sayısı ayrı bir sayaçta tutuluyor.** Uyandırma taraması
+     `O(görev)`; her bağlam geçişinde koşsaydı hiç kimse beklemezken bile
+     bedeli ödenirdi. `cek[12]` bekleyen sayısıdır ve sıfırken döngü
+     kurulmaz. Değişmez kural dar: sayaç yalnızca `gorev_blokla` (artırır) ve
+     uyandıran yollar (azaltır) tarafından değişir, bir görev bloklu duruma
+     yalnızca `gorev_blokla` ile girer.
+
+193. **Çizelgeleyici üç yerelle yazılmak zorunda kaldı.** Dördüncü yerel
+     (sıranın kendisi) pencere zirvesini yediye çıkarıyor ve kesme yordamının
+     iki yuvasıyla birlikte sekizi aşıyordu; çizelgeleyicinin kendisi
+     dökülüyordu — ölçmeye çalıştığı şeyi bozan bir ölçüm aleti. Sıra artık
+     taşınmıyor, sondaki tek bölmeyle blok adresinden geri hesaplanıyor.
+     Görev tablosunun bitiş adresi de bu yüzden ayrı bir küresel: sarma
+     denetimi onsuz bir çarpma, çarpma da bir yuva daha ister.
+
+194. **Bloklama öykünücüde gecikme kazandırmıyor, yalnızca yoklamayı
+     kaldırıyor.** Hem disk hem WNIC aktarımları atomiktir — komutu yazan
+     komut dönmeden iş biter. `BLOKLU_DISK`/`BLOKLU_AG` görevleri bu yüzden
+     bir sonraki taramada zaten hazır bulunuyor. Mekanizma gerçek donanım
+     için doğru kurulmuştur; ölçülebilir kazanç `UYKU` durumundadır ve
+     `ornekler/uyuyan_gorev.flow` onu gösteriyor: uykucu görev, yoğun görevin
+     %8'i kadar komut yürütüyor.
+
+195. **`IRQ4` yordamı bağlam değiştirmiyor.** Şartname "`KDON` ile doğrudan
+     ağ görevine sıçra" diyordu. Tam tahliye biti `IRQ0` hattına bağlıdır
+     (karar 167) ve `IRQ4`'e de uygulamak hat başına bir tahliye maskesi
+     ister; tahliyesiz bir çizelgeleyici ise derin pencerede koşar. Yordam
+     yalnızca görevi `HAZIR` yapıyor, seçim bir sonraki `IRQ0`'a kalıyor.
+     Öykünücüde zaten yarışı çoğunlukla periyodik tarama kazanıyor: WNIC
+     `IRQ4`'ü, görev daha `BLOKLU_AG` işaretlenmeden kaldırıyor.
+
+196. **PID 0 boş görevdir ve bloklanamaz.** `gorev_blokla` onun için sessizce
+     etkisiz. Alınabilseydi çalıştırılabilir hiçbir görevin kalmadığı bir
+     durum oluşur ve çizelgeleyicinin `KDON` ile döneceği yer kalmazdı.
+     Ayrı bir boş görev, kod adresi ve bir PID daha isterdi; masaüstü
+     çekirdeği beklerken zaten girdiyi yokluyor ve ekranı tazeliyor.
 
 ## Yığın penceresi
 

@@ -27,7 +27,7 @@ iverilog -g2012 -o /tmp/ceky_alu.out alu.v bolucu.v tb/alu_tb.v
 vvp /tmp/ceky_alu.out | grep -v '\$finish' || true
 
 # --- Program kosulari -------------------------------------------------------
-for AD in tam_akis divmod dokulme demo; do
+for AD in tam_akis divmod dokulme demo coklu_gorev kesme uyuyan_gorev; do
     iverilog -g2012 -o /tmp/ceky_$AD.out \
         -DKOD_DOSYA=\"tb/${AD}_kod.hex\" \
         -DVERI_DOSYA=\"tb/${AD}_veri.hex\" \
@@ -39,14 +39,25 @@ for AD in tam_akis divmod dokulme demo; do
     printf '%-10s ' "$AD"
     vvp /tmp/ceky_$AD.out 2>/dev/null | grep '^RTL:' || true
     # Verilog Windows uzerinde CRLF yazar; karsilastirma satir sonundan bagimsiz.
-    if diff -q --strip-trailing-cr "tb/${AD}_beklenen.txt" "tb/${AD}_rtl.txt" > /dev/null 2>&1; then
+    # -a: coklu_gorev ciktisi bir NUL glif tasir (kilitsiz gunlukteki yaris
+    # deligi) ve diff onu ikili dosya sanip metin karsilastirmasini atlar.
+    if diff -a -q --strip-trailing-cr "tb/${AD}_beklenen.txt" "tb/${AD}_rtl.txt" > /dev/null 2>&1; then
         echo "           -> altin modelle BIREBIR ayni"
     else
         echo "           -> FARK VAR:"
-        diff --strip-trailing-cr "tb/${AD}_beklenen.txt" "tb/${AD}_rtl.txt" | head -10
+        diff -a --strip-trailing-cr "tb/${AD}_beklenen.txt" "tb/${AD}_rtl.txt" | head -10
         HATA=1
     fi
 done
+
+# --- Kesme birimi: pin seviyesinde on alim dogrulamasi ----------------------
+# Cikti esitligi "dogru sonuc" der; bu testbench "dogru yoldan" der: vektor
+# 16 dolayli okunuyor mu, cizelgeleyici derinlik 0'da mi uyaniyor, baglam
+# gercekten serilestiriliyor mu.
+iverilog -g2012 -o /tmp/ceky_coklu.out $KAYNAK tb/coklu_gorev_tb.v
+printf '%-10s ' "on alim"
+vvp /tmp/ceky_coklu.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_coklu.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
 
 # --- Ust modul: gercek UART pininden cikan bayt dizisi ----------------------
 iverilog -g2012 -o /tmp/ceky_top.out     -DKOD_DOSYA=\"tb/demo_kod.hex\"     -DVERI_DOSYA=\"tb/demo_veri.hex\"     pencere.v alu.v bolucu.v cekirdek.v bellek.v uart_tx.v ceky31.v tb/ceky31_tb.v

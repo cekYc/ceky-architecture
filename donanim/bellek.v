@@ -9,6 +9,23 @@
 //
 // `BEKLEME` parametresi harici PSRAM gecikmesini benzetir: 0 iken tek
 // cevrim, >0 iken duraklatma agi gercekten calisir.
+//
+// ZAMANLAYICI (0xFE50..0xFE52)
+//
+// Sayac **cevrim degil komut** sayar: `komut_bitti` darbesi cekirdekten gelir.
+// Boylece RTL ile oykunucu ayni komutta kesilir -- cevrim sayisi iki
+// gerceklemede farkli oldugu icin cevrim tabanli bir sayac esdegerligi
+// imkansiz kilardi.
+//
+//   0xFE50 bit 0  ETKIN   sayac ilerler
+//          bit 1  IRQ     sayac sifirlaninca IRQ0 mandali kalkar
+//          bit 2  TAHLIYE IRQ0'a dallanirken pencere tam tahliye edilir
+//   0xFE51        periyot   0xFE52  canli sayac
+//   0xFE05        eski tek yazmacli arayuz (periyot + ETKIN|IRQ)
+//
+// Zamanlayici durdurulunca (`ETKIN` dusunce) biriken IRQ0 mandali da
+// dusurulur: yoksa "zamanlayiciyi kapattim" diyen yordam bir kesme daha
+// alirdi.
 
 `default_nettype none
 
@@ -37,7 +54,18 @@ module bellek #(
     input  wire [30:0] sayac_komut,
     input  wire [30:0] sayac_dokulme,
     input  wire [30:0] sayac_dolma,
-    output reg         sayac_komut_sifirla
+    output reg         sayac_komut_sifirla,
+
+    // --- Kesme birimi --------------------------------------------------------
+    input  wire        komut_bitti,        // bir komut tamamlandi (zamanlayici darbesi)
+    input  wire        irq0_onay,          // cekirdek IRQ0'i aldi: mandali dusur
+    output wire        irq0_istek,
+    output wire        tam_tahliye_izni,   // ZAMANLAYICI_KONTROL bit 2
+    output reg         baglam_kaydet,      // 0xFE07 yazildi (bir cevrim)
+    output reg         baglam_yukle,       // 0xFE08 yazildi (bir cevrim)
+    output reg  [30:0] baglam_tcb,
+    input  wire [30:0] kesme_sk,           // cekirdegin cerceve penceresi
+    input  wire [30:0] kesme_bayrak
 );
 
     localparam MMIO_TABAN = 31'h0000_FE00;
@@ -51,6 +79,22 @@ module bellek #(
     reg [30:0] rom      [0:ROM_BOYU-1];
 
     reg kod_yazma_izni;
+
+    // --- Zamanlayici ---------------------------------------------------------
+    reg [30:0] zam_kontrol, zam_periyot, zam_sayac;
+    reg        irq0_mandal;
+
+    localparam ZAM_ETKIN   = 31'd1;
+    localparam ZAM_IRQ     = 31'd2;
+    localparam ZAM_TAHLIYE = 31'd4;
+
+    assign irq0_istek       = irq0_mandal;
+    assign tam_tahliye_izni = zam_kontrol[2];
+
+    // Bir komut bitti ve zamanlayici sayiyor mu.
+    wire zam_tik = komut_bitti && zam_kontrol[0] && (zam_periyot != 31'd0);
+    // Oykunucu once bir dusurur, sonra sifira bakar: 0 ve 1 ayni sonucu verir.
+    wire zam_dolu = zam_tik && (zam_sayac <= 31'd1);
 
     wire        kod_mu   = adres[30];
     wire [30:0] ofset    = {1'b0, adres[29:0]};
@@ -69,11 +113,24 @@ module bellek #(
             uart_yaz <= 1'b0; cikis_istek <= 1'b0;
             sayac_komut_sifirla <= 1'b0;
             kod_yazma_izni <= 1'b0;
+            zam_kontrol <= 31'd0; zam_periyot <= 31'd0; zam_sayac <= 31'd0;
+            irq0_mandal <= 1'b0;
+            baglam_kaydet <= 1'b0; baglam_yukle <= 1'b0; baglam_tcb <= 31'd0;
         end else begin
             hazir               <= 1'b0;
             uart_yaz            <= 1'b0;
             sayac_komut_sifirla <= 1'b0;
             hata                <= 3'd0;
+            baglam_kaydet       <= 1'b0;
+            baglam_yukle        <= 1'b0;
+
+            // --- Zamanlayici: komut darbesiyle ilerler -----------------------
+            if (zam_tik) begin
+                if (zam_dolu) zam_sayac <= zam_periyot;
+                else          zam_sayac <= zam_sayac - 31'd1;
+            end
+            if (zam_dolu && zam_kontrol[1]) irq0_mandal <= 1'b1;
+            if (irq0_onay)                  irq0_mandal <= 1'b0;
             // cikis_istek darbe degil, mandal: bir kez kuruldu mu yuksek kalir.
 
             if (istek && !hazir) begin
@@ -92,6 +149,28 @@ module bellek #(
                                 31'h0000_FE04: begin cikis_istek <= 1'b1; cikis_kodu <= yaz_veri; end
                                 31'h0000_FE09: sayac_komut_sifirla <= 1'b1;
                                 31'h0000_FE15: kod_yazma_izni <= (yaz_veri != 31'd0);
+                                31'h0000_FE07: begin baglam_kaydet <= 1'b1; baglam_tcb <= yaz_veri; end
+                                31'h0000_FE08: begin baglam_yukle  <= 1'b1; baglam_tcb <= yaz_veri; end
+                                // Eski tek yazmacli arayuz: periyodu kurar ve
+                                // zamanlayiciyi kesmeli kipte acar/kapatir.
+                                // TAHLIYE biti korunur -- zaman dilimini
+                                // degistirmek tahliye tercihini dusurmemeli.
+                                31'h0000_FE05: begin
+                                    zam_periyot <= yaz_veri;
+                                    zam_sayac   <= yaz_veri;
+                                    if (yaz_veri == 31'd0) begin
+                                        zam_kontrol <= zam_kontrol & ~(ZAM_ETKIN | ZAM_IRQ);
+                                        irq0_mandal <= 1'b0;
+                                    end else begin
+                                        zam_kontrol <= zam_kontrol | ZAM_ETKIN | ZAM_IRQ;
+                                    end
+                                end
+                                31'h0000_FE50: begin
+                                    zam_kontrol <= yaz_veri;
+                                    if (yaz_veri[0] == 1'b0) irq0_mandal <= 1'b0;
+                                end
+                                31'h0000_FE51: zam_periyot <= yaz_veri;
+                                31'h0000_FE52: zam_sayac   <= yaz_veri;
                                 default: ;                // tanimsiz yazmalar etkisiz
                             endcase
                         end else begin
@@ -102,6 +181,12 @@ module bellek #(
                                 31'h0000_FE0A: oku_veri <= sayac_dokulme;
                                 31'h0000_FE0B: oku_veri <= sayac_dolma;
                                 31'h0000_FE15: oku_veri <= {30'd0, kod_yazma_izni};
+                                31'h0000_FE05: oku_veri <= zam_sayac;
+                                31'h0000_FE52: oku_veri <= zam_sayac;
+                                31'h0000_FE50: oku_veri <= zam_kontrol;
+                                31'h0000_FE51: oku_veri <= zam_periyot;
+                                31'h0000_FE0E: oku_veri <= kesme_sk;
+                                31'h0000_FE0F: oku_veri <= kesme_bayrak;
                                 default: oku_veri <= 31'd0;
                             endcase
                         end
