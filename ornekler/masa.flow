@@ -10,6 +10,12 @@
 -- derlenir, W^X kapisi acilip @code[0x3000]'e enjekte edilir ve trambolinden
 -- calistirilir.
 --
+-- `kos` ile yuklenen program **ayri bir gorev** olarak baslatilir (PID 1) ve
+-- zamanlayici kesmesi masaustuyle arasinda gidip gelir: masaustu kare cizmeye
+-- devam ederken konuk arka planda ilerler. Isbirlikci surumde denetim konuk
+-- donene kadar masaustunden cikardi; simdi konugun bittigini ana dongu
+-- yoklayarak ogrenir (bkz. `kos_bitisini_yokla`).
+--
 --   ceky derle-flow kutuphane/grafik.flow ornekler/masa.flow -o masa.bin
 --   cargo run --release --features grafik -- kos --grafik masa.bin \
 --       --disk disk.img --adim 200000000
@@ -81,6 +87,13 @@
 --   ws[296]      mikro-VM sonuc hucresi
 --   ws[297..301] ag istegi icin sonlandirilmis URL tamponu
 --   ws[302]      CekyFS C-FAT onbellek durumu (0 bos, yuklu sektor + 1)
+--   ws[303..542] gorev tablosu: 2 gorev x 120 sozcuk (bkz. kutuphane/gorev.flow)
+--   ws[543..576] konuk mesaj kuyrugu: 2 baslik + 32 glif (kutuphane/mesaj.flow)
+--   ws[577]      konuk ciktisinin yazildigi sutun
+--
+-- Gorev tablosu ayri bir `alloc` degil, calisma alaninin kuyrugudur: ikinci
+-- bir taban adresi cizelgeleyiciye sabit bir adresten verilmek zorunda ve
+-- calisma alaninin tabani zaten oyle bir adres.
 --
 -- Kod tamponu pencere kaydinin icinde degil: dort satir 20 sozcuk tutuyor,
 -- kayitta ise +21..+31 arasi 11 sozcuk bos. Sartname satirlari kayit ile bir
@@ -94,6 +107,7 @@
 include "kutuphane/grafik.flow"
 include "kutuphane/ag.flow"
 include "kutuphane/cekyfs.flow"
+include "kutuphane/gorev.flow"
 
 -- ===========================================================================
 -- A. Calisma alani erisimi
@@ -337,24 +351,49 @@ flow komut_renk(cell ws, cell o) =>
 -- D2. Disk ve altprogram yukleme
 -- ===========================================================================
 
--- Telemetriyi sifirlar ve altprogrami trambolinden cagirir.
+-- Konuk gorevin cerceve yigininin ve arenasinin tabani.
 --
--- Tek argumani, hic yereli ve hic ic cagrisi vardir. Nedeni pencere
--- butcesidir: trambolinden altprograma gecildiginde pencerede duran her yuva
--- konugun yuvasindan calinir. Sayaclar burada degil, cagiranda okunur --
--- ikinci bir arguman bir yuva daha tutardi.
-flow programi_calistir(cell adres) =>
-    @io[0xFE0A] <~ 0
-    @io[0xFE09] <~ 0
-    kod_cagir(adres)
+-- Cerceve tamponlarinin (0x1_0000..0x3_57FF) hemen ustunde, masaustunun kendi
+-- cerceve yigini (0x3000) ve arenasi (0x4000) ile cakismayan bir bolge. Iki
+-- gorev ayni `__cerceve_ptr` degerini paylasamaz: cizelgeleyici hucreyi gorev
+-- basina degistirir, ama bolgeler ust uste binerse iki gorevin etkinlestirme
+-- cerceveleri birbirini ezer.
+flow konuk_cerceve_tabani() -> (cell a) =>
+    yield (0x36000)
 [: end :]
 
--- Altprogram donduktan sonra ozet satirini yazar.
+flow konuk_arena_tabani() -> (cell a) =>
+    yield (0x37000)
+[: end :]
+
+-- Konugu ayri bir gorev (PID 1) olarak baslatir ve on alimi acar.
+--
+-- Isbirlikci surumde burada `kod_cagir` vardi ve denetim konuk donene kadar
+-- masaustunden cikardi. Artik konuk kendi baglaminda uyanir: pencere bos
+-- (derinlik 0), dokulme yigini bos, donus yigini bos. Trambolinin "tabanda en
+-- fazla 4 yuva kalsin" invaryanti bu yolla kendiliginden saglanir -- gorev
+-- girisinde tabanda **hic** yuva yoktur.
+--
+-- Zaman dilimi 20000 komut: olculen baglam gecisi bedeli 208 komut, yani
+-- ~%1 ek yuk. Daha kisa bir dilim masaustunun kare cizimini gereksiz yere
+-- boler, daha uzugu konugun ilerlemesini gorunur kilmaz.
+flow gorevi_baslat(cell giris) =>
+    gorev_kur(1, 0x40000000 | giris, konuk_cerceve_tabani(), konuk_arena_tabani())
+    gorev_on_alim_ac(20000)
+[: end :]
+
+-- Konuk gorev bittikten sonra ozet satirini yazar.
 --
 -- Satir tam 20 glif ve sozcuk hizalidir: her dort gliflik sozcuk ya duz metin
 -- ya da dort hanedir. Sartnamenin degisken genislikteki "TAMAM DOK:0 K:1008K"
 -- bicimi 20 glife sigmiyordu; sabit alanli surumu sigar ve testte tam
 -- esitlikle sinanabilir.
+--
+-- Sayilar konugun **kendi** payidir, gectigi sure degil: cizelgeleyici her
+-- baglam gecisinde iki donanim sayacinin artisini kesilen gorevin blogunda
+-- biriktirir (bkz. `gorev_sayacini_isle`). Konuk masaustuyle ayni islemciyi
+-- paylassa da K ve D yalnizca onun yurutttugu komutlari ve doktugu sozcukleri
+-- sayar.
 --
 --   TAMAM D:0000  K:1008      dokulme yok
 --   BITTI D:0032  K:0133      dokulme var
@@ -393,6 +432,16 @@ flow hata_yaz(cell ws, cell o, cell p1, cell p2, cell p3) =>
 -- derleyici bu akisi @data cercevesine tahliye eder; boylece trambolinden
 -- konuga gecildiginde pencerede yalnizca ana dongunun iki yuvasi durur.
 flow komut_kos(cell ws, cell o) =>
+    -- 0. Zaten kosan bir konuk varsa reddet: DMA calisan konugun kodunun
+    -- uzerine yazardi ve W^X kapisi aciklen o konuk cizelgelenebilirdi.
+    guard gorev_durumu(1) == 0 else =>
+        girdiyi_temizle(ws, o)
+        konsol_kaydir(ws, o)
+        hata_yaz(ws, o, (": Me" as pack) as cell, ("sgul" as pack) as cell,
+                 ("" as pack) as cell)
+        yield ()
+    [: end :]
+
     -- 1. Superblok: disk gercekten CekyFS mi?
     fs_sektor_oku(0, ws + 208)
     guard ws[208 + 16] == 0x1C31F5 else =>
@@ -440,10 +489,62 @@ flow komut_kos(cell ws, cell o) =>
         yield ()
     [: end :]
 
-    programi_calistir(yukleme + giris)
-    @io[0xFE09] ~> ws[139]
-    @io[0xFE0A] ~> ws[140]
-    sonucu_yaz(ws, o)
+    -- 5. Konugu gorev olarak baslat ve don. Ozet satirini ana dongu, konuk
+    -- bittiginde yazar (bkz. kos_bitisini_yokla).
+    gorevi_baslat(yukleme + giris)
+    satir_temizle(ws, o + 27)
+    ("KOSU" as pack) as cell ~> ws[o + 27]
+    ("YOR." as pack) as cell ~> ws[o + 28]
+[: end :]
+
+-- Konugun kuyruga biraktigi bir glifi terminalin son satirina yazar.
+--
+-- Satir sonu (10) ve tasma ayni seyi yapar: konsolu bir satir kaydirir. Ekran
+-- yalnizca masaustunun elindedir; konuk buraya glif birakir, cizen odur.
+flow konuk_glifi_yaz(cell ws, cell g) =>
+    ws[133] ~> cell o
+    guard (g != 10) & (ws[577] < 20) else =>
+        konsol_kaydir(ws, o)
+        satir_temizle(ws, o + 27)
+        0 ~> ws[577]
+    [: end :]
+    guard g == 10 else =>
+        satir_glif_kur(ws, o + 27, ws[577], g)
+        (ws[577] + 1) ~> ws[577]
+    [: end :]
+[: end :]
+
+-- Kuyrukta biriken glifleri konsola dokerr. Kare basina en fazla 24 glif:
+-- konuk hizli yazarken masaustunun kare hizi dusmesin.
+flow konuk_ciktisini_al(cell ws) =>
+    0 ~> cell n
+    loop n < 24 =>
+        mesaj_oku() ~> (cell g)
+        guard g >= 0 else =>
+            24 ~> n
+        [: end :]
+        guard g < 0 else =>
+            konuk_glifi_yaz(ws, g)
+        [: end :]
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+-- Konuk gorev bitti mi diye bakar; bittiyse on alimi kapatip ozeti yazar.
+--
+-- Ana dongude her karede bir kez cagrilir. Tek argumani vardir: dongude
+-- yalnizca `ws` ve `kare` yasar, ucuncu bir yuva konugun degil ama
+-- masaustunun kendi cizim zincirinin butcesinden yenirdi.
+flow kos_bitisini_yokla(cell ws) =>
+    guard gorev_durumu(1) != 2 else =>
+        gorev_on_alim_kapat()
+        -- Konugun son sozleri: kuyrukta kalanlar ozet satirindan once dokulur.
+        konuk_ciktisini_al(ws)
+        gorev_komut_sayisi(1) ~> ws[139]
+        gorev_dokulme_sayisi(1) ~> ws[140]
+        gorev_sil(1)
+        sonucu_yaz(ws, ws[133])
+    [: end :]
 [: end :]
 
 -- "get <URL>": sanal ag kartindan kaynagi ceker ve terminale doker.
@@ -1452,9 +1553,19 @@ flow kareyi_ciz(cell ws) =>
 [: end :]
 
 entry main =>
-    alloc ws[303] in @data
+    alloc ws[578] in @data
     vpu_ac()
     masa_baslat(ws)
+
+    -- Cekirdegi kur: masaustu PID 0, konuk PID 1. Ekranin sahibi PID 0'dir
+    -- ve oyle kalir -- VPU yazmaclarina yalnizca masaustu yazar.
+    --
+    -- On alim burada acilmaz. Kosan bir konuk yokken zamanlayici susar:
+    -- masaustunun tek basina davranisi bit birebir eskisiyle ayni kalir ve
+    -- cizelgeleyicinin bedeli hic odenmez.
+    gorev_baslat(ws + 303, 2)
+    mesaj_kuyrugu_kur(ws + 543, 32)
+    0 ~> ws[577]
 
     -- Sonlu kare: penceresiz kosuda da deterministik olarak sonlanir.
     --
@@ -1474,6 +1585,8 @@ entry main =>
             [: end :]
             0 ~> ws[141]
         [: end :]
+        konuk_ciktisini_al(ws)
+        kos_bitisini_yokla(ws)
         kareyi_ciz(ws)
         kare + 1 ~> kare
     [: end :]

@@ -302,10 +302,10 @@ fn ozerk_masaustu_diskten_altprogram_kosturur() {
         cpu.adimi_calistir().expect("tuzaksiz yurumeli");
     }
 
-    // Konugun cercevesi: en uzun Collatz zinciri 1..500 icin 143'tur.
-    let f = cpu
-        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 303)
-        .expect("konuk cercevesi");
+    // Konugun cercevesi: en uzun Collatz zinciri 1..500 icin 143'tur. Konuk
+    // ayri bir gorev olarak kostugu icin `alloc`'u masaustunun arenasindan
+    // degil kendi arenasindan (`masa.flow`: konuk_arena_tabani) yer alir.
+    let f = cpu.ram_oku(0x3_7000).expect("konuk cercevesi");
     assert_eq!(f, 143, "altprogram gercekten kosmus olmali");
     assert!(cpu.calisiyor, "masaustu dongusu devam etmeli");
 }

@@ -373,6 +373,20 @@ Sözleşme uygulandı; modüller ve doğrulama sonuçları
 | `bellek.v` | ✅ adres kod çözücü, W^X, MMIO |
 | `uart_tx.v`, `ceky31.v` | ✅ pinden çıkan bayt dizisi doğrulandı |
 | Kesme birimi | ⛔ `SISTEM`/`KDON`/IRQ tuzak üretir |
+
+Kesme birimi boşluğu bu arada **büyüdü**. Öykünücü artık ön alımlı çoklu görev
+çalıştırıyor (bkz. README, *Ön alımlı çoklu görev*) ve bunun için üç yeni
+donanım parçası kullanıyor:
+
+| Parça | Adres | RTL'de |
+| --- | --- | --- |
+| Zamanlayıcı bloğu (denetim / periyot / sayaç) | `0xFE50..0xFE52` | ⛔ |
+| Kesme çerçevesi penceresi (`KESME_SK`, `KESME_BAYRAK`) | `0xFE0E`, `0xFE0F` | ⛔ |
+| IRQ0 gönderiminde tam pencere tahliyesi | `KONTROL` bit 2 | ⛔ |
+
+Üçü de kesme biriminin üstüne oturur; onsuz tek başlarına anlamsızdır.
+Eşdeğerlik testleri (`sina.sh`) yine birebir geçiyor çünkü sınadıkları dört
+program kesme kullanmıyor — RTL'in doğruluğu değil, **kapsamı** eksik.
 | Boru hattı | ⛔ çok çevrimli FSM ile bring-up yapıldı |
 | Disk / VPU / ağ | ⛔ RTL'e taşınmadı |
 

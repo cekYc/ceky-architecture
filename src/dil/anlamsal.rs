@@ -20,7 +20,7 @@
 //! raporlanır; biçim `dosya.flow: akis 'divmod': Undeclared identifier: 'x'`
 //! olur. Kesin konum istenirse AST düğümlerine `Span` eklenmesi gerekir.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ast::*;
 use super::ParseError;
@@ -46,15 +46,52 @@ pub struct AkisImzasi {
 /// gerçekler (bkz. [`crate::dil::kod_uretec`]).
 pub const GOMULU_KOD_CAGIR: &str = "kod_cagir";
 
+/// Bir akışın kod adresini değer olarak veren gömülü akış.
+///
+/// Tek argümanı bir **akış adıdır**, ifade değildir: `akis_adresi(sayac)`.
+/// Dilin başka hiçbir yerinde kod adresi bir değer değildir — `CAGIR`/`ATLA`
+/// hedefi komuta gömülüdür. Görev girişi, geri çağırma ve atlama tablosu bunu
+/// gerektirir; `kod_cagir` de zaten böyle bir adresi çalışma zamanında bekler.
+pub const GOMULU_AKIS_ADRESI: &str = "akis_adresi";
+
+/// Küresel kesme bayrağını (IE) açan gömülü akış.
+///
+/// `KES_AC`/`KES_KAP` komut kümesinde vardır ama `@io` haritasında karşılığı
+/// yoktur: IE bir yazmaç değil, işlemcinin iç durumudur. Kesmeyi yazılımdan
+/// açabilmenin başka yolu olmadığı için ikisi gömülü akış olarak sunuldu.
+pub const GOMULU_KESME_AC: &str = "kesme_ac";
+/// Küresel kesme bayrağını kapatan gömülü akış (kritik bölge).
+pub const GOMULU_KESME_KAPAT: &str = "kesme_kapat";
+
+/// Bir kesme yordamının ölçüm ve etiket adı.
+pub fn kesme_adi(vektor: u32) -> String {
+    format!("kesme_{vektor}")
+}
+
 /// Gömülü akışların adı ve imzası.
 pub fn gomulu_akislar() -> Vec<(&'static str, AkisImzasi)> {
-    vec![(
-        GOMULU_KOD_CAGIR,
-        AkisImzasi {
-            params: vec![Type::Cell],
-            returns: Vec::new(),
-        },
-    )]
+    let bos = || AkisImzasi {
+        params: Vec::new(),
+        returns: Vec::new(),
+    };
+    vec![
+        (
+            GOMULU_KOD_CAGIR,
+            AkisImzasi {
+                params: vec![Type::Cell],
+                returns: Vec::new(),
+            },
+        ),
+        (GOMULU_KESME_AC, bos()),
+        (GOMULU_KESME_KAPAT, bos()),
+        (
+            GOMULU_AKIS_ADRESI,
+            AkisImzasi {
+                params: vec![Type::Cell],
+                returns: vec![Type::Cell],
+            },
+        ),
+    ]
 }
 
 /// Bir değişkenin nerede yaşadığı.
@@ -247,6 +284,8 @@ struct Cozumleyici<'a> {
     baglam: String,
     /// İçinde bulunulan akışın dönüş tipleri (`entry` için `None`).
     donusler: Option<Vec<Type>>,
+    /// Denetlenen gövde bir kesme yordamına mı ait.
+    kesme_icinde: bool,
 }
 
 impl<'a> Cozumleyici<'a> {
@@ -257,6 +296,7 @@ impl<'a> Cozumleyici<'a> {
             kapsamlar: Vec::new(),
             baglam: String::new(),
             donusler: None,
+            kesme_icinde: false,
         }
     }
 
@@ -277,6 +317,7 @@ impl<'a> Cozumleyici<'a> {
             self.akislar.insert(ad.to_string(), imza);
         }
         let mut girisler = Vec::new();
+        let mut vektorler = HashSet::new();
         for decl in &program.declarations {
             match decl {
                 Decl::Flow(akis) => {
@@ -290,6 +331,12 @@ impl<'a> Cozumleyici<'a> {
                     }
                 }
                 Decl::Entry(giris) => girisler.push(giris.name.clone()),
+                Decl::Kesme(kesme) => {
+                    if !vektorler.insert(kesme.vektor) {
+                        self.baglam = kesme_adi(kesme.vektor);
+                        return Err(self.hata("Duplicate interrupt vector"));
+                    }
+                }
             }
         }
 
@@ -310,6 +357,7 @@ impl<'a> Cozumleyici<'a> {
             match decl {
                 Decl::Flow(akis) => self.akis_denetle(akis)?,
                 Decl::Entry(g) => self.giris_denetle(g)?,
+                Decl::Kesme(k) => self.kesme_denetle(k)?,
             }
         }
 
@@ -321,6 +369,9 @@ impl<'a> Cozumleyici<'a> {
                 }
                 Decl::Entry(g) => {
                     olculer.insert(g.name.clone(), akis_olcusu(&g.body));
+                }
+                Decl::Kesme(k) => {
+                    olculer.insert(kesme_adi(k.vektor), akis_olcusu(&k.body));
                 }
             }
         }
@@ -356,6 +407,17 @@ impl<'a> Cozumleyici<'a> {
         self.kapsamlar.clear();
         self.donusler = None;
         Ok(())
+    }
+
+    fn kesme_denetle(&mut self, kesme: &KesmeDef) -> Result<(), ParseError> {
+        self.baglam = kesme_adi(kesme.vektor);
+        self.donusler = None;
+        self.kesme_icinde = true;
+        self.kapsamlar = vec![HashMap::new()];
+        let sonuc = self.govde_denetle(&kesme.body);
+        self.kapsamlar.clear();
+        self.kesme_icinde = false;
+        sonuc
     }
 
     fn giris_denetle(&mut self, giris: &EntryDef) -> Result<(), ParseError> {
@@ -436,6 +498,11 @@ impl<'a> Cozumleyici<'a> {
         let mut tipler = Vec::with_capacity(ifadeler.len());
         for ifade in ifadeler {
             tipler.push(self.ifade_tipi(ifade)?);
+        }
+        if self.kesme_icinde {
+            // `yield` DON uretir; kesme yordamindan cikis KDON'dur ve donus
+            // yiginda bir adres yoktur.
+            return Err(self.hata("Interrupt handler cannot yield"));
         }
         let Some(beklenen) = self.donusler.clone() else {
             // `entry` icinde `yield` programi sonlandirir; imza denetimi yok.
@@ -604,6 +671,17 @@ impl<'a> Cozumleyici<'a> {
             Expr::Cast { expr, target_type } => {
                 self.ifade_tipi(expr)?;
                 Ok(target_type.clone())
+            }
+            Expr::Call { callee, args } if callee == GOMULU_AKIS_ADRESI => {
+                // Arguman bir degisken degil, bir akis adidir; kapsamda
+                // aranmaz, imza tablosunda aranir.
+                let [Expr::Identifier(ad)] = args.as_slice() else {
+                    return Err(self.hata("akis_adresi takes a single flow name"));
+                };
+                if !self.akislar.contains_key(ad) {
+                    return Err(self.hata(format!("Undeclared flow: '{ad}'")));
+                }
+                Ok(Type::Cell)
             }
             Expr::Call { callee, args } => {
                 let donusler = self.cagri_denetle(callee, args)?;

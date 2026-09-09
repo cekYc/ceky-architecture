@@ -18,6 +18,7 @@
 use super::ast::*;
 use super::lexer::{Span, Token, TokenKind};
 pub use super::ParseError;
+use crate::cpu::VEKTOR_TAVANI;
 use crate::PENCERE_BOYU;
 
 /// Şartnamenin birebir dayattığı yığın penceresi hata iletisi.
@@ -207,8 +208,9 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Flow => self.parse_flow().map(Decl::Flow),
             TokenKind::Entry => self.parse_entry().map(Decl::Entry),
+            TokenKind::Kesme => self.parse_kesme().map(Decl::Kesme),
             baska => Err(self.error(format!(
-                "'flow', 'entry' veya 'include' bekleniyordu, {} bulundu",
+                "'flow', 'entry', 'kesme' veya 'include' bekleniyordu, {} bulundu",
                 baska.adi()
             ))),
         }
@@ -254,6 +256,25 @@ impl Parser {
         let body = self.parse_stmt_list()?;
         self.expect_block_end()?;
         Ok(EntryDef { name, body })
+    }
+
+    /// `KesmeDecl ::= "kesme" INT "=>" StmtList "[:" "end" ":]"`
+    fn parse_kesme(&mut self) -> Result<KesmeDef, ParseError> {
+        self.expect(TokenKind::Kesme)?;
+        let span = self.span();
+        let TokenKind::LitInt(no) = self.advance().kind else {
+            return Err(self.error_at(span, "kesme numarasi bir tamsayi sabiti olmali"));
+        };
+        if no > VEKTOR_TAVANI {
+            return Err(self.error_at(
+                span,
+                format!("kesme numarasi 0..{VEKTOR_TAVANI} araliginda olmali: {no}"),
+            ));
+        }
+        self.expect(TokenKind::FatArrow)?;
+        let body = self.parse_stmt_list()?;
+        self.expect_block_end()?;
+        Ok(KesmeDef { vektor: no, body })
     }
 
     /// `ParamList ::= Param ("," Param)*` — `Param ::= Type IDENT`
@@ -1071,7 +1092,7 @@ mod testler {
     fn bilinmeyen_bildirim_reddedilir() {
         let h = hata("cell x\n");
         assert!(
-            h.mesaj.contains("'flow', 'entry' veya 'include' bekleniyordu"),
+            h.mesaj.contains("'flow', 'entry', 'kesme' veya 'include' bekleniyordu"),
             "bulunan: {}",
             h.mesaj
         );

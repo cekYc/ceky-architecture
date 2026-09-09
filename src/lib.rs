@@ -52,6 +52,8 @@ pub mod grafik;
 #[cfg(test)]
 mod grafik_testleri;
 #[cfg(test)]
+mod gorev_testleri;
+#[cfg(test)]
 mod donanim_vektor;
 #[cfg(test)]
 mod onyukleme_testleri;

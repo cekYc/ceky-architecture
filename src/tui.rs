@@ -461,9 +461,10 @@ fn islemci_paneli(kare: &mut Frame, ayiklayici: &HataAyiklayici, alan: Rect) {
             }
         )),
         Line::from(format!(
-            "Zamanlayici: esik {} / kalan {}",
-            cpu.zamanlayici_esigi(),
-            cpu.zamanlayici_sayaci()
+            "Zamanlayici: periyot {} / kalan {} / kontrol {:03b}",
+            cpu.zamanlayici_periyodu(),
+            cpu.zamanlayici_sayaci(),
+            cpu.zamanlayici_kontrolu()
         )),
         Line::styled(
             format!(

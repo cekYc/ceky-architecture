@@ -107,7 +107,10 @@ okunmalıdır. `bolucu.v` 31 çevrimlik olduğu için kritik yol büyük olasıl
 
 1. **Kesme birimi.** `SISTEM`/`KDON`, IRQ hatları, vektör tablosundan dolaylı
    sıçrama ve `BAGLAM_KAYDET`/`YUKLE` bağlam serileştirmesi. `mini_os.ceky` bu
-   birim gelince koşar.
+   birim gelince koşar. Öykünücü bu arada ön alımlı çizelgelemeye geçtiği için
+   listeye üç parça daha eklendi: zamanlayıcı bloğu (`0xFE50..0xFE52`), kesme
+   çerçevesi penceresi (`0xFE0E`/`0xFE0F`) ve IRQ0 gönderiminde tam pencere
+   tahliyesi. Üçü de kesme biriminin üstüne oturur.
 2. **Boru hattı.** Çok çevrimli FSM'nin üstüne 3 aşama. Aynı `sina.sh` altında
    yapılabilir: bit-tam eşitlik zaten kilitli, boru hattı onu bozmamalı.
 3. **Disk + maske ROM.** Diskten önyükleme (`ceky baslat`) RTL'e taşınırsa

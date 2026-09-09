@@ -231,6 +231,7 @@ fn include_kutuphaneyi_getirir() {
         .map(|d| match d {
             crate::dil::ast::Decl::Flow(a) => a.name.clone(),
             crate::dil::ast::Decl::Entry(g) => format!("entry {}", g.name),
+            crate::dil::ast::Decl::Kesme(k) => format!("kesme {}", k.vektor),
         })
         .collect();
     assert!(adlar.contains(&"print_int".to_string()), "{adlar:?}");

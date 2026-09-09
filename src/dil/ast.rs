@@ -163,11 +163,31 @@ pub struct EntryDef {
     pub body: Vec<Stmt>,
 }
 
+/// `kesme <vektor>` tanımı: donanım kesmesinin yordamı.
+///
+/// `flow`dan üç noktada ayrılır ve üçü de donanımdan gelir:
+///
+/// 1. `DON` ile değil `KDON` ile biter — dönüş adresi dönüş yığınında değil,
+///    kesme çerçevesindedir.
+/// 2. Çağrılamaz; parametresi, dönüşü ve `yield`'i yoktur. Tek çağıranı
+///    donanımdır.
+/// 3. `@data` etkinleştirme çerçevesi **açamaz**. Prolog kesilen görevin
+///    çerçeve yığınına biner ama `KDON`'dan önce epilog çalışmaz; açılan
+///    çerçeve sonsuza dek sızardı. Yerelleri pencereye sığmayan bir yordam
+///    bu yüzden derleme hatasıdır — işi ayrı bir `flow`a taşımak gerekir.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KesmeDef {
+    /// Vektör numarası (0..=255).
+    pub vektor: u32,
+    pub body: Vec<Stmt>,
+}
+
 /// Program düzeyindeki bildirimler.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decl {
     Flow(FlowDef),
     Entry(EntryDef),
+    Kesme(KesmeDef),
 }
 
 /// Bir kaynak dosyanın tamamı.

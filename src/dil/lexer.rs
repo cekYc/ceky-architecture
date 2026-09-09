@@ -23,6 +23,7 @@ pub enum TokenKind {
     // --- Anahtar kelimeler: akış ve fonksiyon
     Flow,
     Entry,
+    Kesme,
     Yield,
     End,
     // --- Kontrol yapıları
@@ -107,6 +108,7 @@ impl TokenKind {
         let sabit = match self {
             TokenKind::Flow => "'flow'",
             TokenKind::Entry => "'entry'",
+            TokenKind::Kesme => "'kesme'",
             TokenKind::Yield => "'yield'",
             TokenKind::End => "'end'",
             TokenKind::Loop => "'loop'",
@@ -437,6 +439,7 @@ impl<'a> Lexer<'a> {
         match metin.as_str() {
             "flow" => TokenKind::Flow,
             "entry" => TokenKind::Entry,
+            "kesme" => TokenKind::Kesme,
             "yield" => TokenKind::Yield,
             "end" => TokenKind::End,
             "loop" => TokenKind::Loop,

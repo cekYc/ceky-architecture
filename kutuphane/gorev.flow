@@ -1,0 +1,301 @@
+-- gorev.flow -- on alimli (preemptive) cok gorevli cekirdek.
+--
+-- Isbirlikci bir ana dongu, gorevleri gonullu birakislariyla dondurur. Burada
+-- birakis gonullu degildir: zamanlayici IRQ0'i kaldirir, donanim pencereyi
+-- tahliye eder ve cizelgeleyici sirayi bir sonraki goreve verir.
+--
+-- DONANIM SOZLESMESI
+--   0xFE50 bit 0  zamanlayici sayar
+--          bit 1  sayac sifirlaninca IRQ0
+--          bit 2  IRQ0'a dallanirken pencereyi tam tahliye et
+--   0xFE51        periyot (yurutulen komut cinsinden zaman dilimi)
+--   0xFE07        BAGLAM_KAYDET: kesme cercevesini yazilan TCB'ye doker
+--   0xFE08        BAGLAM_YUKLE : kesme cercevesini yazilan TCB'den kurar
+--   vektor 16     zamanlayici kesmesi -> cizelgeleyici
+--   vektor  5     donus yigini bosalmasi -> gorev bitti
+--
+-- NEDEN TAHLIYE SART
+--   Pencere kuresel bir kaynaktir. Tahliye biti kapaliyken kesme yordami
+--   kesilen gorevin penceresi uzerinde uyanir: derinlik 0 ile 8 arasinda
+--   herhangi bir sey olabilir ve cizelgeleyicinin ittigi her yuva gorevin
+--   verisini RAM'e doker. Bit acikken cerceve yigildiktan sonra pencere,
+--   dokulme yigini ve donus yigini bosaltilir; cizelgeleyici daima derinlik
+--   0'da uyanir ve `KDON` ucunu de geri getirir.
+--
+-- GOREV BLOGU (120 sozcuk)
+--   +0..111  donanim TCB'si -- bicimini 0xFE07/0xFE08 dayatir
+--     +0     SK            +1  tos_ptr        +2..9  pencere sozcukleri
+--     +10    dokulme boyu  +11 donus boyu     +12    pencere derinligi
+--     +13    kesme etkin (IE)
+--     +16    dokulme yedegi (64 sozcuk)
+--     +80    donus yigini yedegi (32 sozcuk)
+--   +112     DURUM: 0 bos, 1 hazir, 2 bitti
+--   +113     gorevin __cerceve_ptr degeri
+--   +114     gorevin __arena_ptr degeri
+--   +115     gorevin giris adresi (yeniden baslatma ve izleme icin)
+--   +116     gorevin yurutttugu toplam komut
+--   +117     gorevin sebep oldugu toplam dokulme
+--   +118..119 rezerve
+--
+-- CEKIRDEK KURESELLERI (0x0200'den baslar)
+--   Kesme yordami parametre alamaz; durumu sabit adreslerden okumak zorunda.
+--   Taban 0x0200 secildi cunku dilin kendi iki kuresel hucresi oradan
+--   adreslenebiliyor: cek[4] = 0x0204 = __cerceve_ptr, cek[256] = 0x0300 =
+--   __arena_ptr. Cizelgeleyicinin bu ikisini gorev basina degistirmesi sart --
+--   yoksa iki gorevin etkinlestirme cerceveleri ve tahsisleri ic ice girer.
+--
+--   cek[0] = 0x0200  gorev tablosunun adresi
+--   cek[1] = 0x0201  gorev sayisi
+--   cek[2] = 0x0202  aktif gorev numarasi (PID)
+--   cek[3] = 0x0203  baglam gecis sayaci
+--   cek[4] = 0x0204  __cerceve_ptr   (derleyicinin hucresi)
+--   cek[5] = 0x0205  ekranin sahibi olan PID
+--   cek[6] = 0x0206  son gecisteki komut sayaci (0xFE03) degeri
+--   cek[7] = 0x0207  son gecisteki dokulme sayaci (0xFE0A) degeri
+--   cek[8] = 0x0208  mesaj kuyrugunun adresi (bkz. kutuphane/mesaj.flow)
+--   cek[9] = 0x0209  mesaj kuyrugunun kapasitesi
+--   cek[256] = 0x0300 __arena_ptr    (derleyicinin hucresi)
+--
+-- GOREV BASINA MUHASEBE
+--   Donanimda tek bir komut ve tek bir dokulme sayaci var; ikisi de kimin
+--   adina saydigini bilmiyor. Cizelgeleyici her gecişte iki sayacin son
+--   gecisten beri artisini kesilen gorevin blogunda biriktirir. Boylece
+--   "konuk kac komut yurutttu" sorusu, konuk masaustuyle ayni islemciyi
+--   paylassa bile cevaplanabiliyor.
+--
+-- SINIRLAR
+--   Bir gorevin dokulme yigini 64, donus yigini 32 sozcugu asamaz: TCB'deki
+--   yedekleme alanlari o boyda. Asilirsa BAGLAM_KAYDET yigin tasmasi tuzagi
+--   uretir. Olcum: masa.flow ve --taban-pencere 4 ile derlenen konuklar sifir
+--   dokulmeyle calisir, yani sinir pratikte uzaktir.
+
+include "kutuphane/mesaj.flow"
+
+-- PID'in gorev blogunun adresi.
+flow gorev_blogu(cell pid) -> (cell a) =>
+    0x200 ~> cell cek
+    yield (cek[0] + (pid * 120))
+[: end :]
+
+-- Cekirdegi kurar: tabloyu bosaltir ve PID 0'i calisan gorev ilan eder.
+--
+-- PID 0 cagiranin kendisidir; bagalami zaten islemcide durdugu icin TCB'si
+-- ilk kesmede dolar. Yalnizca DURUM'u ve iki isaretcisi kurulur.
+flow gorev_baslat(cell tablo, cell sayi) =>
+    0x200 ~> cell cek
+    tablo ~> cek[0]
+    sayi ~> cek[1]
+    0 ~> cek[2]
+    0 ~> cek[3]
+    0 ~> cek[5]
+    0 ~> cek[8]
+    0 ~> cek[9]
+    0 ~> cell i
+    loop i < (sayi * 120) =>
+        0 ~> tablo[i]
+        i + 1 ~> i
+    [: end :]
+    1 ~> tablo[112]
+    cek[4] ~> tablo[113]
+    cek[256] ~> tablo[114]
+[: end :]
+
+-- Zaman dilimini kurar ve on alimi acar.
+--
+-- Periyot 1000 komutun altina indirilmez. Olculen baglam gecisi maliyeti 208
+-- komuttur (bkz. gorev_baglam_gecisi_olcusu testi); zaman dilimi bundan kisa
+-- olursa zamanlayici cizelgeleyicinin kendi icinde tekrar tasar, IRQ0 hemen
+-- yeniden kalkar ve hicbir gorev tek komut bile yurutemez. Ilk surumde
+-- periyot 50 verilmisti ve makine tam boyle kilitlendi. Sinir sessizce
+-- uygulanir: hatayi bildirecek bir yol yok, kilitlenmek ise en kotu sonuc.
+flow gorev_on_alim_ac(cell periyot) =>
+    periyot ~> cell p
+    guard p >= 1000 else =>
+        1000 ~> p
+    [: end :]
+    @io[0xFE51] <~ p
+    @io[0xFE52] <~ p
+    -- Muhasebe cizgisi: ilk gecisin farki buradan olculur, yoksa acilistan
+    -- beri gecen her sey ilk kesilen goreve yazilirdi.
+    0x200 ~> cell cek
+    @io[0xFE03] ~> cek[6]
+    @io[0xFE0A] ~> cek[7]
+    @io[0xFE50] <~ 7
+    kesme_ac()
+[: end :]
+
+-- On alimi kapatir. Kritik bolgeler icin: zamanlayiciyi durdurmak biriken
+-- IRQ0'i da dusurur, dolayisiyla acildiginda gecikmis bir kesme patlamaz.
+--
+-- Denetim yazmaci sifirlanmaz, yalnizca TAHLIYE biti birakilir: tahliye bir
+-- tercih, sayma ise bir durumdur. Ikisini ayni yazma ile silmek, sonraki
+-- `gorev_on_alim_ac` cagrisina kadar cizelgeleyiciyi sessizce derin pencerede
+-- uyandirabilirdi.
+flow gorev_on_alim_kapat() =>
+    kesme_kapat()
+    @io[0xFE50] <~ 4
+[: end :]
+
+-- Bos bir gorev blogunu calistirilmaya hazir hale getirir.
+--
+-- TCB sifirlanmis bir islemci durumu tasir: pencere bos, dokulme yok, donus
+-- yigini bos. Donus yiginin bos olmasi kasitlidir -- gorev en dis
+-- cercevesinden dondugunde `DON` bos yigina duser, donanim vektor 5'i kaldirir
+-- ve cekirdek gorevi bitmis sayar.
+--
+-- IE (+13) 1 kurulur: gorev on alinabilir olmali. Sifir kalsaydi gorev
+-- pencereyi ele gecirir ve bir daha birakmazdi.
+flow gorev_kur(cell pid, cell giris, cell cerceve, cell arena) =>
+    gorev_blogu(pid) ~> (cell b)
+    0 ~> cell i
+    loop i < 120 =>
+        0 ~> b[i]
+        i + 1 ~> i
+    [: end :]
+    giris ~> b[0]
+    1 ~> b[13]
+    1 ~> b[112]
+    cerceve ~> b[113]
+    arena ~> b[114]
+    giris ~> b[115]
+[: end :]
+
+-- Gorevin durumu: 0 bos, 1 hazir, 2 bitti.
+flow gorev_durumu(cell pid) -> (cell d) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[112])
+[: end :]
+
+-- Bitmis bir gorevin blogunu bosaltir.
+flow gorev_sil(cell pid) =>
+    gorev_blogu(pid) ~> (cell b)
+    0 ~> b[112]
+[: end :]
+
+-- Gorevin yurutttugu toplam komut sayisi.
+flow gorev_komut_sayisi(cell pid) -> (cell n) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[116])
+[: end :]
+
+-- Gorevin sebep oldugu toplam dokulme sozcugu.
+flow gorev_dokulme_sayisi(cell pid) -> (cell n) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[117])
+[: end :]
+
+-- Kesilen gorevin komut ve dokulme paylarini blogunda biriktirir.
+--
+-- Ayri bir akis: ifadeler kesme yordaminin penceresinde degerlendirilseydi
+-- derinlik sekizi asar ve cizelgeleyicinin kendisi dokulurdu -- olcmeye
+-- calistigi seyi bozan bir olcum aleti.
+--
+-- 0xFE03 serbest kosan sayactir, sifirlanamaz; 0xFE0A ise sifirlanabilir ve
+-- masaustu mikro-derleyici olcumunde sifirliyor. Sayac geriye gittiginde o
+-- ornek atlanir: bir ornegi kaybetmek, negatif bir farki toplamaya
+-- yedirmekten iyidir.
+flow gorev_sayacini_isle(cell b) =>
+    0x200 ~> cell cek
+    (b[116] + (@io[0xFE03] - cek[6])) ~> b[116]
+    guard @io[0xFE0A] < cek[7] else =>
+        (b[117] + (@io[0xFE0A] - cek[7])) ~> b[117]
+    [: end :]
+    @io[0xFE03] ~> cek[6]
+    @io[0xFE0A] ~> cek[7]
+[: end :]
+
+-- Simdiye kadarki baglam gecisi sayisi.
+flow gorev_gecis_sayisi() -> (cell n) =>
+    0x200 ~> cell cek
+    yield (cek[3])
+[: end :]
+
+-- Ekrana yazma hakkini tasiyan PID.
+--
+-- Donanimda ayricalik seviyesi yok: bu kilit isbirlikcidir. Konuk programlar
+-- VPU yazmaclarina dogrudan yazmamaya soz verir; masaustu cekirdegi (PID 0)
+-- tek cizen surectir. Zorlayici bir koruma icin islemciye kullanici/denetci
+-- ayrimi eklemek gerekir.
+flow vpu_sahibi() -> (cell pid) =>
+    0x200 ~> cell cek
+    yield (cek[5])
+[: end :]
+
+-- Siradaki hazir gorevi secer ve aktif PID'i gunceller.
+--
+-- Ayri bir akistir cunku kesme yordami ondan **once** kesilen gorevin
+-- cerceve isaretcisini yedeklemis, ondan **sonra** yeni gorevinkini
+-- yerlestirmis olmalidir: bu akisin prologu ile epilogu kesilen gorevin
+-- cerceve yiginina biner ve dengelidir; arada isaretci degistirilseydi epilog
+-- yanlis gorevin yiginindan okurdu.
+--
+-- PID 0 daima hazir kabul edilir; tam tur atip kimseyi bulamayan arama ona
+-- doner. Bos gecis (ayni goreve donmek) da gecerlidir: tek hazir gorev
+-- kaldiginda zaman dilimi ona kalir.
+flow cizelge_sec() =>
+    0x200 ~> cell cek
+    cek[2] ~> cell sira
+    0 ~> cell i
+    loop i < cek[1] =>
+        ((sira + 1) % cek[1]) ~> sira
+        -- Blok adresi burada satir ici hesaplanir: `gorev_blogu` cagrisi her
+        -- yinelemede bir CAGIR/DON cifti daha ekler ve bu dongu baglam
+        -- gecisinin sicak yoludur.
+        (cek[0] + (sira * 120)) ~> cell b
+        guard b[112] != 1 else =>
+            cek[1] ~> i
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    sira ~> cek[2]
+    (cek[3] + 1) ~> cek[3]
+[: end :]
+
+-- Zamanlayici kesmesi: baglam gecisi.
+--
+-- Uc bolum de burada, cerceve acmayan bir yordamda durmak zorunda. Kaydetme
+-- (1) ile yukleme (3) arasindaki tek cagri secim yapan akistir; o da cerceve
+-- isaretcisine dokunmaz.
+kesme 16 =>
+    0x200 ~> cell cek
+    guard cek[1] == 0 else =>
+        -- 1. Kesilen gorevi dondur.
+        (cek[0] + (cek[2] * 120)) ~> cell b
+        @io[0xFE07] <~ b
+        cek[4] ~> b[113]
+        cek[256] ~> b[114]
+        gorev_sayacini_isle(b)
+        -- 2. Sirayi devret.
+        cizelge_sec()
+        -- 3. Secilen gorevi yukle; KDON onu kaldigi yerden uyandirir.
+        (cek[0] + (cek[2] * 120)) ~> b
+        b[113] ~> cek[4]
+        b[114] ~> cek[256]
+        @io[0xFE08] <~ b
+    [: end :]
+[: end :]
+
+-- Donus yigini bosalmasi: gorev en dis cercevesinden dondu, yani bitti.
+--
+-- Bagalam kaydedilmez -- geri donulecek bir gorev kalmadi. Blok DURUM 2 ile
+-- isaretlenir; onu baslatan gorev bunu yoklayarak ogrenir.
+kesme 5 =>
+    0x200 ~> cell cek
+    -- PID 0 cekirdegin kendisidir ve bitmez. Oradan gelen bir bosalma
+    -- dengelenmemis bir `DON` demektir, yani cekirdek hatasi: gorev gibi
+    -- isaretlemek hatayi susturur ve makineyi bozuk bir baglama dondururdu.
+    -- Vektor kurulmadan onceki davranis neyse o korunur -- makine durur.
+    guard cek[2] != 0 else =>
+        @io[0xFE04] <~ 5
+    [: end :]
+    guard cek[1] == 0 else =>
+        (cek[0] + (cek[2] * 120)) ~> cell b
+        2 ~> b[112]
+        gorev_sayacini_isle(b)
+        cizelge_sec()
+        (cek[0] + (cek[2] * 120)) ~> b
+        b[113] ~> cek[4]
+        b[114] ~> cek[256]
+        @io[0xFE08] <~ b
+    [: end :]
+[: end :]

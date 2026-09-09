@@ -19,6 +19,8 @@
 //! | `0xFE09` | `SAYAC_KOMUT` | son sıfırlamadan beri yürütülen komut sayısı | sayacı sıfırlar |
 //! | `0xFE0A` | `SAYAC_DOKULME` | pencereden RAM'e dökülen sözcük sayısı | sayacı sıfırlar |
 //! | `0xFE0B` | `SAYAC_DOLMA` | RAM'den pencereye çekilen sözcük sayısı | sayacı sıfırlar |
+//! | `0xFE0E` | `KESME_SK` | kesilen görevin `SK`'si (çerçeve yoksa 0) | etkisiz |
+//! | `0xFE0F` | `KESME_BAYRAK` | bit 0 önceki IE, bit 1 tahliye edildi, bit 8+ kesilen derinlik | etkisiz |
 //! | `0xFE10` | `DISK_SEKTOR` | hedef sektör (LBA) | hedef sektörü seçer |
 //! | `0xFE11` | `DISK_RAM_HEDEF` | aktarım adresi | aktarım adresini belirler |
 //! | `0xFE12` | `DISK_KOMUT` | daima 0 | 1 = diskten oku, 2 = diske yaz |
@@ -47,6 +49,9 @@
 //! | `0xFE42` | `FARE_DURUM` | bit 0 sol, bit 1 sağ düğme | etkisiz |
 //! | `0xFE43` | `KLAVYE_KOD` | kuyruktaki en eski glif (okuma onu düşürür) | etkisiz |
 //! | `0xFE44` | `GIRDI_DURUM` | bit 0 klavye hazır, bit 1 fare değişti | etkisiz |
+//! | `0xFE50` | `ZAMANLAYICI_KONTROL` | denetim bitleri | bit 0 etkin, bit 1 IRQ0 izni, bit 2 tam tahliye |
+//! | `0xFE51` | `ZAMANLAYICI_PERIYOT` | kesme periyodu (komut) | periyodu kurar |
+//! | `0xFE52` | `ZAMANLAYICI_SAYAC` | kalan geri sayım | sayacı doğrudan kurar |
 //!
 //! Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları
 //! etkisizdir.
@@ -89,6 +94,25 @@ pub const MMIO_KESME_MASKESI: u32 = 0x0000_FE06;
 pub const MMIO_BAGLAM_KAYDET: u32 = 0x0000_FE07;
 /// Kesme dönüş çerçevesini yazılan TCB adresinden yükler.
 pub const MMIO_BAGLAM_YUKLE: u32 = 0x0000_FE08;
+
+// --- Kesme çerçevesi penceresi -----------------------------------------------
+//
+// İkisi de salt okunurdur ve kesme yığınının **tepesindeki** çerçeveye bakar.
+// Çizelgeleyici bağlamı `BAGLAM_KAYDET` ile TCB'ye döktüğü için bu iki yazmaç
+// olmadan da çalışır; kesilen görevin nerede olduğunu TCB'yi okumadan
+// öğrenmek (izleme, çekirdek-içi kesildi mi denetimi) için vardır.
+
+/// Kesilen görevin `SK`'si; kesme çerçevesi yoksa 0.
+pub const MMIO_KESME_SK: u32 = 0x0000_FE0E;
+/// Kesme çerçevesinin bayrakları.
+pub const MMIO_KESME_BAYRAK: u32 = 0x0000_FE0F;
+
+/// `KESME_BAYRAK` bit 0: kesilmeden önceki IE değeri.
+pub const KESME_BAYRAK_IE: u32 = 1 << 0;
+/// `KESME_BAYRAK` bit 1: bu kesmeye girilirken pencere tahliye edildi.
+pub const KESME_BAYRAK_TAHLIYE: u32 = 1 << 1;
+/// `KESME_BAYRAK` bit 8+: kesilen görevin pencere derinliği.
+pub const KESME_BAYRAK_DERINLIK_KAYDIRMA: u32 = 8;
 
 // --- Profilleme sayaçları ----------------------------------------------------
 //
@@ -191,6 +215,40 @@ pub const MMIO_KLAVYE_KOD: u32 = 0x0000_FE43;
 /// Fare bayrağı okundukça temizlenir; "son yoklamadan beri değişti" anlamı
 /// taşır.
 pub const MMIO_GIRDI_DURUM: u32 = 0x0000_FE44;
+
+// --- Zamanlayıcı bloğu -------------------------------------------------------
+//
+// Zamanlayıcının kendisi `ZAMANLAYICI_ESIK` (0xFE05) ile birlikte gelmişti;
+// orada denetim, periyot ve sayaç tek yazmaca sıkışıktı. Ön alımlı (preemptive)
+// çizelgeleme üçünü ayırmayı gerektirdi: çekirdek zamanlayıcıyı periyodu
+// unutmadan durdurabilmeli (kritik bölge), kesme üretmeden saydırabilmeli
+// (yoklamalı ölçüm) ve sayacı doğrudan kurabilmeli (bir görevin zaman dilimini
+// uzatmak). 0xFE05 bu blok üzerinde çalışan bir uyumluluk takma adı olarak
+// kaldı.
+//
+// Sayaç birimi **yürütülen komuttur**, saat vuruşu değil: öykünücünün tek
+// zaman ölçüsü komut sayacıdır (bkz. `ZAMANLAYICI`, 0xFE03).
+
+/// Zamanlayıcı denetim bitleri.
+pub const MMIO_ZAMANLAYICI_KONTROL: u32 = 0x0000_FE50;
+/// Kesmenin kaç komutta bir tetikleneceği; 0 zamanlayıcıyı susturur.
+pub const MMIO_ZAMANLAYICI_PERIYOT: u32 = 0x0000_FE51;
+/// Canlı geri sayım değeri; okunabilir ve yazılabilir.
+pub const MMIO_ZAMANLAYICI_SAYAC: u32 = 0x0000_FE52;
+
+/// `ZAMANLAYICI_KONTROL` bit 0: sayaç ilerlesin.
+pub const ZAMANLAYICI_ETKIN: u32 = 1 << 0;
+/// `ZAMANLAYICI_KONTROL` bit 1: sayaç sıfırlandığında IRQ0 kaldırılsın.
+pub const ZAMANLAYICI_IRQ: u32 = 1 << 1;
+/// `ZAMANLAYICI_KONTROL` bit 2: IRQ0'a dallanırken pencere tam tahliye edilsin.
+///
+/// Ön alımlı çekirdeğin tek donanım isteği budur. Bit kapalıyken kesme
+/// yordamı kesilen görevin penceresi üzerinde çalışır — derinlik 0..8 arasında
+/// herhangi bir şey olabilir ve çizelgeleyicinin ittiği her yuva görevin
+/// verisini RAM'e döker. Bit açıkken çerçeve yığıldıktan **sonra** pencere,
+/// dökülme yığını ve dönüş yığını boşaltılır: çizelgeleyici daima derinlik
+/// 0'da, tertemiz bir yığınla uyanır. `KDON` üçünü de çerçeveden geri yükler.
+pub const ZAMANLAYICI_TAHLIYE: u32 = 1 << 2;
 
 pub use girdi::{
     Fare, Klavye, FARE_SAG, FARE_SOL, GIRDI_FARE_DEGISTI, GIRDI_KLAVYE_HAZIR,

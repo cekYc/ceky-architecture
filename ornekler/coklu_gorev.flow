@@ -1,0 +1,144 @@
+-- coklu_gorev.flow -- on alimli cizelgelemenin uctan uca gosterimi.
+--
+-- Uc gorev ayni islemciyi paylasir:
+--   PID 0  ana program: gorevleri kurar, bitmelerini bekler, gunlugu basar
+--   PID 1  gorev A: gunluge 'A' yazar
+--   PID 2  gorev B: gunluge 'B' yazar
+--
+-- A ve B birbirini beklemez, birbirine haber vermez ve gonullu olarak
+-- birakmaz: ikisi de düz bir sayma dongusudur. Aralarindaki gecis yalnizca
+-- zamanlayici kesmesiyle olur, dolayisiyla gunlukteki her 'A'->'B' degisimi
+-- bir on alimin kanitidir.
+--
+-- BELLEK
+--   0x2000  gunluk yazma indeksi
+--   0x2001+ gunluk (glif dizisi)
+--   0x2400  gorev A'nin cerceve yigini    0x2800  gorev A'nin arenasi
+--   0x2C00  gorev B'nin cerceve yigini    0x3000'e kadar
+--
+--   Gorevlerin cerceve yiginlari ayri olmak zorunda: `__cerceve_ptr` tek bir
+--   kuresel hucredir ve iki gorev onu paylassaydi etkinlestirme cerceveleri
+--   ic ice girerdi. Cizelgeleyici hucreyi gorev basina degistirir; buradaki
+--   adresler o degerlerin baslangicidir.
+
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+-- Gunluge bir glif ekler. Tampon dolduysa sessizce birakir.
+--
+-- KILITSIZ VE BU KASITLI. Iki gorev ayni tamponu paylasir; on alim iki
+-- satirin arasina duser:
+--
+--   A  `1 + p[0]` degerini hesaplar (indeks n)   <-- burada on alinir
+--   B  n, n+1, n+2 yazar, p[0] artik n+3
+--   A  uyanir, n'e yazar (B'nin yazdigini ezer), sonra p[0]+1 = n+4 yazar
+--
+-- Sonuc: n+3 hicbir zaman yazilmaz ve gunlukte sifir kalan bir delik olur.
+-- Programin bastigi ucuncu sayi ("yar") tam olarak bu deliklerin sayisidir.
+-- Deger zamanlamaya baglidir: cizelgeleyici bir komut kisalinca kesme baska
+-- yere duser ve delik olusmayabilir. Sifir gormek yarisin olmadigini degil, o
+-- kosuda denk gelmedigini gosterir -- kilitsiz paylasimin tam olarak sorunu
+-- da budur.
+flow gunluk_yaz(cell g) =>
+    0x2000 ~> cell p
+    guard p[0] >= 200 else =>
+        g ~> p[1 + p[0]]
+        (p[0] + 1) ~> p[0]
+    [: end :]
+[: end :]
+
+-- Gorev A: 60 kez gunluge yazar, arada oyalanir.
+--
+-- Oyalanma dongusu zaman diliminden uzun olmali; yoksa gorev iki kesme
+-- arasinda bitirir ve on alim gozlemlenemez.
+flow gorev_a() =>
+    0 ~> cell n
+    loop n < 60 =>
+        gunluk_yaz(65)
+        0 ~> cell i
+        loop i < 40 =>
+            i + 1 ~> i
+        [: end :]
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+-- Gorev B: ayni is, farkli glif.
+flow gorev_b() =>
+    0 ~> cell n
+    loop n < 60 =>
+        gunluk_yaz(66)
+        0 ~> cell i
+        loop i < 40 =>
+            i + 1 ~> i
+        [: end :]
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+-- Gunlukteki komsu farkli glif ciftlerini sayar: her biri bir on alimdir.
+flow gecis_sayisi() -> (cell n) =>
+    0x2000 ~> cell p
+    0 ~> cell say
+    1 ~> cell i
+    loop i < p[0] =>
+        guard p[1 + i] == p[i] else =>
+            say + 1 ~> say
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    yield (say)
+[: end :]
+
+-- Gunlukteki hic yazilmamis yuvalari sayar: kilitsiz paylasimin kaybi.
+flow delik_sayisi() -> (cell n) =>
+    0x2000 ~> cell p
+    0 ~> cell say
+    0 ~> cell i
+    loop i < p[0] =>
+        guard p[1 + i] != 0 else =>
+            say + 1 ~> say
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    yield (say)
+[: end :]
+
+entry main =>
+    alloc tablo[360] in @data
+    0x2000 ~> cell p
+    0 ~> p[0]
+
+    gorev_baslat(tablo, 3)
+    gorev_kur(1, akis_adresi(gorev_a), 0x2400, 0x2800)
+    gorev_kur(2, akis_adresi(gorev_b), 0x2C00, 0x2E00)
+    gorev_on_alim_ac(2000)
+
+    -- Iki gorev de bitene kadar bekle. Bekleme dongusu de on alinir: bu
+    -- gorev sirasini birakmasa A ve B hic calisamazdi.
+    loop (gorev_durumu(1) == 1) | (gorev_durumu(2) == 1) =>
+        0 ~> cell bos
+    [: end :]
+    gorev_on_alim_kapat()
+
+    -- Gunlugu ve olcumleri bas.
+    0 ~> cell i
+    loop i < p[0] =>
+        put_glyph(p[1 + i] as glyph)
+        i + 1 ~> i
+    [: end :]
+    print_nl()
+    print_pack("gec:" as pack)
+    gecis_sayisi() ~> (cell g)
+    print_int(g)
+    print_nl()
+    print_pack("bag:" as pack)
+    gorev_gecis_sayisi() ~> (cell b)
+    print_int(b)
+    print_nl()
+    print_pack("yar:" as pack)
+    delik_sayisi() ~> (cell y)
+    print_int(y)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]

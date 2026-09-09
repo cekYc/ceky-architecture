@@ -931,6 +931,48 @@ fn masa_diski() -> DiskAygiti {
     masa_diski_delikli(1)
 }
 
+/// `masa_diski`'na ek olarak mesaj kuyruğunu kullanan konuğu da taşır.
+fn mesajli_disk() -> DiskAygiti {
+    use crate::cekyfs_imaji::{imaj_uret, Dugum};
+    let kok = Dugum::dizin().ekle(
+        "SELAMG",
+        Dugum::program(altprogram("ornekler/gorev_selam.flow", 0)),
+    );
+    let imaj = imaj_uret(&kok, 512, 1).expect("imaj uretilmeli");
+    DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali")
+}
+
+/// Konuk, ekrana kendisi yazmaz: kuyruğa bırakır, masaüstü çizer.
+///
+/// Şartname §5'in "ekranı donanım düzeyinde çizen tek süreç PID 0'dır"
+/// kuralının uçtan uca kanıtı. Konuk hiçbir VPU yazmacına dokunmaz; yine de
+/// yazdığı metin terminal penceresinde belirir.
+#[test]
+fn masa_konuk_ciktisini_mesaj_kuyrugundan_konsola_doker() {
+    let cpu = masa_kos_diskli(
+        &[
+            tus_adimi("kos SELAMG\n", KOS_ADIMI),
+            adim(300, 200, 0, KARE),
+        ],
+        Some(mesajli_disk()),
+    );
+    // Konugun ilk satiri konsolda gorunmeli. Ozet satiri (SATIR3) en son
+    // yazildigi icin konugun metni yukari kaymis olur.
+    let satirlar = [
+        satir_metni(&cpu, 1, WS_SATIR1),
+        satir_metni(&cpu, 1, WS_SATIR2),
+        satir_metni(&cpu, 1, WS_SATIR3),
+    ];
+    assert!(
+        satirlar.iter().any(|s| s.contains("GOREV 1: SELAM")),
+        "konugun mesaji konsola dokulmeli: {satirlar:?}"
+    );
+    assert!(
+        satirlar.iter().any(|s| s.contains("TOPLAM 07998000")),
+        "konugun hesabi konsola dokulmeli: {satirlar:?}"
+    );
+}
+
 fn masa_diski_delikli(delik: u32) -> DiskAygiti {
     use crate::cekyfs_imaji::{imaj_uret, Dugum};
     let kok = Dugum::dizin()
@@ -953,6 +995,12 @@ fn masa_diski_delikli(delik: u32) -> DiskAygiti {
 /// Altprogram koşusu için adım bütçesi: COLLATZ tek başına ~1,4 milyon
 /// komut yürütüyor, sonrasında masaüstü birkaç kare daha çizmeli.
 const KOS_ADIMI: u64 = 8_000_000;
+
+/// Konuk görevin arenasının tabanı (`masa.flow`: `konuk_arena_tabani`).
+///
+/// Her görevin kendi `__arena_ptr` değeri vardır; konuğun `alloc`'u
+/// masaüstünün arenasından değil buradan yer alır.
+const KONUK_ARENA: u32 = 0x3_7000;
 
 #[test]
 fn masa_kos_bilinmeyen_programi_bildirir() {
@@ -988,12 +1036,13 @@ fn masa_kos_kucuk_harfli_adi_da_bulur() {
     assert_eq!(satir.len(), 20, "ozet satiri yazilmali: {satir}");
     assert!(!satir.starts_with("HATA"), "kucuk harfli ad bulunmali: {satir}");
 
-    // SELAM --taban-pencere olmadan derlendi: standart kutuphanenin cagri
-    // zinciri masaustunun altinda kalan yuvalara sigmaz ve dokulur. COLLATZ
-    // ile arasindaki fark butcelemenin ta kendisidir.
-    assert!(satir.starts_with("BITTI"), "dokulme beklenirdi: {satir}");
-    let dokulme: u32 = satir[8..12].parse().expect("dort hane onluk");
-    assert!(dokulme > 0, "satir: {satir}");
+    // SELAM `--taban-pencere` olmadan derlendi ve isbirlikci surumde
+    // dokuluyordu: trambolinden girildiginde pencerenin tabaninda cagiranin
+    // uc yuvasi duruyor, standart kutuphanenin cagri zinciri kalan bese
+    // sigmiyordu. Gorev olarak baslatilan konuk ise **bos** pencerede uyanir
+    // (donanim tahliyesi), sekiz yuvanin tamami onundur ve ayni program artik
+    // hic dokulmez. Taban pencere vergisi kalkti.
+    assert!(satir.starts_with("TAMAM D:0000"), "dokulme kalmamali: {satir}");
 }
 
 #[test]
@@ -1052,10 +1101,9 @@ fn masa_kos_altprogrami_calistirip_geri_doner() {
     assert!(bin_komut > 100, "COLLATZ en az 100 bin komut yurutmeli: {satir}");
 
     // Altprogram COLLATZ zincirini gercekten hesaplamis olmali: en uzun zincir
-    // 1..500 icin 143'tur (n = 327).
-    let f = cpu
-        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 303)
-        .expect("collatz cercevesi");
+    // 1..500 icin 143'tur (n = 327). Konugun `alloc`'u masaustunun arenasindan
+    // degil kendi arenasindan yer alir.
+    let f = cpu.ram_oku(KONUK_ARENA).expect("collatz cercevesi");
     assert_eq!(f, 143, "1..500 arasindaki en uzun Collatz zinciri");
 
     // Masaustu dongusu kirilmadan devam etmeli.
@@ -1098,6 +1146,78 @@ fn masa_kos_pencere_butunlugunu_bozmaz() {
         ekran_pikseli(&cpu, KONSOL_X, KONSOL_ISTEM_Y),
         murekkep,
         "'>' istemi yerinde"
+    );
+}
+
+/// Görev tablosundaki `pid` bloğunun `+alan` sözcüğü.
+///
+/// Tablo çalışma alanının kuyruğundadır (`masa.flow`: `ws[303..542]`).
+fn gorev_alani(cpu: &Cpu, pid: u32, alan: u32) -> u32 {
+    ws_oku(cpu, 303 + pid * 120 + alan)
+}
+
+/// Ön alımın asıl kanıtı: masaüstü, konuk koşarken kare çizmeye devam eder.
+///
+/// İşbirlikçi sürümde `kos` denetimi konuk dönene kadar masaüstünden çıkarırdı
+/// — ekran donardı. Test konuk görevin doğduğu ve öldüğü anları yakalar ve
+/// arada masaüstünün kaç kare taradığını sayar.
+#[test]
+fn masa_kos_konuk_kosarken_masaustu_kare_cizmeye_devam_eder() {
+    let mut cpu = masa_kos_diskli(&[], Some(masa_diski()));
+    for glif in "kos COLLATZ\n".bytes() {
+        cpu.klavye_tus_bas(glif as u32);
+    }
+
+    let mut baslangic_kare = None;
+    let mut bitis_kare = None;
+    let mut azami_gecis = 0u32;
+    for _ in 0..20_000_000 {
+        if !cpu.calisiyor {
+            break;
+        }
+        cpu.adimi_calistir().expect("tuzaksiz yurumeli");
+        // Cekirdegin baglam gecisi sayaci (gorev.flow: cek[3]).
+        azami_gecis = azami_gecis.max(cpu.ram_oku(0x203).unwrap_or(0));
+        let durum = gorev_alani(&cpu, 1, 112);
+        let kare = cpu.bellek_oku(MMIO_VPU_KARE_SAYAC).unwrap_or(0);
+        if durum == 1 && baslangic_kare.is_none() {
+            baslangic_kare = Some(kare);
+        }
+        if durum == 2 && baslangic_kare.is_some() && bitis_kare.is_none() {
+            bitis_kare = Some(kare);
+            break;
+        }
+    }
+
+    let bas = baslangic_kare.expect("konuk gorevi hic dogmadi");
+    let son = bitis_kare.expect("konuk gorevi hic bitmedi");
+    assert!(
+        son > bas,
+        "konuk kosarken masaustu en az bir kare cizmeliydi ({bas} -> {son})"
+    );
+    assert!(
+        azami_gecis >= 4,
+        "konugun omru boyunca birkac baglam gecisi olmali: {azami_gecis}"
+    );
+}
+
+/// Konuk çalışırken ikinci bir `kos` reddedilir.
+///
+/// DMA çalışan konuğun kodunun üzerine yazardı; dahası W^X kapısı açıkken o
+/// konuk çizelgelenebilirdi.
+#[test]
+fn masa_kos_kosan_konuk_varken_ikinci_istegi_reddeder() {
+    let cpu = masa_kos_diskli(
+        &[
+            tus_adimi("kos COLLATZ\n", 220_000),
+            tus_adimi("kos SELAM\n", 220_000),
+        ],
+        Some(masa_diski()),
+    );
+    assert_eq!(
+        satir_metni(&cpu, 1, WS_SATIR3),
+        "HATA: Mesgul",
+        "kosan konuk varken ikinci istek reddedilmeli"
     );
 }
 
@@ -1144,9 +1264,7 @@ fn masa_kos_parcalanmis_dosyayi_zincirle_yukler() {
     );
 
     // Konugun cercevesi: en uzun Collatz zinciri 1..500 icin 143'tur.
-    let f = cpu
-        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 303)
-        .expect("konuk cercevesi");
+    let f = cpu.ram_oku(KONUK_ARENA).expect("konuk cercevesi");
     assert_eq!(f, 143, "parcali yuklenen program dogru calismali");
 
     // Yuklenen kod ikilinin kendisiyle sozcuk sozcuk ayni olmali.
@@ -1208,18 +1326,19 @@ fn masa_kos_masaustunun_uzerine_yuklemeyi_reddeder() {
 }
 
 #[test]
-fn masa_kos_taban_penceresi_dort_yuvayi_asmaz() {
-    // Sartname invaryanti: trambolinden altprograma gecildiginde tabanda en
-    // fazla 4 yuva kalmalidir, ki --taban-pencere 4 ile derlenmis konuklarin
-    // sifir dokulme sozu masaustu altinda da gecerli olsun.
+fn masa_kos_konuga_bos_pencereyle_girilir() {
+    // Sartname invaryanti trambolin icin "tabanda en fazla 4 yuva" diyordu:
+    // --taban-pencere 4 ile derlenmis konuklarin sifir dokulme sozu masaustu
+    // altinda da gecerli olsun diye. Isbirlikci surumde olculen deger 3'tu
+    // (ana dongunun `ws` ve `kare` yerelleri arti trambolinin argumani).
     //
-    // Olculen deger 3'tur: ana dongunun `ws` ve `kare` yerelleri arti
-    // programi_calistir'in tek argumani. komut_kos @data cercevesine tahliye
-    // edildigi icin pencerede hic yuva tutmaz.
+    // Konuk artik trambolinden degil `KDON` ile giriliyor ve donanim IRQ0'a
+    // dallanirken pencereyi tahliye ettigi icin gorev blogunun pencere
+    // derinligi 0'dir. Invaryant sinirdan degil, insaattan saglaniyor.
     let derinlik = altprograma_giris_derinligi("kos SELAM\n");
-    assert!(
-        derinlik <= 4,
-        "altprograma {derinlik} yuva ile girildi, en fazla 4 olmali"
+    assert_eq!(
+        derinlik, 0,
+        "gorev olarak baslatilan konuk bos pencerede uyanmali"
     );
 }
 

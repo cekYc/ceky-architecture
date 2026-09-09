@@ -26,7 +26,7 @@ bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 467 birim testi + 1 doküman testi
+cargo test                            # 488 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -66,6 +66,8 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `kutuphane/grafik.flow` | VPU sürücüsü: renk, çift tampon, çizim |
 | `kutuphane/ag.flow` | WNIC sürücüsü: `ag_istek_get`, durum kodu, glif okuma |
 | `kutuphane/cekyfs.flow` | CekyFS sürücüsü: süperblok, C-FAT zinciri, dizin arama |
+| `kutuphane/gorev.flow` | Ön alımlı çekirdek: PCB tablosu, çizelgeleyici, görev başına muhasebe |
+| `kutuphane/mesaj.flow` | Görevler arası glif kuyruğu (konuk → masaüstü konsolu) |
 | `src/kabuk_testleri.rs` | `sh.flow` kabuğunun uçtan uca testleri |
 | `ornekler/mini_os.ceky` | Zaman dilimli iki görevli mini çekirdek |
 | `ornekler/yukleyici_os.ceky` | Diskten program yükleyen çekirdek |
@@ -78,6 +80,8 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `ornekler/demo_grafik.flow` | Çift tamponlu VPU animasyonu |
 | `ornekler/masa.flow` | Pencereli masaüstü: sürükleme, odak, mini terminal, `kos`, canlı kod düzenleyici |
 | `ornekler/ag_getir.flow` | WNIC ile yerel bir HTTP sunucusundan gövde çeker |
+| `ornekler/coklu_gorev.flow` | Ön alımlı çizelgelemenin kendi başına gösterimi (üç görev) |
+| `ornekler/gorev_selam.flow` | Çıktısını mesaj kuyruğuyla masaüstü konsoluna yazan konuk |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
 | `src/bin/ceky.rs` | `ceky` komut satırı aracı |
@@ -234,6 +238,8 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE09` | `SAYAC_KOMUT` | son sıfırlamadan beri yürütülen komut sayısı | sayacı sıfırlar |
 | `0xFE0A` | `SAYAC_DOKULME` | pencereden RAM'e itilen sözcük sayısı | sayacı sıfırlar |
 | `0xFE0B` | `SAYAC_DOLMA` | RAM'den pencereye çekilen sözcük sayısı | sayacı sıfırlar |
+| `0xFE0E` | `KESME_SK` | kesilen görevin `SK`'si (çerçeve yoksa 0) | etkisiz |
+| `0xFE0F` | `KESME_BAYRAK` | bit 0 önceki IE, bit 1 tahliye edildi, bit 8+ kesilen derinlik | etkisiz |
 | `0xFE10` | `DISK_SEKTOR` | hedef sektör (LBA) | hedef sektörü seçer |
 | `0xFE11` | `DISK_RAM_HEDEF` | aktarım adresi | aktarımın RAM tarafını belirler |
 | `0xFE12` | `DISK_KOMUT` | daima 0 | 1 = diskten oku, 2 = diske yaz |
@@ -256,6 +262,9 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE42` | `FARE_DURUM` | bit 0 sol, bit 1 sağ düğme | etkisiz |
 | `0xFE43` | `KLAVYE_KOD` | kuyruktaki en eski glif (**okumak düşürür**) | etkisiz |
 | `0xFE44` | `GIRDI_DURUM` | bit 0 klavye hazır, bit 1 fare değişti | etkisiz |
+| `0xFE50` | `ZAMANLAYICI_KONTROL` | denetim bitleri | bit 0 etkin, bit 1 IRQ0 izni, bit 2 tam tahliye |
+| `0xFE51` | `ZAMANLAYICI_PERIYOT` | kesme periyodu (komut) | periyodu kurar |
+| `0xFE52` | `ZAMANLAYICI_SAYAC` | kalan geri sayım | sayacı doğrudan kurar |
 
 Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları etkisizdir.
 
@@ -322,10 +331,17 @@ taşımıyorsa vektör "kurulmamış" sayılır.
 | 2 | İstisna | Bellek koruma veya adres ihlali |
 | 3 | İstisna | `BOL` / `KAL` sıfır bölen |
 | 4 | İstisna | Yığın taşması (dökülme alanı veya dönüş yığını) |
+| 5 | İstisna | Dönüş yığını boşalması — `DON` boş yığına uygulandı |
 | 16 | IRQ0 | Zamanlayıcı periyodu doldu |
 | 17 | IRQ1 | Konsoldan yeni bayt geldi |
 | 18 | IRQ2 | VPU dikey boşluğa (V-Blank) girdi |
 | 32 | Yazılım | `SISTEM` komutu |
+
+Vektör 5 ön alımlı çekirdek için eklendi: bir görevin en dış çerçevesinden
+dönmesi tanım gereği boş bir dönüş yığınına düşer — kimse onu `CAGIR` ile
+çağırmamış, çizelgeleyici `KDON` ile fırlatmıştır. Çekirdek bunu "görev bitti"
+olarak ele alır (bkz. *Ön alımlı çoklu görev*). Vektör kurulu değilken davranış
+değişmez: tuzak yayılır ve makine durur.
 
 ### Yeni komutlar
 
@@ -415,6 +431,191 @@ $ ceky kos ornekler/mini_os.bin
 AAAAAABBBBBBBAAAAAAABBBBBBAAAAAABBBBBBAAAAAABBBBBB...
 ```
 
+## Ön alımlı çoklu görev (`kutuphane/gorev.flow`)
+
+Yukarıdaki TCB, zamanlamanın **yapılabilir** olduğunu gösterir. Bu bölüm onu
+işletim sistemine bağlar: `masa.flow` masaüstü artık düz bir döngü değil, PID
+0'dır ve `kos` ile yüklenen program PID 1 olarak onunla aynı işlemciyi
+paylaşır.
+
+### Neden döner pencerede zor
+
+Bağlam geçişi, klasik mimarilerde birkaç yazmacı yığına itmektir. Burada
+işlemcinin içinde o an hangi derinlikte olduğu belli olmayan 8 yuvalık dairesel
+bir pencere, ona bağlı bir dökülme yığını ve ayrı bir dönüş yığını durur.
+Üçünü de kaydetmek gerekir — ve kesme yordamının kendisi de aynı pencerede
+çalışır.
+
+İki donanım eklentisi bunu çözer:
+
+**1. Ayrık zamanlayıcı bloğu (`0xFE50..0xFE52`).** Eski `ZAMANLAYICI_ESIK`
+(`0xFE05`) denetimi, periyodu ve sayacı tek yazmaca sıkıştırıyordu. Ön alımlı
+çekirdek üçünü ayrı ister: zamanlayıcıyı periyodu unutmadan durdurabilmek
+(kritik bölge), kesme üretmeden saydırabilmek (yoklamalı ölçüm), sayacı
+doğrudan kurabilmek (bir görevin dilimini uzatmak). `0xFE05` bu blok üzerinde
+çalışan bir uyumluluk takma adı olarak kaldı; birim **yürütülen komuttur**,
+saat vuruşu değil.
+
+**2. Tam pencere tahliyesi (`KONTROL` bit 2).** Bit kapalıyken kesme yordamı
+kesilen görevin penceresi üzerinde uyanır: derinlik 0 ile 8 arasında herhangi
+bir şey olabilir ve çizelgeleyicinin ittiği her yuva görevin verisini RAM'e
+döker. Bit açıkken donanım, çerçeveyi yığdıktan **sonra** pencereyi, dökülme
+yığınını ve dönüş yığınını boşaltır. Çizelgeleyici daima derinlik 0'da uyanır;
+`KDON` üçünü de çerçeveden geri getirir. Bit yalnızca IRQ0'a bağlıdır — ön
+alımın kaynağı odur ve tahliyeye ihtiyacı olan tek yordam çizelgeleyicidir.
+
+`KESME_SK` (`0xFE0E`) ve `KESME_BAYRAK` (`0xFE0F`) kesme yığınının tepesindeki
+çerçeveye salt okunur bakar: kesilen görevin `SK`'si, önceki `IE` değeri,
+tahliye edilip edilmediği ve kesildiği andaki pencere derinliği.
+
+### Dilde kesme yordamı
+
+`.flow` dilinde `kesme <vektor>` bildirimi bir donanım kesme yordamı tanımlar.
+`flow`dan üç noktada ayrılır ve üçü de donanımdan gelir:
+
+```
+kesme 16 =>
+    ...
+[: end :]
+```
+
+1. `DON` ile değil `KDON` ile biter — dönüş adresi dönüş yığınında değil, kesme
+   çerçevesindedir. `yield` bu yüzden yasaktır.
+2. Çağrılamaz; parametresi ve dönüşü yoktur. Tek çağıranı donanımdır. Kod
+   üreteci vektör hücresini (`.vektor n, kesme_n`) kendisi yazar.
+3. `@data` etkinleştirme çerçevesi **açamaz**. Prolog kesilen görevin çerçeve
+   yığınına biner ama `KDON`'dan önce epilog çalışmaz; açılan çerçeve sonsuza
+   dek sızardı. Yerelleri sekiz yuvaya sığmayan bir yordam derleme hatasıdır.
+
+Üç gömülü akış eşlik eder: `kesme_ac()` / `kesme_kapat()` küresel `IE`
+bayrağını çevirir (`IE` bir yazmaç değil, işlemcinin iç durumudur; `@io`'da
+karşılığı yoktur) ve `akis_adresi(ad)` bir akışın kod adresini değer olarak
+verir — görev girişi, geri çağırma ve atlama tablosu için gereken tek ilkel.
+
+### Görev bloğu (120 sözcük)
+
+İlk 112 sözcük donanımın TCB'sidir (biçimini `0xFE07`/`0xFE08` dayatır); geri
+kalanı yazılımındır:
+
+| Ofset | Alan |
+| --- | --- |
+| `+0..+111` | Donanım TCB'si |
+| `+112` | `DURUM`: 0 boş, 1 hazır, 2 bitti |
+| `+113` | Görevin `__cerceve_ptr` değeri |
+| `+114` | Görevin `__arena_ptr` değeri |
+| `+115` | Görevin giriş adresi |
+| `+116` | Görevin yürüttüğü toplam komut |
+| `+117` | Görevin sebep olduğu toplam dökülme |
+
+`+113` ve `+114` isteğe bağlı değildir. `__cerceve_ptr` (0x0204) ve
+`__arena_ptr` (0x0300) **tek** küresel hücrelerdir; iki görev onları paylaşsa
+etkinleştirme çerçeveleri ve tahsisleri iç içe girerdi. Çekirdek küresellerinin
+tabanı bu yüzden `0x0200` seçildi: `cek[4]` tam olarak `__cerceve_ptr`,
+`cek[256]` tam olarak `__arena_ptr`. Kesme yordamı parametre alamaz, durumu
+sabit adreslerden okumak zorundadır.
+
+### Görev nasıl biter
+
+Görevin dönüş yığını **boş** başlatılır. En dış çerçevesinden döndüğünde `DON`
+boş yığına düşer ve donanım `ReturnStackUnderflow` üretir. Bu tuzağa yeni bir
+vektör verildi (`5`); çekirdek onu "görev bitti" olarak ele alır, bloğu
+`DURUM = 2` işaretler ve sırayı devreder. Vektör kurulu değilken davranış
+değişmez: tuzak yayılır ve makine durur.
+
+Bir görevi başlatmak için ayrı bir "iş parçacığı fırlat" komutu yoktur:
+`gorev_kur` sıfırlanmış bir işlemci durumu yazar (pencere boş, dökülme boş,
+dönüş yığını boş, `SK` = giriş, `IE` = 1) ve ilk zamanlayıcı kesmesinde
+çizelgeleyici o bloğu `BAGLAM_YUKLE` + `KDON` ile canlandırır.
+
+### Ölçülen maliyetler
+
+| Ölçü | Değer |
+| --- | --- |
+| Bağlam geçişi | **208 komut** (kaydet + seç + muhasebe + yükle) |
+| Taban zaman dilimi | 1000 komut (`gorev_on_alim_ac` alttan kırpar) |
+| Masaüstünün kullandığı dilim | 20000 komut (~%1 ek yük) |
+| Görev başına dökülme yedeği | 64 sözcük |
+| Görev başına dönüş yığını yedeği | 32 sözcük |
+
+Taban periyot bir kaza sonucu bulundu: ilk sürümde 50 komut verilmişti ve
+makine kilitlendi. Zaman dilimi geçişin kendisinden kısa olunca IRQ0
+çizelgeleyicinin içinde yeniden kalkıyor, `KDON`'dan sonra hemen tekrar
+dallanıyor ve hiçbir görev tek komut bile yürütemiyor.
+
+### Görev başına muhasebe
+
+Donanımda tek bir komut ve tek bir dökülme sayacı var; ikisi de kimin adına
+saydığını bilmiyor. Çizelgeleyici her geçişte iki sayacın son geçişten beri
+artışını kesilen görevin bloğunda biriktirir. Masaüstünün özet satırındaki
+`K` ve `D` alanları bu yüzden konuğun **kendi** payıdır, geçen süre değil.
+
+### Uçtan uca: `kos`
+
+```
+> kos COLLATZ
+KOSUYOR.
+...            <- masaustu bu sirada kare cizmeye devam eder
+TAMAM D:0000  K:0151
+```
+
+`komut_kos` artık programı çağırmaz, **başlatır**: DMA ile kod bölgesine döker,
+`gorev_kur` ile PID 1'i kurar ve döner. Ana döngü her karede `kos_bitisini_yokla`
+ile durumu yoklar. Kanıt `masa_kos_konuk_kosarken_masaustu_kare_cizmeye_devam_eder`
+testindedir: konuk görevin doğduğu ve öldüğü anlar yakalanır, arada VPU'nun
+taradığı kare sayısının arttığı doğrulanır.
+
+Beklenmedik bir kazanç: konuk artık trambolinden değil `KDON` ile giriyor ve
+donanım pencereyi tahliye ettiği için **derinlik 0**'da uyanıyor. Şartnamenin
+"tabanda en fazla 4 yuva kalsın" invaryantı sınırdan değil inşaattan
+sağlanıyor; `--taban-pencere` bayrağı konuklar için gereksizleşti. `selam.flow`
+işbirlikçi sürümde döküldüğü hâlde artık hiç dökülmüyor.
+
+### Ekranın tek sahibi
+
+İşlemcide kullanıcı/denetçi ayrımı yok, dolayısıyla bir konuğun VPU
+yazmaçlarına yazması **engellenemez**. Sözleşme bu yüzden zorlayıcı değil
+kurumsaldır: ekranı donanım düzeyinde çizen tek süreç masaüstü çekirdeğidir
+(PID 0), başkası söylemek istediğini `kutuphane/mesaj.flow` kuyruğuna bırakır.
+
+```
++0        yazma indeksi
++1        okuma indeksi
++2..      glifler (halka)
+```
+
+Halkanın adresi ve kapasitesi çekirdek küresellerinde (`0x0208`, `0x0209`)
+durur, böylece konuk kendi çalışma alanında bir işaretçi taşımadan yazabilir.
+Adres 0 iken kuyruk kurulu değildir ve yazmalar sessizce düşürülür — aynı konuk
+masaüstü olmadan da koşabilmeli. Dolu kuyrukta beklemek de yasak: konuk
+beklerken masaüstü de bekleyemez, iki görev birbirini kilitlerdi.
+
+`ornekler/gorev_selam.flow` bunu kullanır ve hiçbir VPU yazmacına dokunmadan
+terminal penceresine yazar.
+
+### Kendi başına örnek: `ornekler/coklu_gorev.flow`
+
+Masaüstü olmadan, üç görevle:
+
+```
+$ ceky kos coklu_gorev.bin
+AAABBBAAABBBAAABBBAABBAAABBBAAABBBAABBAAABBBAAABBB...
+gec:44
+bag:69
+yar:1
+```
+
+A ve B birbirini beklemez, birbirine haber vermez ve gönüllü olarak bırakmaz:
+ikisi de düz bir sayma döngüsüdür. Günlükteki her `A`→`B` değişimi bu yüzden
+bir ön alımın kanıtıdır.
+
+Üçüncü sayı (`yar`) paylaşılan günlükteki hiç yazılmamış yuvaları sayar.
+`gunluk_yaz` kilitsizdir ve ön alım iki satırının arasına düşebilir: A indeksi
+hesaplar, B araya girip birkaç glif yazar, A uyanıp eski indekse yazdıktan
+sonra sayacı kendi hesabıyla ilerletir — aradaki bir yuva hiç yazılmadan
+atlanır. Değerler zamanlamaya bağlıdır; öykünücü deterministik olduğu için aynı
+ikili her koşuda aynı sayıyı verir, ama çizelgeleyici bir komut kısaldığında
+değişirler. Testler bu yüzden tam eşitlik değil, eşik sınar.
+
 ## Yüksek seviyeli dil ön ucu (`src/dil/`)
 
 31-bit sözcük tabanlı, bayt varsayımı taşımayan bir dilin sözcükleyicisi,
@@ -482,11 +683,22 @@ Denetlenenler: tanımsız değişken/akış, çağrı ve `yield` sayı uyumu, ç
 bağlamanın 8 sınırı (`Hardware stack window limits return bindings to 8 cells`),
 tek `entry` kuralı, yinelenen akış adı, kapsam kapanışı ve diyar güvenliği.
 
-Sembol tablosuna kullanıcı akışlarından önce **gömülü akışlar** girer. Şu an
-tek gömülü akış `kod_cagir(cell adres)`'tir: kod bölgesindeki bir adrese
-dolaylı çağrı yapar, yalnızca kod üretecinde gövdesi vardır ve kaynakta aynı
-adı tanımlamak `Duplicate flow definition` verir (bkz.
-[`kod_cagir` ve yükleme protokolü](#kod_cagir-ve-yükleme-protokolü)).
+Sembol tablosuna kullanıcı akışlarından önce **gömülü akışlar** girer.
+Gövdeleri yalnızca kod üretecinde vardır ve kaynakta aynı adı tanımlamak
+`Duplicate flow definition` verir:
+
+| Gömülü akış | İşlev |
+| --- | --- |
+| `kod_cagir(cell adres)` | Kod bölgesindeki bir adrese dolaylı çağrı (bkz. [`kod_cagir` ve yükleme protokolü](#kod_cagir-ve-yükleme-protokolü)) |
+| `akis_adresi(ad) -> cell` | Bir akışın kod adresi; argümanı ifade değil **akış adıdır** |
+| `kesme_ac()` / `kesme_kapat()` | Küresel `IE` bayrağı (`KES_AC` / `KES_KAP`) |
+
+Üçü de aynı boşluğu doldurur: dilde kod adresi bir değer değildir ve `IE` bir
+`@io` yazmacı değildir, ama ön alımlı çekirdek ikisine de erişmek zorundadır.
+
+Bildirim düzeyinde `flow` ve `entry`'nin yanına `kesme <vektor>` eklendi;
+donanım kesme yordamı tanımlar ve `KDON` ile biter (bkz.
+[Ön alımlı çoklu görev](#ön-alımlı-çoklu-görev-kutuphanegorevflow)).
 
 ### Kod üretimi
 
@@ -2884,6 +3096,113 @@ dökülme sayacı koşu sonunda **0**'dır.
      CekyFS'in hibrit sektör 0'ı o kaydı zaten koruduğu için ikisi aynı
      diskte yan yana yaşayabiliyor. `disk_imaji.rs` bu yüzden duruyor ve
      başlığında "eski biçim" olarak işaretli.
+
+166. **Zamanlayıcı üç yazmaca ayrıldı, eskisi takma ad oldu.**
+     `ZAMANLAYICI_ESIK` (`0xFE05`) denetimi, periyodu ve sayacı tek yazmaçta
+     birleştiriyordu. Ön alımlı çekirdek üçünü ayrı ister: periyodu unutmadan
+     durdurmak (kritik bölge), kesme üretmeden saydırmak (yoklamalı ölçüm),
+     sayacı doğrudan kurmak (dilimi uzatmak). `0xFE05` yeni blok üzerinde
+     çalışan bir uyumluluk takma adı olarak kaldı ve `TAHLIYE` bitini
+     korur — zaman dilimini değiştirmek tahliye tercihini düşürmemeli.
+
+167. **Pencere tahliyesi bir bit, varsayılan kapalı.** Şartname tahliyeyi
+     zamanlayıcı kesmesinin ayrılmaz parçası olarak anlatıyordu. Koşulsuz
+     yapmak, kesilen görevin penceresini okuyan her yordamı sessizce bozardı —
+     `SISTEM` yazılım kesmesi argümanlarını tam oradan alıyor. Tahliye bu
+     yüzden `ZAMANLAYICI_KONTROL` bit 2'ye bağlandı ve yalnızca IRQ0
+     gönderiminde uygulanıyor: ön alımın kaynağı odur ve tahliyeye ihtiyacı
+     olan tek yordam çizelgeleyicidir.
+
+168. **Dökülme `__cerceve_ptr`'a değil kesme çerçevesine yapılıyor.**
+     Şartname donanımın pencereleri görevin `__cerceve_ptr` adresine
+     dökmesini istiyordu. Bu mimaride dökülme alanı zaten küresel ve sabittir
+     (`0xF000`); kesmeye dallanırken çerçeve onun tamamının kopyasını alır ve
+     `BAGLAM_KAYDET` birkaç komut sonra hepsini görevin TCB'sine yazar. Aynı
+     sonuç, ikinci bir adres yolu açmadan.
+
+169. **`0xFE0E`/`0xFE0F` salt okunur pencere oldu, dönüş kapısı değil.**
+     Şartnamedeki çizelgeleyici `ATLA @io[0xFE0E]` ile geri dönüyordu. Burada
+     dönüş `KDON`'dur ve o, `SK` ile birlikte pencereyi, dökülme yığınını ve
+     dönüş yığınını da geri yükler — `ATLA` yalnızca `SK`'yi taşırdı. İki
+     yazmaç yine de eklendi ama izleme için: kesilen görevin `SK`'si, önceki
+     `IE`'si, tahliye edilip edilmediği ve kesildiği andaki derinlik.
+
+170. **Dile `kesme <n>` bildirimi eklendi.** Bir kesme yordamı `flow` olarak
+     yazılamıyordu: `DON` ile değil `KDON` ile bitmeli, çağrılabilir
+     olmamalı ve vektör hücresine adresi yazılmalı. Üçü de derleyicinin işi.
+     Ayrı bir bildirim, `@data` çerçevesi açmayı da derleme zamanında
+     yasaklamayı mümkün kıldı.
+
+171. **Kesme yordamı çerçeve açamaz.** Prolog kesilen görevin çerçeve yığınına
+     biner ama `KDON`'dan önce epilog çalışmaz; açılan çerçeve sonsuza dek
+     sızardı. Yerelleri sekiz yuvaya sığmayan yordam derleme hatasıdır ve
+     hata mesajı işi bir `flow`a taşımayı söyler. Çizelgeleyici tam olarak
+     böyle bölündü: kaydetme ve yükleme yordamda, seçim ayrı bir akışta.
+
+172. **Bağlam geçişinin iki yarısı arasına yalnızca çerçeveye dokunmayan
+     çağrı girebilir.** Çizelgeleyici `__cerceve_ptr`'ı kesilen görevin
+     değerinden seçilen görevinkine çevirir. Arada çağrılan bir akışın prologu
+     bir yığında, epilogu başka bir yığında çalışsaydı yanlış görevin
+     tabanından okurdu. Kaydetme (1) ve yükleme (3) bu yüzden yordamın
+     kendisinde; ortadaki `cizelge_sec` yalnızca aktif PID'i değiştirir.
+
+173. **`akis_adresi(ad)` gömülü akışı eklendi.** Bir görevin girişi kod
+     adresidir ve dilde kod adresi bir değer değildi — `CAGIR`/`ATLA` hedefi
+     komuta gömülüdür. `kod_cagir` zaten böyle bir adresi çalışma zamanında
+     bekliyordu; onu üretecek ilkel eksikti. Adres, trambolinde olduğu gibi
+     bir veri sözcüğüne konur: `YUKLE` sabiti 22 bittir, kod adresi sığmaz.
+
+174. **Görevin bitişi bir tuzaktır.** Görevin dönüş yığını boş başlatılır;
+     en dış çerçevesinden döndüğünde `DON` boş yığına düşer. Alternatif,
+     yığına bir "çıkış tıkacının" adresini koymaktı — ama o adres yine dilde
+     ifade edilemiyordu. `ReturnStackUnderflow`'a vektör 5 verildi; kurulu
+     değilken davranış hiç değişmiyor, kurulduğunda "görev bitti" oluyor.
+
+175. **Zaman dilimi 1000 komutun altına inemez.** İlk denemede 50 verildi ve
+     makine kilitlendi: ölçülen bağlam geçişi 208 komut, dilim ondan kısa
+     olunca IRQ0 çizelgeleyicinin içinde yeniden kalkıyor ve hiçbir görev tek
+     komut yürütemiyor. `gorev_on_alim_ac` periyodu sessizce alttan kırpar —
+     hatayı bildirecek bir yol yok, kilitlenmek ise en kötü sonuç.
+
+176. **Zamanlayıcıyı durdurmak biriken IRQ0'ı da düşürür.** Sayaç kesme
+     yordamı çalışırken de ilerler ve `IE` kapalıyken kalkan hat latch'lenir.
+     "Zamanlayıcıyı kapattım" diyen yordam bu yüzden bir kesme daha alıyordu;
+     testte tam beş kesme beklenirken altı sayıldı. Durdurma artık hattı da
+     temizliyor.
+
+177. **Görev başına muhasebe yazılımda yapıldı.** Donanımda tek komut ve tek
+     dökülme sayacı var; ikisi de kimin adına saydığını bilmiyor. Ön alımdan
+     sonra masaüstünün özet satırı konuğun yükü yerine geçen süreyi ölçmeye
+     başladı (`D:9042`). Çizelgeleyici artık her geçişte iki sayacın artışını
+     kesilen görevin bloğunda biriktiriyor; `K` ve `D` yeniden konuğun kendi
+     payı. Serbest koşan `0xFE03` kullanılıyor ki `bilg` komutunun okuduğu
+     `SAYAC_KOMUT` bozulmasın.
+
+178. **Konuğa taban pencere vergisi kalktı.** Trambolinden girilen konuk
+     pencerede çağıranın üç yuvasını buluyordu; `--taban-pencere 4` bu yüzden
+     vardı. Görev olarak başlatılan konuk `KDON` ile ve tahliye edilmiş
+     pencereyle giriyor: derinlik 0. `selam.flow` işbirlikçi sürümde
+     döküldüğü hâlde artık hiç dökülmüyor ve bayrak konuklar için
+     gereksizleşti. İlgili test "en fazla 4" yerine "tam 0" diyor artık.
+
+179. **Ekran kilidi zorlayıcı değil kurumsal.** İşlemcide kullanıcı/denetçi
+     ayrımı yok; bir konuğun VPU yazmaçlarına yazması engellenemez. Zorlayıcı
+     koruma için komut kümesine ayrıcalık seviyesi eklemek gerekirdi — ayrı
+     ve büyük bir iş. Sözleşme bu yüzden kural olarak yazıldı: ekranı çizen
+     tek süreç PID 0'dır, başkası `kutuphane/mesaj.flow` kuyruğuna bırakır.
+     Kuyruk dolu olduğunda beklemek de yasak: konuk beklerken masaüstü de
+     bekleyemez.
+
+180. **Ön alım yalnızca konuk koşarken açık.** Masaüstü tek başınayken
+     zamanlayıcı susuyor. Böylece konuksuz davranış bit birebir eskisiyle
+     aynı kalıyor, çizelgeleyicinin bedeli hiç ödenmiyor ve mevcut otuz
+     masaüstü testi zamanlamadan etkilenmiyor.
+
+181. **RTL çekirdeği ön alımı desteklemiyor.** `donanim/cekirdek.v` kesme
+     birimini hiç içermiyordu (`SISTEM`/`KDON` tuzak üretir); zamanlayıcı
+     bloğu ve tahliye de eklenmedi. Öykünücü ile RTL arasındaki eşdeğerlik
+     testleri bu yüzden hâlâ birebir geçiyor — sınadıkları programlar kesme
+     kullanmıyor. Boşluk `DONANIM_PLANI.md`'de duruyor ve büyüdü.
 
 ## Yığın penceresi
 

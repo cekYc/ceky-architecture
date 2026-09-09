@@ -1,0 +1,40 @@
+-- gorev_selam.flow -- ciktisini masaustunun terminaline yazan konuk.
+--
+-- `selam.flow` ile ayni isi yapar ama sonucu UART'a degil, mesaj kuyruguna
+-- birakir: ekrani cizen tek surec masaustu cekirdegidir, konuk ona ne
+-- yazilacagini soyler.
+--
+-- Kuyruk kurulu degilse (kabuk altinda, masaustu olmadan kosarken)
+-- `mesaj_yaz` sessizce dusurur; program yine de dogru biter.
+--
+--   ceky derle-flow ornekler/gorev_selam.flow -o gorev_selam.bin \
+--       --kod-adres 0x4000 --altprogram
+--
+-- `--taban-pencere` verilmiyor ve gerekmiyor: konuk artik trambolinden
+-- degil, kendi gorev baglamiyla `KDON` uzerinden basliyor ve pencereyi bos
+-- buluyor. Bayrak "cagiranin tabanda tuttugu yuva sayisi" demekti; gorev
+-- girisinde o sayi sifirdir.
+
+include "kutuphane/mesaj.flow"
+
+entry main =>
+    mesaj_paket("GORE" as pack)
+    mesaj_paket("V 1:" as pack)
+    mesaj_paket(" SEL" as pack)
+    mesaj_paket("AM" as pack)
+    mesaj_yaz(10)
+
+    -- Bir sure calis ki masaustu arada birkac kare cizebilsin ve on alimin
+    -- gercekten oldugu gorulsun.
+    0 ~> cell t
+    0 ~> cell i
+    loop i < 4000 =>
+        (t + i) ~> t
+        i + 1 ~> i
+    [: end :]
+
+    mesaj_paket("TOPL" as pack)
+    mesaj_paket("AM " as pack)
+    mesaj_sayi(t, 8)
+    mesaj_yaz(10)
+[: end :]

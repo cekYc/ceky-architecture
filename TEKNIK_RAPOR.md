@@ -1,10 +1,10 @@
-# CEKY-31 — Teknik Rapor v2.0
+# CEKY-31 — Teknik Rapor v2.1
 
-**31 bitlik pencereli yığın işlemcisinden özerk, pencereli, ağ bağlantılı bir
-işletim sistemine.**
+**31 bitlik pencereli yığın işlemcisinden özerk, pencereli, ağ bağlantılı,
+ön alımlı çok görevli bir işletim sistemine.**
 
 Bu belge projenin bugünkü hâlini ve oraya nasıl gelindiğini özetler. Ayrıntılı
-gerekçeler — 157 karar kaydının tam metni — [README.md](README.md) içindedir;
+gerekçeler — 181 karar kaydının tam metni — [README.md](README.md) içindedir;
 bu rapor onları gruplayıp aralarındaki bağı kurar. v1.0 raporu
 ([RAPOR.md](RAPOR.md)) ilk 90 kararın anlık görüntüsüdür ve tarihsel kayıt
 olarak duruyor.
@@ -15,24 +15,32 @@ olarak duruyor.
 
 | Ölçüt | Değer |
 | --- | ---: |
-| Karar kaydı (ADR) | 157 |
-| Rust kaynağı | 19 644 satır (32 dosya) |
-| `.flow` kaynağı | 2 804 satır |
+| Karar kaydı (ADR) | 181 |
+| Rust kaynağı | 22 064 satır (39 dosya) |
+| `.flow` kaynağı | 3 608 satır |
 | `.ceky` montaj örnekleri | 508 satır |
-| Test | 453 birim/entegrasyon + 1 doküman testi |
-| Bağımlılıksız çekirdek | `--no-default-features`: 433 test, sıfır bağımlılık |
+| Verilog (RTL + testbench) | 1 619 satır |
+| Test | 488 birim/entegrasyon + 1 doküman testi |
+| Bağımlılıksız çekirdek | `--no-default-features`: 468 test, sıfır bağımlılık |
 | Komut kümesi | 32 opcode |
-| MMIO yazmacı | 42 |
-| Masaüstü çekirdeği | 10 273 sözcük |
+| MMIO yazmacı | 47 |
+| Masaüstü çekirdeği | 11 960 sözcük |
 | Maske ROM (IPL) | 76 sözcük |
+| Bağlam geçişi | 208 komut |
 
 Makine `ceky baslat sistem.img` ile **ana bilgisayarın belleğe hiçbir
 müdahalesi olmadan** açılıyor: maske ROM diski okuyor, işletim sistemini DMA
 ile getiriyor, denetimi devrediyor. Açılan masaüstünde sürüklenebilir
 pencereler, bir mini terminal (`yard`, `sil`, `bilg`, `topl`, `renk`,
-`kos <AD>`, `get <URL>`), diskten altprogram yükleyen bir yükleyici, bellekte
+`kos <AD>`, `get <URL>`), diskten program yükleyen bir yükleyici, bellekte
 derleyip çalıştıran bir canlı kod düzenleyicisi ve sözcük tabanlı bir ağ kartı
 var.
+
+Disk artık düz değil: **CekyFS** zincirli tahsis, alt dizinler ve parçalanma
+taşıyor. Masaüstü de düz bir döngü değil: `kos` ile yüklenen program **ayrı bir
+görev** olarak koşuyor ve zamanlayıcı kesmesi masaüstüyle arasında gidip
+geliyor. Ekran donmuyor — konuk hesaplarken pencereler çizilmeye devam
+ediyor.
 
 Bağımlılıklar isteğe bağlıdır ve hiçbiri çekirdekte değildir:
 `ratatui`/`crossterm` yalnızca `ceky izle` hata ayıklayıcısı, `minifb` yalnızca
@@ -223,6 +231,55 @@ MERHABA CEKY-31
 
 ---
 
+### Katman 8 — Zamanı bölmek
+
+Düz bir döngüde koşan işbirlikçi sistemi ön alımlı bir çekirdeğe çevirmek,
+döner pencereli bir işlemcide klasik mimarilerden çok daha zordur: işlemcinin
+içinde o an hangi derinlikte olduğu belli olmayan 8 yuvalık dairesel bir
+pencere, ona bağlı bir dökülme yığını ve ayrı bir dönüş yığını durur. Üçünü de
+kaydetmek gerekir — ve kesme yordamının kendisi de aynı pencerede çalışır.
+
+Altyapının yarısı zaten vardı: `BAGLAM_KAYDET`/`BAGLAM_YUKLE` (0xFE07/0xFE08)
+bağlamı bir TCB'ye serileştiriyordu. Eksik olan üç şeydi.
+
+**Zamanlayıcı bölündü.** Denetim, periyot ve sayaç üç ayrı yazmaca ayrıldı
+(`0xFE50..0xFE52`): çekirdek zamanlayıcıyı periyodu unutmadan durdurabilmeli,
+kesme üretmeden saydırabilmeli ve sayacı doğrudan kurabilmeli. Eski tek
+yazmaçlı arayüz uyumluluk takma adı olarak kaldı.
+
+**Donanım pencereyi tahliye ediyor.** `KONTROL` bit 2 kuruluyken IRQ0'a
+dallanırken çerçeve yığıldıktan **sonra** pencere, dökülme yığını ve dönüş
+yığını boşaltılır. Çizelgeleyici daima derinlik 0'da uyanır; `KDON` üçünü de
+geri getirir. Bit kapalı bırakıldı: koşulsuz tahliye, kesilen görevin
+penceresinden argüman okuyan `SISTEM` yordamlarını sessizce bozardı.
+
+**Dile `kesme <n>` bildirimi girdi.** Bir kesme yordamı `flow` olarak
+yazılamıyordu — `DON` ile değil `KDON` ile bitmeli, çağrılabilir olmamalı,
+vektör hücresine adresi yazılmalı ve `@data` çerçevesi **açmamalı** (prolog
+kesilen görevin yığınına biner, epilog `KDON`'dan önce çalışmaz, çerçeve
+sızardı). Dördü de derleyicinin işi oldu. Yanına üç gömülü akış geldi:
+`kesme_ac`, `kesme_kapat` ve `akis_adresi` — çünkü dilde ne `IE` bir yazmaçtı
+ne de kod adresi bir değer.
+
+Görevin bitişi ayrı bir buluş: dönüş yığını **boş** başlatılıyor, en dış
+çerçeveden dönen `DON` boş yığına düşüyor ve `ReturnStackUnderflow` tuzağına
+verilen yeni vektör (5) bunu "görev bitti" olarak ele alıyor. Alternatif,
+yığına bir çıkış tıkacının adresini koymaktı — ama o adres de dilde ifade
+edilemiyordu.
+
+Ölçüm: bağlam geçişi 208 komut, masaüstünün kullandığı 20000 komutluk dilimde
+~%1 ek yük. Taban periyot bir kilitlenmeyle bulundu — 50 komutluk dilimde IRQ0
+çizelgeleyicinin içinde yeniden kalkıyor ve hiçbir görev tek komut bile
+yürütemiyor.
+
+Beklenmedik kazanç: konuk artık trambolinden değil `KDON` ile giriyor ve
+tahliye edilmiş pencerede uyanıyor. Şartnamenin "tabanda en fazla 4 yuva"
+invaryantı sınırdan değil inşaattan sağlanıyor, `--taban-pencere` bayrağı
+konuklar için gereksizleşti ve işbirlikçi sürümde dökülen `selam.flow` artık
+hiç dökülmüyor.
+
+---
+
 ## 4. Şartnamelerle çatışan yerler
 
 Proje boyunca tekrar eden bir örüntü: şartname bir şey söylüyor, ölçüm başka
@@ -279,8 +336,18 @@ testleri pencere açmaz.
   `std` bunun için arayüz vermiyor.
 - **Terminal adresi 16 glifle sınırlı.** Girdi satırı 20 glif, `"get "`
   dördünü yiyor.
-- **Kök dizin 4 program alıyor.** Kayıt 16 sözcüğe çıkınca sektör 0'a dört
-  kayıt sığıyor.
+- **Bir görevin dökülme yığını 64, dönüş yığını 32 sözcüğü aşamaz.** TCB'deki
+  yedekleme alanları o boyda; aşılırsa `BAGLAM_KAYDET` yığın taşması tuzağı
+  üretir. Ölçüm: masaüstü ve konuklar sıfır dökülmeyle koşuyor, sınır pratikte
+  uzak.
+- **Ekran kilidi zorlayıcı değil.** İşlemcide kullanıcı/denetçi ayrımı yok; bir
+  konuğun VPU yazmaçlarına yazması engellenemez. Sözleşme kural olarak yazıldı:
+  ekranı çizen tek süreç PID 0'dır, başkası mesaj kuyruğuna bırakır.
+- **Çizelgeleme sabit dilimli round-robin.** Öncelik, uyku/uyanma ve
+  engelleyen G/Ç yok; bir görev diskten okurken zamanını harcamaya devam eder.
+- **RTL ön alımı desteklemiyor.** `donanim/cekirdek.v` kesme birimini hiç
+  içermiyor; zamanlayıcı bloğu ve tahliye de yok. Öykünücü/RTL eşdeğerliği yine
+  birebir geçiyor çünkü sınanan programlar kesme kullanmıyor.
 - **Mikro-Flow bir alt kümedir:** `cell`/`yield`, dört işlem, tek harfli
   değişkenler, parantez yok. İlk `yield` programı bitirir.
 - **Özyineleme `--taban-pencere` altında reddedilir:** sıfır dökülme sözü
@@ -293,7 +360,7 @@ testleri pencere açmaz.
 ## 7. Kapanış
 
 Projenin karakteri tek bir cümlede toplanabilir: **donanımın söylediği,
-şartnamenin söylediğinden önce gelir.** 157 kararın en az on beşi, bir
+şartnamenin söylediğinden önce gelir.** 181 kararın en az yirmisi, bir
 belgenin iddia ettiği şeyin ölçüldüğünde tutmadığını gösterip yerine ölçülebilir
 bir alternatif koyuyor. Sıfır dökülme sözü de, W^X garantisi de, özerk açılışın
 "ana bilgisayar hiç dokunmadı" iddiası da bu yüzden test edilebilir birer olgu

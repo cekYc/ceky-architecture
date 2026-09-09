@@ -36,7 +36,10 @@
 
 use std::collections::HashMap;
 
-use super::anlamsal::{Bilgi, GOMULU_KOD_CAGIR};
+use super::anlamsal::{
+    kesme_adi, Bilgi, GOMULU_AKIS_ADRESI, GOMULU_KESME_AC, GOMULU_KESME_KAPAT,
+    GOMULU_KOD_CAGIR,
+};
 use crate::cevre::MMIO_KOD_YAZMA_IZNI;
 use super::ast::*;
 use super::eniyileme;
@@ -140,7 +143,18 @@ pub enum KomutTaslagi {
     Atla(String),
     Cagir(String),
     Don,
+    /// `KES_AC` — küresel kesme bayrağını açar.
+    KesmeAc,
+    /// `KES_KAP` — küresel kesme bayrağını kapatır.
+    KesmeKapat,
+    /// `KDON` — kesme yordamından dönüş.
+    KesmeDon,
     Dur,
+    /// `.vektor <no>, <etiket>` — vektör hücresine yordamın adresini yazar.
+    Vektor {
+        no: u32,
+        etiket: String,
+    },
 }
 
 impl KomutTaslagi {
@@ -182,7 +196,11 @@ impl KomutTaslagi {
             KomutTaslagi::Atla(e) => format!("    ATLA {e}"),
             KomutTaslagi::Cagir(e) => format!("    CAGIR {e}"),
             KomutTaslagi::Don => "    DON".to_string(),
+            KomutTaslagi::KesmeAc => "    KES_AC".to_string(),
+            KomutTaslagi::KesmeKapat => "    KES_KAP".to_string(),
+            KomutTaslagi::KesmeDon => "    KDON".to_string(),
             KomutTaslagi::Dur => "    DUR".to_string(),
+            KomutTaslagi::Vektor { no, etiket } => format!("    .vektor {no}, {etiket}"),
         }
     }
 
@@ -195,7 +213,10 @@ impl KomutTaslagi {
     pub fn sonlandirici_mi(&self) -> bool {
         matches!(
             self,
-            KomutTaslagi::Atla(_) | KomutTaslagi::Don | KomutTaslagi::Dur
+            KomutTaslagi::Atla(_)
+                | KomutTaslagi::Don
+                | KomutTaslagi::KesmeDon
+                | KomutTaslagi::Dur
         )
     }
 }
@@ -368,6 +389,8 @@ struct Uretec<'a> {
     baglam: String,
     /// Bir `flow` gövdesindeyiz (aksi hâlde `entry`).
     akis_icinde: bool,
+    /// Adres sözcüğü üretilmiş akışlar; `akis_adresi` her adı bir kez yazar.
+    adres_sozcukleri: std::collections::HashSet<String>,
     /// `kod_cagir` kullanıldı mı; trambolin yalnızca gerekirse üretilir.
     trambolin_gerekli: bool,
     ayarlar: UretimAyarlari,
@@ -407,6 +430,7 @@ impl<'a> Uretec<'a> {
             cerceve: Vec::new(),
             etiket_sayaci: 0,
             metin_sayaci: 0,
+            adres_sozcukleri: std::collections::HashSet::new(),
             trambolin_gerekli: false,
             ayarlar: UretimAyarlari::default(),
             zirve: 0,
@@ -720,6 +744,11 @@ impl<'a> Uretec<'a> {
                 self.akis_uret(akis)?;
             }
         }
+        for decl in &program.declarations {
+            if let Decl::Kesme(kesme) = decl {
+                self.kesme_uret(kesme)?;
+            }
+        }
         self.trambolini_uret();
         Ok(())
     }
@@ -807,6 +836,43 @@ impl<'a> Uretec<'a> {
         self.cerceve.clear();
         self.epilog_uret();
         self.komut(KomutTaslagi::Don);
+    }
+
+    /// Kesme yordamını üretir: vektör hücresi, gövde ve `KDON`.
+    ///
+    /// Pencereyi temizlemek gerekmez — `KDON` pencereyi, dökülme yığınını ve
+    /// dönüş yığınını kesme çerçevesinden bütünüyle geri yükler, yordamın
+    /// bıraktığı yuvalar zaten atılır.
+    fn kesme_uret(&mut self, kesme: &KesmeDef) -> Result<(), ParseError> {
+        let ad = kesme_adi(kesme.vektor);
+        self.baglam = format!("kesme {}", kesme.vektor);
+        self.akis_icinde = false;
+        self.cerceve.clear();
+        self.zirve = 0;
+        self.cagrilar.clear();
+        self.cerceve_degiskenleri.clear();
+        self.sonraki_cerceve_yuvasi = 1;
+        // Kesmenin cagirani yoktur: pencerenin tabaninda kimsenin yuvasi
+        // durmaz, dolayisiyla butce daima tam penceredir. `flow` icin gecerli
+        // olan "cagri varsa cerceveye tahliye et" kurali da burada gecersiz --
+        // ve zaten uygulanamaz, cunku KDON'dan once epilog calismaz.
+        let olcu = self.bilgi.olculer.get(&ad).copied().unwrap_or_default();
+        let ihtiyac = olcu.yerel + IFADE_PAYI.max(olcu.azami_arguman);
+        if ihtiyac > PENCERE_BOYU {
+            return Err(self.hata(format!(
+                "Interrupt handler needs {ihtiyac} window slots but cannot open a data frame; move the work into a flow"
+            )));
+        }
+        self.cerceve_boyu = None;
+
+        self.veri.push(format!("    .vektor {}, {ad}", kesme.vektor));
+        self.etiket(&ad);
+        let devam = self.govde_uret(&kesme.body)?;
+        if devam {
+            self.komut(KomutTaslagi::KesmeDon);
+        }
+        self.olcumu_kaydet(&ad);
+        Ok(())
     }
 
     fn akis_uret(&mut self, akis: &FlowDef) -> Result<(), ParseError> {
@@ -1459,6 +1525,21 @@ impl<'a> Uretec<'a> {
             self.kod_cagir_uret(&args[0])?;
             return Ok(0);
         }
+        if callee == GOMULU_AKIS_ADRESI {
+            let Some(Expr::Identifier(ad)) = args.first() else {
+                return Err(self.hata("akis_adresi takes a single flow name"));
+            };
+            self.akis_adresi_uret(ad);
+            return Ok(1);
+        }
+        if callee == GOMULU_KESME_AC {
+            self.komut(KomutTaslagi::KesmeAc);
+            return Ok(0);
+        }
+        if callee == GOMULU_KESME_KAPAT {
+            self.komut(KomutTaslagi::KesmeKapat);
+            return Ok(0);
+        }
         // Cagrilan akisin cercevesi bu derinligin uzerine biner.
         self.cagrilar.push((callee.to_string(), self.derinlik()));
         for arg in args {
@@ -1472,6 +1553,27 @@ impl<'a> Uretec<'a> {
             self.it(Yuva::Gecici);
         }
         Ok(imza.returns.len())
+    }
+
+    /// `akis_adresi(ad)`: akışın kod adresini yığına iter.
+    ///
+    /// `YUKLE` sabiti 22 bittir; kod adresi (`0x4000_0000 | ofset`) oraya
+    /// sığmaz. Adres bu yüzden trambolinde olduğu gibi bir veri sözcüğüne
+    /// konur ve oradan okunur.
+    fn akis_adresi_uret(&mut self, ad: &str) {
+        let etiket = format!("__adr_akis_{ad}");
+        if self.adres_sozcukleri.insert(ad.to_string()) {
+            self.veri.push(format!("{etiket}:"));
+            self.veri.push(format!("    .kelime akis_{ad}"));
+        }
+        self.yorum(format!("akis_adresi({ad})"));
+        self.komut(KomutTaslagi::YukleEtiket(etiket));
+        self.it(Yuva::Gecici);
+        self.komut(KomutTaslagi::Al {
+            taban: 0,
+            ofset: 0,
+            hedef: Hedef::Yazmac(0),
+        });
     }
 
     /// `kod_cagir(adres)`: kod bölgesindeki bir adrese dolaylı çağrı.

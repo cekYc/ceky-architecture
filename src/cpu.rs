@@ -15,6 +15,11 @@ use crate::cevre::{
     MMIO_WNIC_UZUNLUK, MMIO_ZAMANLAYICI, WNIC_AZAMI_URL,
     MMIO_ZAMANLAYICI_ESIK, ONYUKLEME_DISK_YOK, SEKTOR_BOYU,
 };
+use crate::cevre::{
+    KESME_BAYRAK_DERINLIK_KAYDIRMA, KESME_BAYRAK_IE, KESME_BAYRAK_TAHLIYE, MMIO_KESME_BAYRAK,
+    MMIO_KESME_SK, MMIO_ZAMANLAYICI_KONTROL, MMIO_ZAMANLAYICI_PERIYOT, MMIO_ZAMANLAYICI_SAYAC,
+    ZAMANLAYICI_ETKIN, ZAMANLAYICI_IRQ, ZAMANLAYICI_TAHLIYE,
+};
 use crate::cevre::onyukleyici;
 use crate::cevre::wnic::{
     AgTasiyici, Sonuc, Wnic, WNIC_KOMUT_GET, WNIC_KOMUT_IPTAL, WNIC_KOMUT_TEMIZLE,
@@ -66,6 +71,13 @@ pub const VEKTOR_BELLEK_IHLAL: u32 = 2;
 pub const VEKTOR_SIFIR_BOLME: u32 = 3;
 /// 4 — yığın taşması istisnası.
 pub const VEKTOR_YIGIN_TASMA: u32 = 4;
+/// 5 — dönüş yığını boşalması: `DON` boş yığına uygulandı.
+///
+/// Ön alımlı çekirdek bunu "görev bitti" olarak kullanır. Bir görevin en dış
+/// çerçevesinden dönmesi tanım gereği boş bir dönüş yığınına düşer: kimse onu
+/// `CAGIR` ile çağırmamıştır, çizelgeleyici `KDON` ile fırlatmıştır. Vektör
+/// kurulu değilken davranış değişmez — tuzak yayılır ve makine durur.
+pub const VEKTOR_DONUS_BOSALMA: u32 = 5;
 /// 16 — IRQ0 (zamanlayıcı). IRQ hattı `n`, `VEKTOR_IRQ0 + n` vektörünü kullanır.
 pub const VEKTOR_IRQ0: u32 = 16;
 /// 17 — IRQ1 (konsol girişi).
@@ -132,6 +144,11 @@ pub struct KesmeCercevesi {
     pub donus_yigini: Vec<u32>,
     /// Görevin RAM'e dökülmüş yığın elemanları (en eskiden en yeniye).
     pub dokulme_yigini: Vec<u32>,
+    /// Bu kesmeye girilirken pencere tahliye edildi mi.
+    ///
+    /// Yalnızca bilgilendiricidir: `KDON` çerçeveyi her hâlde eksiksiz geri
+    /// yükler. `KESME_BAYRAK` bunu okur.
+    pub tahliye: bool,
 }
 
 /// Bellek erişim hatasının nedeni.
@@ -333,8 +350,10 @@ pub struct Cpu {
     /// Açıkken kod bölgesine yazmaya (ve DMA aktarımına) izin verilir.
     kod_yazma_izni: bool,
     wnic: Wnic,
-    /// Zamanlayıcı periyodu (komut); 0 iken zamanlayıcı kapalıdır.
-    zamanlayici_esigi: u32,
+    /// Zamanlayıcı denetim bitleri (`ETKIN` / `IRQ` / `TAHLIYE`).
+    zamanlayici_kontrol: u32,
+    /// Zamanlayıcı periyodu (komut); 0 iken zamanlayıcı susar.
+    zamanlayici_periyot: u32,
     /// Zamanlayıcının kalan geri sayımı.
     zamanlayici_sayaci: u32,
 }
@@ -420,7 +439,8 @@ impl Cpu {
             disk_durum: DISK_BOSTA,
             kod_yazma_izni: false,
             wnic: Wnic::yeni(),
-            zamanlayici_esigi: 0,
+            zamanlayici_kontrol: 0,
+            zamanlayici_periyot: 0,
             zamanlayici_sayaci: 0,
             kesme_etkin: false,
             kesme_maskesi: KELIME_MASKESI,
@@ -452,6 +472,7 @@ impl Cpu {
             derinlik: self.derinlik,
             donus_yigini: self.donus_yigini.clone(),
             dokulme_yigini: self.dokulme_gorunumu(),
+            tahliye: false,
         }
     }
 
@@ -585,6 +606,8 @@ impl Cpu {
             donus_yigini.push(self.ram_oku(tcb + TCB_DONUS_ALANI + i as u32)?);
         }
         let cerceve = self.kesme_yigini.last_mut().expect("cerceve var");
+        // `tahliye` bu kesmeye nasil girildigini anlatir; hangi gorevin
+        // baglaminin yuklendigiyle degismez, bu yuzden korunur.
         *cerceve = KesmeCercevesi {
             donus_sk,
             onceki_ie,
@@ -593,6 +616,7 @@ impl Cpu {
             derinlik,
             donus_yigini,
             dokulme_yigini,
+            tahliye: cerceve.tahliye,
         };
         Ok(())
     }
@@ -627,16 +651,46 @@ impl Cpu {
     }
 
     /// Zamanlayıcıyı bir komut kadar ilerletir; sıfırlanınca IRQ0 kaldırır.
+    ///
+    /// Sayaç yalnızca `ETKIN` biti kuruluyken ilerler; IRQ ise ayrı bir bite
+    /// bağlıdır, dolayısıyla zamanlayıcı kesme üretmeden de saydırılabilir.
     fn zamanlayiciyi_ilerlet(&mut self) {
-        if self.zamanlayici_esigi == 0 {
+        if self.zamanlayici_kontrol & ZAMANLAYICI_ETKIN == 0 || self.zamanlayici_periyot == 0 {
             return;
         }
         self.zamanlayici_sayaci = self.zamanlayici_sayaci.saturating_sub(1);
         if self.zamanlayici_sayaci == 0 {
-            self.bekleyen_kesmeler |= IRQ_ZAMANLAYICI;
-            // Periyodik: sayac esikten yeniden yuklenir.
-            self.zamanlayici_sayaci = self.zamanlayici_esigi;
+            // Periyodik: sayac periyottan yeniden yuklenir.
+            self.zamanlayici_sayaci = self.zamanlayici_periyot;
+            if self.zamanlayici_kontrol & ZAMANLAYICI_IRQ != 0 {
+                self.bekleyen_kesmeler |= IRQ_ZAMANLAYICI;
+            }
         }
+    }
+
+    /// Denetim yazmacını kurar; durdurmak biriken IRQ0'i da düşürür.
+    ///
+    /// Zamanlayıcı, kesme yordamı çalışırken de saymaya devam eder ve IE
+    /// kapalıyken kalkan hat `bekleyen_kesmeler`de latch'lenir. Durdurma
+    /// isteğinin ardından o latch patlasaydı, "zamanlayıcıyı kapattım" diyen
+    /// yordam bir kesme daha alırdı. Durdurma bu yüzden hattı da temizler.
+    fn zamanlayici_kontrolu_yaz(&mut self, deger: u32) {
+        self.zamanlayici_kontrol = deger;
+        if deger & ZAMANLAYICI_ETKIN == 0 {
+            self.bekleyen_kesmeler &= !IRQ_ZAMANLAYICI;
+        }
+    }
+
+    /// Pencereyi, dökülme yığınını ve dönüş yığınını boşaltır.
+    ///
+    /// Çağrılmadan hemen önce çerçeve yığılmış olmalıdır: burada silinen her
+    /// şeyin kopyası orada durur ve `KDON` hepsini geri getirir.
+    fn pencereyi_tahliye_et(&mut self) {
+        self.pencere = [0; PENCERE_BOYU];
+        self.tos_ptr = 0;
+        self.derinlik = 0;
+        self.dokulme_sayisi = 0;
+        self.donus_yigini.clear();
     }
 
     /// Bekleyen ve maskeden geçen bir IRQ varsa ISR'a dallanır.
@@ -655,7 +709,20 @@ impl Cpu {
         // En dusuk numarali hat en yuksek onceliklidir (IRQ0 > IRQ1).
         let hat = aktif.trailing_zeros();
         self.bekleyen_kesmeler &= !(1 << hat);
-        self.kesmeye_dal(VEKTOR_IRQ0 + hat)
+        let dallandi = self.kesmeye_dal(VEKTOR_IRQ0 + hat)?;
+        // Tam tahliye yalnizca zamanlayici hattina baglidir: on alimin kaynagi
+        // odur ve tahliyeye ihtiyaci olan tek yordam cizelgeleyicidir. Baska
+        // bir IRQ'nun yordami kesilen gorevin penceresi uzerinde calismaya
+        // devam eder (eski davranis).
+        let tahliye_edilecek = hat == IRQ_ZAMANLAYICI.trailing_zeros()
+            && self.zamanlayici_kontrol & ZAMANLAYICI_TAHLIYE != 0;
+        if dallandi && tahliye_edilecek {
+            self.pencereyi_tahliye_et();
+            if let Some(cerceve) = self.kesme_yigini.last_mut() {
+                cerceve.tahliye = true;
+            }
+        }
+        Ok(dallandi)
     }
 
     // --- Çevre birimleri -----------------------------------------------------
@@ -899,7 +966,26 @@ impl Cpu {
                 }
                 durum
             }
-            MMIO_ZAMANLAYICI_ESIK => self.zamanlayici_sayaci & KELIME_MASKESI,
+            // 0xFE05 uyumluluk takma adi: okumasi canli sayaci verir.
+            MMIO_ZAMANLAYICI_ESIK | MMIO_ZAMANLAYICI_SAYAC => {
+                self.zamanlayici_sayaci & KELIME_MASKESI
+            }
+            MMIO_ZAMANLAYICI_KONTROL => self.zamanlayici_kontrol & KELIME_MASKESI,
+            MMIO_ZAMANLAYICI_PERIYOT => self.zamanlayici_periyot & KELIME_MASKESI,
+            MMIO_KESME_SK => self.kesme_yigini.last().map_or(0, |c| c.donus_sk),
+            MMIO_KESME_BAYRAK => match self.kesme_yigini.last() {
+                None => 0,
+                Some(cerceve) => {
+                    let mut bayrak = (cerceve.derinlik as u32) << KESME_BAYRAK_DERINLIK_KAYDIRMA;
+                    if cerceve.onceki_ie {
+                        bayrak |= KESME_BAYRAK_IE;
+                    }
+                    if cerceve.tahliye {
+                        bayrak |= KESME_BAYRAK_TAHLIYE;
+                    }
+                    bayrak
+                }
+            },
             MMIO_KESME_MASKESI => self.kesme_maskesi & KELIME_MASKESI,
             MMIO_DISK_SEKTOR => self.disk_sektor & KELIME_MASKESI,
             MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef & KELIME_MASKESI,
@@ -929,10 +1015,23 @@ impl Cpu {
                 self.cikis_kodu = Some(deger);
                 self.calisiyor = false;
             }
+            // Uyumluluk takma adi: tek yazma periyodu kurar ve zamanlayiciyi
+            // kesmeli kipte acar/kapatir. TAHLIYE biti korunur -- cekirdek onu
+            // bir kez kurar, zaman dilimini degistirmek onu dusurmemeli.
             MMIO_ZAMANLAYICI_ESIK => {
-                self.zamanlayici_esigi = deger;
+                self.zamanlayici_periyot = deger;
                 self.zamanlayici_sayaci = deger;
+                let acik = ZAMANLAYICI_ETKIN | ZAMANLAYICI_IRQ;
+                let yeni = if deger == 0 {
+                    self.zamanlayici_kontrol & !acik
+                } else {
+                    self.zamanlayici_kontrol | acik
+                };
+                self.zamanlayici_kontrolu_yaz(yeni);
             }
+            MMIO_ZAMANLAYICI_KONTROL => self.zamanlayici_kontrolu_yaz(deger),
+            MMIO_ZAMANLAYICI_PERIYOT => self.zamanlayici_periyot = deger,
+            MMIO_ZAMANLAYICI_SAYAC => self.zamanlayici_sayaci = deger,
             MMIO_KESME_MASKESI => self.kesme_maskesi = deger,
             MMIO_DISK_SEKTOR => self.disk_sektor = deger,
             MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef = deger,
@@ -1134,8 +1233,13 @@ impl Cpu {
     }
 
     /// Zamanlayıcı periyodu (0 ise kapalı).
-    pub fn zamanlayici_esigi(&self) -> u32 {
-        self.zamanlayici_esigi
+    pub fn zamanlayici_periyodu(&self) -> u32 {
+        self.zamanlayici_periyot
+    }
+
+    /// Zamanlayıcı denetim bitleri.
+    pub fn zamanlayici_kontrolu(&self) -> u32 {
+        self.zamanlayici_kontrol
     }
 
     /// Zamanlayıcının kalan geri sayımı.
@@ -1447,7 +1551,8 @@ impl Cpu {
         self.kesme_maskesi = KELIME_MASKESI;
         self.bekleyen_kesmeler = 0;
         self.kesme_yigini.clear();
-        self.zamanlayici_esigi = 0;
+        self.zamanlayici_kontrol = 0;
+        self.zamanlayici_periyot = 0;
         self.zamanlayici_sayaci = 0;
         self.disk_sektor = 0;
         self.disk_ram_hedef = 0;
@@ -1681,7 +1786,8 @@ fn istisna_vektoru(tuzak: &CpuTrap) -> Option<u32> {
         CpuTrap::MemoryFault { .. } => VEKTOR_BELLEK_IHLAL,
         CpuTrap::DivideByZero { .. } => VEKTOR_SIFIR_BOLME,
         CpuTrap::StackOverflow { .. } | CpuTrap::ReturnStackOverflow { .. } => VEKTOR_YIGIN_TASMA,
-        // Bosalma ve kesme yigini hatalari icin vektor tanimli degildir.
+        CpuTrap::ReturnStackUnderflow { .. } => VEKTOR_DONUS_BOSALMA,
+        // Pencere bosalmasi ve kesme yigini hatalari icin vektor tanimli degildir.
         _ => return None,
     })
 }
@@ -2407,6 +2513,37 @@ mod testler {
         ));
     }
 
+    /// Boş dönüş yığınına uygulanan `DON` vektör 5'e dallanır.
+    ///
+    /// Ön alımlı çekirdek bunu "görev bitti" olarak kullanır: bir görevin en
+    /// dış çerçevesinden dönmesi tanım gereği boş bir yığına düşer.
+    #[test]
+    fn donus_bosalmasi_vektore_dallanir() {
+        let mut c = cpu_ile(&[
+            montaj::b(OP_DON, 0, 0),   // 0: dengesiz DON
+            montaj::i(OP_YUKLE, 0, 9), // 1: yordam
+            DUR,                       // 2
+        ]);
+        vektor_kur(&mut c, VEKTOR_DONUS_BOSALMA, 1);
+        c.adimi_calistir().expect("vektor kuruluyken tuzak yayilmaz");
+        assert_eq!(c.sk, KOD_BITI | 1, "yordama dallandi");
+        assert_eq!(
+            c.bellek_oku(MMIO_KESME_SK).unwrap(),
+            KOD_BITI | 1,
+            "cerceve DON'dan sonraki adresi tasir"
+        );
+    }
+
+    #[test]
+    fn donus_bosalmasi_vektorsuz_tuzak_uretir() {
+        // Vektor kurulu degilken davranis degismez: tuzak yayilir.
+        let mut c = cpu_ile(&[montaj::b(OP_DON, 0, 0)]);
+        assert!(matches!(
+            c.adimi_calistir(),
+            Err(CpuTrap::ReturnStackUnderflow { .. })
+        ));
+    }
+
     #[test]
     fn kdon_bos_yiginda_tuzak_uretir() {
         let mut c = cpu_ile(&[KDON]);
@@ -2547,6 +2684,155 @@ mod testler {
         let durum = c.calistir(200).unwrap();
         assert!(matches!(durum, CalismaDurumu::Durdu(_)), "ISR DUR ile bitti");
         assert_eq!(c.y_oku(0).unwrap(), 42, "zamanlayici yordami calisti");
+    }
+
+    #[test]
+    fn zamanlayici_kontrol_periyot_ve_sayac_ayri_yazmaclardir() {
+        let mut c = Cpu::yeni();
+        c.bellek_yaz(MMIO_ZAMANLAYICI_PERIYOT, 40).unwrap();
+        c.bellek_yaz(MMIO_ZAMANLAYICI_KONTROL, ZAMANLAYICI_ETKIN | ZAMANLAYICI_IRQ)
+            .unwrap();
+        c.bellek_yaz(MMIO_ZAMANLAYICI_SAYAC, 3).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_ZAMANLAYICI_PERIYOT).unwrap(), 40);
+        assert_eq!(c.bellek_oku(MMIO_ZAMANLAYICI_SAYAC).unwrap(), 3);
+        assert_eq!(
+            c.bellek_oku(MMIO_ZAMANLAYICI_KONTROL).unwrap(),
+            ZAMANLAYICI_ETKIN | ZAMANLAYICI_IRQ
+        );
+        // Periyodu bozmadan durdurup yeniden baslatmak: kritik bolge kalibi.
+        c.bellek_yaz(MMIO_ZAMANLAYICI_KONTROL, 0).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_ZAMANLAYICI_PERIYOT).unwrap(), 40);
+    }
+
+    #[test]
+    fn zamanlayici_etkin_degilken_saymaz() {
+        let mut c = cpu_ile(&[montaj::b(OP_ATLA, 0, 0)]);
+        c.bellek_yaz(MMIO_ZAMANLAYICI_PERIYOT, 5).unwrap();
+        c.calistir(20).unwrap();
+        assert_eq!(
+            c.bellek_oku(MMIO_ZAMANLAYICI_SAYAC).unwrap(),
+            0,
+            "ETKIN kurulmadan sayac ilerlemez"
+        );
+        assert_eq!(c.bekleyen_kesmeler, 0);
+    }
+
+    #[test]
+    fn zamanlayici_irq_biti_olmadan_kesme_uretmez() {
+        let mut c = cpu_ile(&[montaj::b(OP_ATLA, 0, 0)]);
+        c.bellek_yaz(MMIO_ZAMANLAYICI_PERIYOT, 4).unwrap();
+        c.bellek_yaz(MMIO_ZAMANLAYICI_KONTROL, ZAMANLAYICI_ETKIN)
+            .unwrap();
+        c.calistir(20).unwrap();
+        assert_eq!(c.bekleyen_kesmeler, 0, "IRQ biti kapaliyken hat kalkmaz");
+        assert!(
+            c.bellek_oku(MMIO_ZAMANLAYICI_SAYAC).unwrap() <= 4,
+            "sayac yine de donuyor"
+        );
+    }
+
+    #[test]
+    fn zamanlayici_esigi_takma_addir() {
+        let mut c = Cpu::yeni();
+        // Cekirdek tahliyeyi bir kez kurar; zaman dilimini degistirmek onu
+        // dusurmemeli.
+        c.bellek_yaz(MMIO_ZAMANLAYICI_KONTROL, ZAMANLAYICI_TAHLIYE)
+            .unwrap();
+        c.bellek_yaz(MMIO_ZAMANLAYICI_ESIK, 7).unwrap();
+        assert_eq!(c.bellek_oku(MMIO_ZAMANLAYICI_PERIYOT).unwrap(), 7);
+        assert_eq!(
+            c.bellek_oku(MMIO_ZAMANLAYICI_KONTROL).unwrap(),
+            ZAMANLAYICI_ETKIN | ZAMANLAYICI_IRQ | ZAMANLAYICI_TAHLIYE
+        );
+        c.bellek_yaz(MMIO_ZAMANLAYICI_ESIK, 0).unwrap();
+        assert_eq!(
+            c.bellek_oku(MMIO_ZAMANLAYICI_KONTROL).unwrap(),
+            ZAMANLAYICI_TAHLIYE,
+            "0 yazmak zamanlayiciyi susturur, tahliye tercihini silmez"
+        );
+    }
+
+    /// Tahliye bitiyle IRQ0'a girildiginde pencere, dokulme ve donus yigini
+    /// bosalir; `KDON` ucunu de geri getirir.
+    #[test]
+    fn tam_tahliye_pencereyi_bosaltir_kdon_geri_yukler() {
+        let mut c = cpu_ile(&[
+            montaj::b(OP_ATLA, 0, 0), // 0: kesilecek gorev
+            KDON,                     // 1: cizelgeleyici
+        ]);
+        vektor_kur(&mut c, VEKTOR_IRQ0, 1);
+        // Pencereyi tasirip RAM'e dokturelim: 10 eleman = 8 pencere + 2 dokulme.
+        for i in 0..10u32 {
+            c.push(100 + i).unwrap();
+        }
+        c.donus_yigini.push(KOD_BITI | 0x40);
+        assert_eq!(c.derinlik(), PENCERE_BOYU);
+        assert_eq!(c.toplam_derinlik(), 10);
+
+        c.bellek_yaz(MMIO_ZAMANLAYICI_PERIYOT, 1).unwrap();
+        c.bellek_yaz(
+            MMIO_ZAMANLAYICI_KONTROL,
+            ZAMANLAYICI_ETKIN | ZAMANLAYICI_IRQ | ZAMANLAYICI_TAHLIYE,
+        )
+        .unwrap();
+        c.kesme_etkin = true;
+
+        c.adimi_calistir().unwrap(); // gorev komutu; sayac sifirlanir
+        c.adimi_calistir().unwrap(); // IRQ0 gonderimi
+        assert_eq!(c.sk, KOD_BITI | 1, "cizelgeleyiciye dallandi");
+        assert_eq!(c.derinlik(), 0, "cizelgeleyici bos pencerede uyanir");
+        assert_eq!(c.toplam_derinlik(), 0, "dokulme yigini da bosaldi");
+        assert!(c.donus_yigini.is_empty(), "donus yigini da bosaldi");
+        assert_eq!(
+            c.bellek_oku(MMIO_KESME_BAYRAK).unwrap() & KESME_BAYRAK_TAHLIYE,
+            KESME_BAYRAK_TAHLIYE
+        );
+
+        c.adimi_calistir().unwrap(); // KDON
+        assert_eq!(c.toplam_derinlik(), 10, "gorevin yigini geri geldi");
+        assert_eq!(c.y_oku(0).unwrap(), 109);
+        assert_eq!(c.y_oku(7).unwrap(), 102);
+        assert_eq!(c.donus_yigini, vec![KOD_BITI | 0x40]);
+    }
+
+    #[test]
+    fn tahliye_biti_kapaliyken_pencere_korunur() {
+        let mut c = cpu_ile(&[montaj::b(OP_ATLA, 0, 0), DUR]);
+        vektor_kur(&mut c, VEKTOR_IRQ0, 1);
+        c.push(5).unwrap();
+        c.push(6).unwrap();
+        c.bellek_yaz(MMIO_ZAMANLAYICI_PERIYOT, 1).unwrap();
+        c.bellek_yaz(MMIO_ZAMANLAYICI_KONTROL, ZAMANLAYICI_ETKIN | ZAMANLAYICI_IRQ)
+            .unwrap();
+        c.kesme_etkin = true;
+        c.adimi_calistir().unwrap();
+        c.adimi_calistir().unwrap();
+        assert_eq!(c.sk, KOD_BITI | 1);
+        assert_eq!(c.derinlik(), 2, "eski davranis: yordam gorevin penceresinde");
+        assert_eq!(c.bellek_oku(MMIO_KESME_BAYRAK).unwrap() & KESME_BAYRAK_TAHLIYE, 0);
+    }
+
+    #[test]
+    fn kesme_sk_ve_bayrak_cerceveyi_gosterir() {
+        let mut c = cpu_ile(&[
+            montaj::i(OP_YUKLE, 0, 1), // 0
+            SISTEM,                    // 1
+            DUR,                       // 2
+            DUR,                       // 3: yordam
+        ]);
+        vektor_kur(&mut c, VEKTOR_SISTEM, 3);
+        assert_eq!(c.bellek_oku(MMIO_KESME_SK).unwrap(), 0, "cerceve yokken 0");
+        c.kesme_etkin = true;
+        c.adimi_calistir().unwrap();
+        c.adimi_calistir().unwrap();
+        assert_eq!(
+            c.bellek_oku(MMIO_KESME_SK).unwrap(),
+            KOD_BITI | 2,
+            "kesilen gorevin donus adresi"
+        );
+        let bayrak = c.bellek_oku(MMIO_KESME_BAYRAK).unwrap();
+        assert_eq!(bayrak & KESME_BAYRAK_IE, KESME_BAYRAK_IE);
+        assert_eq!(bayrak >> KESME_BAYRAK_DERINLIK_KAYDIRMA, 1, "kesilen derinlik");
     }
 
     #[test]
