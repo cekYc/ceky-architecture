@@ -1,0 +1,142 @@
+-- cekyfs.flow -- CekyFS surucusu: superblok, C-FAT zinciri ve dizinler.
+--
+-- Duz ve ardisik disk modelinin yerini alir: dosyalar parcalanabilir, dizinler
+-- ic ice gecebilir. Bayt kavrami yoktur; her sey 31-bit sozcuktur.
+--
+-- HIBRIT SEKTOR 0
+--   +0..+15  eski onyukleme kaydi -- maske ROM buraya bakar, DOKUNULMAZ
+--   +16      CEKYFS_SIHIRBAZ (0x1C31F5)
+--   +17      DISK_SEKTOR_SAYISI
+--   +18      FAT_BASLANGIC
+--   +19      FAT_SEKTOR_ADEDI
+--   +20      KOK_DIZIN_SEKTOR
+--
+-- DIZIN KAYDI (8 sozcuk, sektore 8 tane)
+--   +0..+3   AD_PACK   (ILK glif en yuksek bitlerde)
+--   +4       ILK_SEKTOR
+--   +5       BOYUT_SOZCUK
+--   +6       BAYRAKLAR (bit 0 dizin, bit 1 salt okunur, bit 2 gizli)
+--   +7       rezerve
+--
+-- C-FAT
+--   0x0000_0000  bos      0x7FFF_FFFF  zincir sonu      N  sonraki sektor
+--
+-- Surucu tek bir 64 sozcukluk tampon kullanir: dizin taramasi bittikten sonra
+-- ayni tampon C-FAT onbellegi olur. Ikinci bir 64 sozcukluk alan, pencere
+-- butcesini degil ama calisma alanini bosuna buyuturdu.
+
+-- Sektoru DMA ile hedefe okur. Kod bolgesi hedefleri icin cagiran
+-- KOD_YAZMA_IZNI'ni acmis olmalidir.
+flow fs_sektor_oku(cell lba, cell hedef) =>
+    @io[0xFE10] <~ lba
+    @io[0xFE11] <~ hedef
+    @io[0xFE12] <~ 1
+[: end :]
+
+-- Girdi satirindaki paketli bir sozcugu dizin duzenine cevirir.
+--
+-- Iki paketleme duzeni terstir: girdi satirinda glif i, 7*i bitinden baslar
+-- (stdlib duzeni); dizinde ILK glif en yuksek bitlerdedir. Kucuk harfler
+-- ayrica buyutulur -- dizin adlari daima buyuk harftir.
+flow fs_ad_sozcugu(cell p) -> (cell d) =>
+    0 ~> cell sonuc
+    0 ~> cell i
+    loop i < 4 =>
+        ((p >> (i * 7)) & 0x7F) ~> cell g
+        guard g < 97 else =>
+            guard g > 122 else =>
+                (g - 32) ~> g
+            [: end :]
+        [: end :]
+        (sonuc | (g << ((3 - i) * 7))) ~> sonuc
+        i + 1 ~> i
+    [: end :]
+    yield (sonuc)
+[: end :]
+
+-- Dizin sektorunde adi arar; kaydin tampon ici ofsetini ya da -1 doner.
+--
+-- `ad` dort sozcukluk paketli adin adresidir (girdi duzeninde). Arama O(1)
+-- karsilastirmadir: dort sozcuk dogrudan esitlenir.
+flow fs_kayit_bul(cell tampon, cell ad) -> (cell k) =>
+    0 ~> cell e
+    loop e < 8 =>
+        (e * 8) ~> cell o
+        -- Adin ilk sozcugu sifirsa yuva kullanilmamistir.
+        guard tampon[o] == 0 else =>
+            guard tampon[o] != fs_ad_sozcugu(ad[0]) else =>
+                guard tampon[o + 1] != fs_ad_sozcugu(ad[1]) else =>
+                    guard tampon[o + 2] != fs_ad_sozcugu(ad[2]) else =>
+                        guard tampon[o + 3] != fs_ad_sozcugu(ad[3]) else =>
+                            yield (o)
+                        [: end :]
+                    [: end :]
+                [: end :]
+            [: end :]
+        [: end :]
+        e + 1 ~> e
+    [: end :]
+    yield (0 - 1)
+[: end :]
+
+-- C-FAT'taki bir sektorun sonrakini doner.
+--
+-- FAT sektoru onbellekte degilse DMA ile getirilir. `onbellek` tek sozcukluk
+-- bir durum hucresidir: 0 "bos", digerleri "yuklu FAT sektoru + 1".
+--
+-- FAT sektoru `tampon`a okunur. DIKKAT: tamponu baska bir sey icin de
+-- kullanan cagiran, her uzerine yazmadan sonra `onbellek[0]`i sifirlamak
+-- ZORUNDADIR -- yoksa onbellek "yuklu" der ama tamponda baska veri durur ve
+-- zincir cop bir LBA'ya sapar (bu hata bir kez yasandi: kabugun `ls`
+-- komutu sonsuz donguye girdi).
+flow fs_fat_sonraki(cell tampon, cell fat_bas, cell lba, cell onbellek) -> (cell s) =>
+    (fat_bas + (lba / 64)) ~> cell fat_sektor
+    guard onbellek[0] == fat_sektor + 1 else =>
+        fs_sektor_oku(fat_sektor, tampon)
+        (fat_sektor + 1) ~> onbellek[0]
+    [: end :]
+    yield (tampon[lba % 64])
+[: end :]
+
+-- Dizin zincirini tarayarak adi arar; kaydin tampon ici ofsetini ya da -1
+-- doner. Bulundugunda `tampon` o kaydin bulundugu sektoru tutar.
+--
+-- Zinciri takip ederken FAT ayni tampona okunur: taranan dizin sektoru zaten
+-- bitmistir. Dizin sektoru her okundugunda onbellek gecersizlestirilir --
+-- aksi halde onbellek "yuklu" der ama tamponda dizin verisi durur.
+flow fs_dizin_ara(cell tampon, cell fat_bas, cell ilk, cell ad, cell onbellek)
+        -> (cell k) =>
+    ilk ~> cell lba
+    loop lba != 0x7FFFFFFF =>
+        fs_sektor_oku(lba, tampon)
+        0 ~> onbellek[0]
+        fs_kayit_bul(tampon, ad) ~> (cell bulunan)
+        guard bulunan < 0 else =>
+            yield (bulunan)
+        [: end :]
+        fs_fat_sonraki(tampon, fat_bas, lba, onbellek) ~> lba
+    [: end :]
+    yield (0 - 1)
+[: end :]
+
+-- Zinciri takip ederek dosyayi hedefe doker; aktarilan sektor sayisini doner.
+--
+-- Hedef her sektorde 64 artar. `azami` sektor sinirini asan dosya kirpilir:
+-- cagiranin tamponunun disina tasmak bir bellek tuzagi olurdu.
+--
+-- Kod bolgesi hedefleri icin cagiran KOD_YAZMA_IZNI'ni acmis olmalidir.
+flow fs_zincir_yukle(cell tampon, cell fat_bas, cell ilk, cell hedef, cell azami,
+                     cell onbellek) -> (cell adet) =>
+    0 ~> onbellek[0]
+    ilk ~> cell lba
+    0 ~> cell n
+    loop n < azami =>
+        guard lba != 0x7FFFFFFF else =>
+            yield (n)
+        [: end :]
+        fs_sektor_oku(lba, hedef + (n * 64))
+        fs_fat_sonraki(tampon, fat_bas, lba, onbellek) ~> lba
+        n + 1 ~> n
+    [: end :]
+    yield (n)
+[: end :]

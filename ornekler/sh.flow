@@ -7,23 +7,22 @@
 --   ceky derle-flow ornekler/sh.flow -o sh.bin
 --   ceky kos sh.bin --disk disk.img
 --
--- Kok dizin girdisi (16 sozcuk, sektor 0'a dort tane siar):
---   0..3  paketli ad (4 glif/sozcuk, ILK glif en yuksek bitlerde)
---   4     baslangic sektoru (LBA)
---   5     sektor adedi
---   6     giris noktasi ofseti
---   7     bayraklar (alt 8 bit) | yukleme ofseti << 8
---   8     veri tabani      9  veri LBA      10  veri sektor adedi
+-- Disk bicimi CekyFS'tir (bkz. kutuphane/cekyfs.flow): sektor 0 hibrit
+-- superblok, ardindan C-FAT, sonra kok dizin ve dosyalar. Dosyalar
+-- parcalanmis olabilir; yukleme C-FAT zincirini takip eder.
 --
 -- Donanim penceresi 8 yuvadir, bu yuzden akislar az sayida yerel tutar:
 -- tum tamponlar tek bir calisma alaninin (ws) sabit ofsetleridir.
---   ws +   0 : kok dizin tamponu (64 sozcuk)
+--   ws +   0 : CekyFS sektor tamponu (64 sozcuk)
 --   ws +  64 : okunan komut satiri (80)
 --   ws + 144 : ayristirilmis komut (16)
 --   ws + 160 : ayristirilmis arguman (24)
---   ws + 184 : ad cozme tamponu (20)
+--   ws + 184 : ad cozme / paketleme tamponu (4)
+--   ws + 188 : C-FAT tabani     ws + 189 : kok dizin sektoru
+--   ws + 203 : C-FAT onbellek durumu
 
 include "kutuphane/stdlib.flow"
+include "kutuphane/cekyfs.flow"
 
 -- ===========================================================================
 -- A. Dizgi yardimcilari
@@ -132,14 +131,6 @@ flow satiri_ayir(cell satir, cell kmt, cell arg) =>
 -- B. Disk ve kok dizin
 -- ===========================================================================
 
--- Sektoru DMA ile hedef adrese okur. Kod bolgesi hedefleri icin cagiran
--- KOD_YAZMA_IZNI'ni acmis olmalidir.
-flow sektor_oku(cell lba, cell hedef) =>
-    @io[0xFE10] <~ lba
-    @io[0xFE11] <~ hedef
-    @io[0xFE12] <~ 1
-[: end :]
-
 -- Dizin girdisindeki paketli adi glif dizisine acar; uzunlugu doner.
 -- Disk duzeninde ilk glif en yuksek bitlerdedir, bu yuzden 3'ten 0'a inilir.
 flow ad_coz(cell girdi, cell hedef) -> (cell uzunluk) =>
@@ -176,19 +167,44 @@ flow ad_bas_dolgulu(cell girdi, cell tampon) =>
 [: end :]
 
 -- Adi arg olan girdinin dizin ofsetini doner; bulunamazsa -1.
-flow girdi_bul(cell ws, cell arg) -> (cell taban) =>
-    0 ~> cell e
-    loop e < 4 =>
-        (e * 16) ~> cell t
-        guard ws[t] == 0 else =>
-            ad_coz(ws + t, ws + 184) ~> (cell n)
-            guard str_eq(arg, ws + 184) == 0 else =>
-                yield (t)
-            [: end :]
+-- Null ile biten glif dizisini stdlib duzeninde dort sozcuge paketler.
+--
+-- fs_kayit_bul girdiyi bu duzende bekler (glif i, 7*i bitinden); kabuk
+-- adlari null ile biten glif dizisi olarak tuttugu icin once paketlenir.
+flow adi_paketle(cell arg, cell hedef) =>
+    0 ~> cell w
+    loop w < 4 =>
+        0 ~> hedef[w]
+        0 ~> cell g
+        loop g < 4 =>
+            (hedef[w] | (arg[(w * 4) + g] << (g * 7))) ~> hedef[w]
+            g + 1 ~> g
         [: end :]
-        e + 1 ~> e
+        w + 1 ~> w
     [: end :]
-    yield (0 - 1)
+[: end :]
+
+-- Superbloku okuyup FAT tabanini ws[201]'e, kok sektoru ws[202]'a yazar.
+-- Disk CekyFS degilse 0 doner.
+flow fs_baglan(cell ws) -> (cell tamam) =>
+    fs_sektor_oku(0, ws)
+    guard ws[16] == 0x1C31F5 else =>
+        yield (0)
+    [: end :]
+    ws[18] ~> ws[201]
+    ws[20] ~> ws[202]
+    yield (1)
+[: end :]
+
+-- Kok dizinde adi arar; kaydin tampon ici ofsetini ya da -1 doner.
+-- Bulundugunda `ws` kaydin bulundugu dizin sektorunu tutar.
+flow girdi_bul(cell ws, cell arg) -> (cell taban) =>
+    adi_paketle(arg, ws + 184)
+    guard fs_baglan(ws) != 0 else =>
+        yield (0 - 1)
+    [: end :]
+    fs_dizin_ara(ws, ws[201], ws[202], ws + 184, ws + 203) ~> (cell bulunan)
+    yield (bulunan)
 [: end :]
 
 -- ===========================================================================
@@ -216,19 +232,17 @@ flow komut_yardim() =>
     print_nl()
 [: end :]
 
-flow komut_ls(cell ws) =>
-    sektor_oku(0, ws)
-    yaz4("[PRO" as pack, "GRAM" as pack, "LAR]" as pack, "" as pack)
-    print_nl()
-    0 ~> cell sira
+-- Bir dizin sektorundeki kayitlari basar; guncel sirayi doner.
+flow sektoru_listele(cell ws, cell sira) -> (cell yeni) =>
+    sira ~> cell n
     0 ~> cell e
-    loop e < 4 =>
-        (e * 16) ~> cell t
+    loop e < 8 =>
+        (e * 8) ~> cell t
         guard ws[t] == 0 else =>
-            sira + 1 ~> sira
+            n + 1 ~> n
             put_glyph(32)
             put_glyph(32)
-            print_int(sira)
+            print_int(n)
             put_glyph(46)
             put_glyph(32)
             ad_bas_dolgulu(ws + t, ws + 184)
@@ -236,10 +250,35 @@ flow komut_ls(cell ws) =>
             put_glyph(40)
             print_int(ws[t + 5])
             put_glyph(32)
-            yaz4("sekt" as pack, "or)" as pack, "" as pack, "" as pack)
+            yaz4("sozc" as pack, "uk)" as pack, "" as pack, "" as pack)
+            guard (ws[t + 6] & 1) == 0 else =>
+                yaz4(" <D" as pack, "IR>" as pack, "" as pack, "" as pack)
+            [: end :]
             print_nl()
         [: end :]
         e + 1 ~> e
+    [: end :]
+    yield (n)
+[: end :]
+
+-- Kok dizin zincirini gezerek butun kayitlari listeler.
+flow komut_ls(cell ws) =>
+    guard fs_baglan(ws) != 0 else =>
+        yaz4("[DIS" as pack, "K CE" as pack, "KYFS" as pack, " DEG" as pack)
+        yaz4("IL]" as pack, "" as pack, "" as pack, "" as pack)
+        print_nl()
+        yield ()
+    [: end :]
+    yaz4("[PRO" as pack, "GRAM" as pack, "LAR]" as pack, "" as pack)
+    print_nl()
+    ws[202] ~> cell lba
+    0 ~> cell sira
+    loop lba != 0x7FFFFFFF =>
+        fs_sektor_oku(lba, ws)
+        -- Tampon uzerine yazildi: FAT onbellegi artik gecersiz.
+        0 ~> ws[203]
+        sektoru_listele(ws, sira) ~> sira
+        fs_fat_sonraki(ws, ws[201], lba, ws + 203) ~> lba
     [: end :]
 [: end :]
 
@@ -265,26 +304,11 @@ flow komut_bellek() =>
     print_nl()
 [: end :]
 
--- 'adet' sektoru 'lba'dan baslayarak kod bolgesindeki 'yukleme' ofsetine
--- aktarir. Ayri bir akis olmasinin nedeni pencere butcesidir: dongunun sayaci
--- komut_kos'ta yasasaydi kod_cagir cagrisi sirasinda da yuva isgal ederdi ve
--- altprograma kalan taban pencere bir yuva daralirdi.
-flow sektorleri_yukle(cell lba, cell adet, cell yukleme) =>
-    @io[0xFE15] <~ 1
-    0 ~> cell i
-    loop i < adet =>
-        sektor_oku(lba + i, 0x40000000 | (yukleme + (i * 64)))
-        i + 1 ~> i
-    [: end :]
-    @io[0xFE15] <~ 0
-[: end :]
-
 -- Diskteki programi kod bolgesine yukleyip alt yordam olarak cagirir.
 --
 -- Uretilen kod konum bagimlidir; program kabugun uzerine binmesin diye
 -- yukleme ofseti kod tabanindan uzakta olmalidir (bkz. --kod-adres).
 flow komut_kos(cell ws) =>
-    sektor_oku(0, ws)
     girdi_bul(ws, ws + 160) ~> (cell t)
     guard t >= 0 else =>
         yaz4("[YOK" as pack, "] " as pack, "" as pack, "" as pack)
@@ -293,14 +317,21 @@ flow komut_kos(cell ws) =>
         yield ()
     [: end :]
 
-    guard (ws[t + 7] >> 8) >= 0x1000 else =>
+    ws[t + 4] ~> cell ilk
+    (ws[t + 6] >> 8) ~> cell yukleme
+    ws[t + 7] ~> cell giris
+
+    guard yukleme >= 0x1000 else =>
         yaz4("[YUK" as pack, "LEME" as pack, " OFS" as pack, "ETI " as pack)
         yaz4("KABU" as pack, "GA C" as pack, "AKIS" as pack, "IR]" as pack)
         print_nl()
         yield ()
     [: end :]
 
-    sektorleri_yukle(ws[t + 4], ws[t + 5], ws[t + 7] >> 8)
+    @io[0xFE15] <~ 1
+    fs_zincir_yukle(ws, ws[201], ilk, 0x40000000 | yukleme, 64, ws + 203)
+        ~> (cell adet)
+    @io[0xFE15] <~ 0
 
     guard @io[0xFE13] == 0 else =>
         yaz4("[DIS" as pack, "K HA" as pack, "TASI" as pack, "]" as pack)
@@ -308,7 +339,7 @@ flow komut_kos(cell ws) =>
         yield ()
     [: end :]
 
-    kod_cagir((ws[t + 7] >> 8) + ws[t + 6])
+    kod_cagir(yukleme + giris)
 [: end :]
 
 -- ===========================================================================

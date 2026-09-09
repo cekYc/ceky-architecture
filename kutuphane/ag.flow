@@ -1,0 +1,57 @@
+-- ag.flow -- CEKY-31 sanal ag kartinin (WNIC) .flow surucusu.
+--
+-- Donanim islerin tamamini ustlenir: TCP el sikismasi, yeniden gonderim,
+-- TLS ve HTTP ayristirmasi 0xFE20..0xFE25 yazmaclarinin arkasindadir.
+-- Cekirdegin gordugu tek sey sozcuk duzeyinde bir arayuzdur:
+--
+--   URL     : @data'da 4 glif/sozcuk paketli, sifir glif ile sonlanir
+--   Yanit   : @data'ya 4 glif/sozcuk paketli olarak DMA ile dokulur
+--
+-- Yazmaclar:
+--   0xFE20  KOMUT        1 GET, 2 iptal, 3 durumu temizle
+--   0xFE21  DURUM        bit 0 mesgul, bit 1 tamam, bit 2 hata, bit 3.. kod
+--   0xFE22  URL_PTR      URL tamponunun adresi
+--   0xFE23  RAM_HEDEF    yanit govdesinin hedefi
+--   0xFE24  UZUNLUK      yazarken kapasite, okurken aktarilan sozcuk sayisi
+--   0xFE25  KONTROL      bit 0 IRQ4 izni, bit 1 mock modu
+
+-- Denetim bitlerini kurar (IRQ izni / mock modu).
+flow ag_kontrol(cell bitler) =>
+    @io[0xFE25] <~ bitler
+[: end :]
+
+-- Bayraklari ve aktarim sayacini sifirlar.
+flow ag_temizle() =>
+    @io[0xFE20] <~ 3
+[: end :]
+
+-- Kaynagi ceker; (basarili, aktarilan sozcuk sayisi) doner.
+--
+-- Bekleme dongusu yoktur: denetleyici aktarimi KOMUT yazmasinin icinde
+-- bitirir, MESGUL biti hicbir zaman okunmaz. (Ayrica `.flow` icinde govdesi
+-- `yield ()` olan bir dongu beklemez, akistan doner -- disk surucusunde de
+-- ayni gerekce gecerli.)
+flow ag_istek_get(cell url_tampon, cell hedef_tampon, cell azami_kelime)
+        -> (cell basarili, cell kelime_adedi) =>
+    @io[0xFE20] <~ 3
+    @io[0xFE22] <~ url_tampon
+    @io[0xFE23] <~ hedef_tampon
+    @io[0xFE24] <~ azami_kelime
+    @io[0xFE20] <~ 1
+
+    @io[0xFE21] ~> cell durum
+    guard (durum & 4) == 0 else =>
+        yield (0, 0)
+    [: end :]
+    yield (1, @io[0xFE24])
+[: end :]
+
+-- Son islemin protokol durum kodu (200, 404, 413, 503 ...).
+flow ag_durum_kodu() -> (cell kod) =>
+    yield ((@io[0xFE21] >> 3) & 0x1FFF)
+[: end :]
+
+-- Paketli tampondaki `indeks`. glif.
+flow ag_glif(cell tampon, cell indeks) -> (cell g) =>
+    yield ((tampon[indeks / 4] >> ((indeks % 4) * 7)) & 0x7F)
+[: end :]

@@ -11,7 +11,6 @@ use std::path::PathBuf;
 
 use crate::cevre::TamponIo;
 use crate::dil::UretimAyarlari;
-use crate::disk_imaji::imaj_olustur_secenekli;
 use crate::ikili::Ikili;
 use crate::{CalismaDurumu, Cpu, DiskAygiti};
 
@@ -76,8 +75,17 @@ fn sektor_adedi(ikili: &Ikili) -> usize {
     ikili.kod.len().div_ceil(crate::cevre::SEKTOR_BOYU)
 }
 
+/// Kabuğun diski: **parçalanmış** bir CekyFS imajı.
+///
+/// `delik = 1` ile ayırıcı her ikinci sektörü atlar; kabuk dosyaları ardışık
+/// varsayamaz, C-FAT zincirini takip etmek zorundadır.
 fn diski_kur(programlar: &[(String, Ikili)]) -> DiskAygiti {
-    let imaj = imaj_olustur_secenekli(programlar, true).expect("imaj uretilmeli");
+    use crate::cekyfs_imaji::{imaj_uret, Dugum};
+    let mut kok = Dugum::dizin();
+    for (ad, ikili) in programlar {
+        kok = kok.ekle(ad, Dugum::program(ikili.clone()));
+    }
+    let imaj = imaj_uret(&kok, 256, 1).expect("imaj uretilmeli");
     DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali")
 }
 
@@ -112,10 +120,12 @@ fn sartname_senaryosu_ls_kos_demo_cikis() {
     // 1) Kabuk acilir ve istem basar.
     assert!(metin.starts_with("CEKY-OS hazir.\nceky-os> "), "{metin}");
     // 2) ls, diskteki programlari sartnamedeki bicimde listeler.
-    let demo_satiri = format!("  1. DEMO     ({} sektor)\n", sektor_adedi(&demo_ikili()));
+    // CekyFS kaydi dosyanin TAM boyutunu sozcuk cinsinden tutar; eski duz
+    // dizin yalnizca sektor adedini biliyordu.
+    let demo_satiri = format!("  1. DEMO     ({} sozcuk)\n", demo_ikili().kod.len());
     assert!(metin.contains("[PROGRAMLAR]\n"), "{metin}");
     assert!(metin.contains(&demo_satiri), "{metin}");
-    let selam_satiri = format!("  2. SELAM    ({} sektor)\n", sektor_adedi(&selam_ikili()));
+    let selam_satiri = format!("  2. SELAM    ({} sozcuk)\n", selam_ikili().kod.len());
     assert!(metin.contains(&selam_satiri), "{metin}");
     // 3) Diskten yuklenen programin ciktisi konsolda gorunur.
     assert!(metin.contains("CEKY\n7F00ABCD\n0\n123456\n-9876\n"), "{metin}");
@@ -164,8 +174,8 @@ fn ls_bos_diskte_yalnizca_basligi_basar() {
     let disk = diski_kur(&[("SELAM".to_string(), selam_ikili())]);
     let (metin, _) = kabugu_diskle_kos("ls\ncikis\n", disk);
     let satir = format!(
-        "[PROGRAMLAR]\n  1. SELAM    ({} sektor)\n",
-        sektor_adedi(&selam_ikili())
+        "[PROGRAMLAR]\n  1. SELAM    ({} sozcuk)\n",
+        selam_ikili().kod.len()
     );
     assert!(metin.contains(&satir), "{metin}");
     assert!(!metin.contains("  2. "), "tek girdi olmali: {metin}");
@@ -306,13 +316,34 @@ fn diskli_kos(kaynak: &str, disk: DiskAygiti) -> (String, Option<u32>) {
     (metin, cpu.cikis_kodu())
 }
 
-/// SELAM'i 0x2000'e yukleyen `.flow` parcasi; sektor adedi ikiliden gelir.
-fn selami_yukle_kaynagi(adet: usize) -> String {
+/// `kod_cagir` testleri icin **parcalanmamis** CekyFS diski.
+///
+/// Bu testler dosya sistemini degil dolayli cagriyi siniyor, bu yuzden
+/// zincir takibi yerine ardisik okuma yetiyor; `delik = 0` ayiriciyi
+/// pes pese yerlestirmeye zorlar.
+fn ardisik_disk(ad: &str, ikili: &Ikili) -> (DiskAygiti, u32) {
+    use crate::cekyfs_imaji::{imaj_uret, Dugum};
+    let kok = Dugum::dizin().ekle(ad, Dugum::program(ikili.clone()));
+    let imaj = imaj_uret(&kok, 256, 0).expect("imaj uretilmeli");
+    let g = crate::cevre::cekyfs::Imaj::yeni(&imaj.sozcukler);
+    let ilk = g
+        .kok()
+        .expect("kok dizin")
+        .into_iter()
+        .find(|k| k.ad == ad)
+        .expect("kayit")
+        .ilk_sektor;
+    let disk = DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali");
+    (disk, ilk)
+}
+
+/// SELAM'i 0x2000'e yukleyen `.flow` parcasi; ilk sektor ve adet imajdan gelir.
+fn selami_yukle_kaynagi(ilk: u32, adet: usize) -> String {
     format!(
         "    @io[0xFE15] <~ 1\n    \
          0 ~> cell i\n    \
          loop i < {adet} =>\n        \
-         @io[0xFE10] <~ (1 + i)\n        \
+         @io[0xFE10] <~ ({ilk} + i)\n        \
          @io[0xFE11] <~ (0x40002000 + (i * 64))\n        \
          @io[0xFE12] <~ 1\n        \
          i + 1 ~> i\n    \
@@ -324,7 +355,7 @@ fn selami_yukle_kaynagi(adet: usize) -> String {
 #[test]
 fn kod_cagir_diskten_yuklenen_programa_dalip_geri_doner() {
     let selam = selam_ikili();
-    let disk = diski_kur(&[("SELAM".to_string(), selam.clone())]);
+    let (disk, ilk) = ardisik_disk("SELAM", &selam);
     let kaynak = format!(
         "include \"kutuphane/stdlib.flow\"\n\
          entry main =>\n    \
@@ -335,7 +366,7 @@ fn kod_cagir_diskten_yuklenen_programa_dalip_geri_doner() {
          print_pack(\"SONR\" as pack)\n    \
          print_nl()\n    \
          @io[0xFE04] <~ 0\n[: end :]\n",
-        selami_yukle_kaynagi(sektor_adedi(&selam))
+        selami_yukle_kaynagi(ilk, sektor_adedi(&selam))
     );
     let (metin, kod) = diskli_kos(&kaynak, disk);
     assert_eq!(metin, format!("ONCE\n{SELAM_METNI}\nSONR\n"));
@@ -346,14 +377,14 @@ fn kod_cagir_diskten_yuklenen_programa_dalip_geri_doner() {
 fn kod_cagir_ust_uste_cagrilabilir() {
     // Trambolin her cagrida yeniden yamalanir; ikinci cagri da calismali.
     let selam = selam_ikili();
-    let disk = diski_kur(&[("SELAM".to_string(), selam.clone())]);
+    let (disk, ilk) = ardisik_disk("SELAM", &selam);
     let kaynak = format!(
         "entry main =>\n\
          {}    \
          kod_cagir(0x2000)\n    \
          kod_cagir(0x2000)\n    \
          @io[0xFE04] <~ 0\n[: end :]\n",
-        selami_yukle_kaynagi(sektor_adedi(&selam))
+        selami_yukle_kaynagi(ilk, sektor_adedi(&selam))
     );
     let (metin, kod) = diskli_kos(&kaynak, disk);
     assert_eq!(metin.matches(SELAM_METNI).count(), 2, "{metin}");
@@ -376,7 +407,7 @@ fn altprogram_yerelleri_cagiranin_penceresini_bozmaz() {
     );
     let _ = std::fs::remove_file(&gecici);
 
-    let disk = diski_kur(&[("SELAM".to_string(), alt.clone())]);
+    let (disk, ilk) = ardisik_disk("SELAM", &alt);
     let kaynak = format!(
         "include \"kutuphane/stdlib.flow\"\n\
          entry main =>\n    \
@@ -388,7 +419,7 @@ fn altprogram_yerelleri_cagiranin_penceresini_bozmaz() {
          print_int(y)\n    \
          print_nl()\n    \
          @io[0xFE04] <~ 0\n[: end :]\n",
-        selami_yukle_kaynagi(sektor_adedi(&alt))
+        selami_yukle_kaynagi(ilk, sektor_adedi(&alt))
     );
     let (metin, kod) = diskli_kos(&kaynak, disk);
     assert_eq!(metin, "66\n79\n", "cagiranin yerelleri bozuldu: {metin}");

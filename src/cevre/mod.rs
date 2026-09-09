@@ -26,6 +26,12 @@
 //! | `0xFE14` | `DISK_KAPASITE` | disk sektör sayısı (disk yoksa 0) | etkisiz |
 //! | `0xFE15` | `KOD_YAZMA_IZNI` | izin bayrağı | 0 dışında bir değer kod bölgesine yazmayı açar |
 //! | `0xFE16` | `ONYUKLEME_HATASI` | daima 0 | önyükleme ROM'unun ölümcül hata bildirimi (1 disk yok, 2 önyüklenemez) |
+//! | `0xFE20` | `WNIC_KOMUT` | daima 0 | 1 = GET, 2 = iptal, 3 = durumu temizle |
+//! | `0xFE21` | `WNIC_DURUM` | bit 0 meşgul, bit 1 tamam, bit 2 hata, bit 3.. protokol kodu | etkisiz |
+//! | `0xFE22` | `WNIC_URL_PTR` | URL tamponunun adresi | adresi kurar |
+//! | `0xFE23` | `WNIC_RAM_HEDEF` | yanıt gövdesinin hedefi | hedefi kurar |
+//! | `0xFE24` | `WNIC_UZUNLUK` | aktarılan sözcük sayısı | tamponun azami sözcük kapasitesi |
+//! | `0xFE25` | `WNIC_KONTROL` | bit 0 IRQ4 izni, bit 1 mock modu | denetimi kurar |
 //! | `0xFE30` | `VPU_KONTROL` | denetim bitleri | bit 0 etkin, bit 1 IRQ2, bit 2 takas strobe |
 //! | `0xFE31` | `VPU_DURUM` | bit 0 V-Blank, bit 1 dolgu meşgul | etkisiz |
 //! | `0xFE32` | `VPU_FB_TABAN` | taranan tamponun adresi | tamponu doğrudan seçer |
@@ -45,9 +51,12 @@
 //! Aralıktaki tanımsız adresler ayrılmıştır: okumaları 0 döner, yazmaları
 //! etkisizdir.
 
+pub mod ag_tasiyici;
+pub mod cekyfs;
 pub mod girdi;
 pub mod onyukleyici;
 pub mod vpu;
+pub mod wnic;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -122,6 +131,27 @@ pub const MMIO_ONYUKLEME_HATASI: u32 = 0x0000_FE16;
 pub const ONYUKLEME_DISK_YOK: u32 = 1;
 /// `ONYUKLEME_HATASI`: disk var ama kök dizinde önyükleme kaydı yok.
 pub const ONYUKLEME_ONYUKLENEMEZ: u32 = 2;
+
+// --- Sanal ağ kartı (WNIC) ---------------------------------------------------
+
+/// Ağ komutu: [`wnic::WNIC_KOMUT_GET`], `_IPTAL` ya da `_TEMIZLE`.
+pub const MMIO_WNIC_KOMUT: u32 = 0x0000_FE20;
+/// Bayraklar ve protokol durum kodu.
+pub const MMIO_WNIC_DURUM: u32 = 0x0000_FE21;
+/// URL tamponunun `@data` adresi (sıfır sonlandırmalı 7-bit glif paketleri).
+pub const MMIO_WNIC_URL_PTR: u32 = 0x0000_FE22;
+/// Yanıt gövdesinin yazılacağı `@data` adresi.
+pub const MMIO_WNIC_RAM_HEDEF: u32 = 0x0000_FE23;
+/// Yazılırken azami kapasite, okunurken aktarılan sözcük sayısı.
+pub const MMIO_WNIC_UZUNLUK: u32 = 0x0000_FE24;
+/// IRQ izni ve mock modu.
+pub const MMIO_WNIC_KONTROL: u32 = 0x0000_FE25;
+
+/// URL tamponundan okunacak azami glif sayısı.
+///
+/// Sınır donanımdadır: sıfır sonlandırıcısı olmayan bir tampon, aksi hâlde
+/// veri bölgesinin tamamını dizgiye çevirirdi.
+pub const WNIC_AZAMI_URL: usize = 256;
 
 // --- Sanal grafik donanımı ---------------------------------------------------
 
@@ -437,6 +467,8 @@ pub const IRQ_ZAMANLAYICI: u32 = 1 << 0;
 pub const IRQ_UART_RX: u32 = 1 << 1;
 /// IRQ2 hattı: VPU dikey boşluğa (V-Blank) girdi.
 pub const IRQ_VSYNC: u32 = 1 << 2;
+/// IRQ4 — ağ aktarımı bitti ya da hata verdi (vektör 20).
+pub const IRQ_AG: u32 = 1 << 4;
 
 /// Adresin çevre birimi penceresine düşüp düşmediğini söyler.
 ///

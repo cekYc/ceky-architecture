@@ -1,0 +1,7 @@
+durum   : Durdu(34)
+komut   : 34
+dokulme : 0
+dolma   : 0
+uart    : 3 bayt
+---
+OK

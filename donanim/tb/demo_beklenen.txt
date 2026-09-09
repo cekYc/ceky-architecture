@@ -1,0 +1,11 @@
+durum   : Durdu(1224)
+komut   : 1224
+dokulme : 0
+dolma   : 0
+uart    : 29 bayt
+---
+CEKY
+7F00ABCD
+0
+123456
+-9876

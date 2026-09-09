@@ -16,6 +16,7 @@ use crate::cevre::{FARE_SOL, MMIO_VPU_FB_TABAN, MMIO_VPU_KARE_SAYAC};
 use crate::cpu::Cpu;
 use crate::dil::UretimAyarlari;
 use crate::ikili::Ikili;
+use crate::cevre::wnic::AgTasiyici;
 use crate::DiskAygiti;
 
 /// `grafik.flow` ile birlikte verilen gövdeyi derleyip koşturur.
@@ -279,6 +280,32 @@ fn masa_kos(adimlar: &[FareAdimi]) -> Cpu {
 
 /// Masaüstünü, isteğe bağlı bir sanal disk takılıyken koşturur.
 fn masa_kos_diskli(adimlar: &[FareAdimi], disk: Option<DiskAygiti>) -> Cpu {
+    masa_kos_tam(adimlar, disk, &[])
+}
+
+/// Masaüstünü gerçek soket sürücüsü takılıyken koşturur.
+fn masa_kos_tasiyicili(adimlar: &[FareAdimi], tasiyici: Box<dyn AgTasiyici>) -> Cpu {
+    masa_kur_kos(adimlar, None, &[], Some(tasiyici))
+}
+
+/// Masaüstünü disk ve ağ mock tablosuyla birlikte koşturur.
+///
+/// `mocklar` boş değilse ağ kartı mock moduna alınır. Politikayı makineyi
+/// kuran taraf belirler: `masa.flow` `WNIC_KONTROL`'e hiç dokunmaz.
+fn masa_kos_tam(
+    adimlar: &[FareAdimi],
+    disk: Option<DiskAygiti>,
+    mocklar: &[(&str, &str)],
+) -> Cpu {
+    masa_kur_kos(adimlar, disk, mocklar, None)
+}
+
+fn masa_kur_kos(
+    adimlar: &[FareAdimi],
+    disk: Option<DiskAygiti>,
+    mocklar: &[(&str, &str)],
+    tasiyici: Option<Box<dyn AgTasiyici>>,
+) -> Cpu {
     let yollar = [
         PathBuf::from("kutuphane/grafik.flow"),
         PathBuf::from("ornekler/masa.flow"),
@@ -289,6 +316,19 @@ fn masa_kos_diskli(adimlar: &[FareAdimi], disk: Option<DiskAygiti>) -> Cpu {
     let mut cpu = Cpu::yeni();
     cpu.disk_tak(disk);
     cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+    if !mocklar.is_empty() {
+        for (url, govde) in mocklar {
+            cpu.wnic_mock_ekle(url, govde);
+        }
+        cpu.bellek_yaz(
+            crate::cevre::MMIO_WNIC_KONTROL,
+            crate::cevre::wnic::KONTROL_MOCK_MODU,
+        )
+        .expect("mock modu");
+    }
+    if tasiyici.is_some() {
+        cpu.ag_tasiyici_tak(tasiyici);
+    }
 
     for a in adimlar {
         cpu.fare_ayarla(a.x, a.y, a.dugme);
@@ -746,7 +786,7 @@ fn masa_konsol_yard_komutu_komut_listesini_basar() {
     let cpu = masa_kos(&[tus_adimi("yard\n", KARE)]);
     assert_eq!(satir_metni(&cpu, 1, WS_SATIR1), "yard", "komut yankilanir");
     assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "YARD SIL BILG TOPL");
-    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "RENK KOS PROGRAM");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "RENK KOS GET ADR");
     assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0);
 }
 
@@ -883,16 +923,30 @@ fn altprogram(yol: &str, taban_pencere: usize) -> Ikili {
 
 /// Testlerin diski: SELAM kısa bir altprogram, COLLATZ ise
 /// `--taban-pencere 4` ile derlenmiş dökülme ölçümü.
+///
+/// **Parçalanmış** bir CekyFS imajıdır (`delik = 1`): ayırıcı her ikinci
+/// sektörü atlar, dolayısıyla dosyalar ardışık değildir ve sürücü C-FAT
+/// zincirini gerçekten takip etmek zorundadır.
 fn masa_diski() -> DiskAygiti {
-    let programlar = [
-        ("SELAM".to_string(), altprogram("ornekler/selam.flow", 0)),
-        (
-            "COLLATZ".to_string(),
-            altprogram("ornekler/collatz_opt.flow", 4),
-        ),
-    ];
-    let imaj = crate::disk_imaji::imaj_olustur_secenekli(&programlar, true)
-        .expect("imaj uretilmeli");
+    masa_diski_delikli(1)
+}
+
+fn masa_diski_delikli(delik: u32) -> DiskAygiti {
+    use crate::cekyfs_imaji::{imaj_uret, Dugum};
+    let kok = Dugum::dizin()
+        .ekle("SELAM", Dugum::program(altprogram("ornekler/selam.flow", 0)))
+        .ekle(
+            "COLLATZ",
+            Dugum::program(altprogram("ornekler/collatz_opt.flow", 4)),
+        )
+        .ekle(
+            "ARACLAR",
+            Dugum::dizin().ekle(
+                "ALTTA",
+                Dugum::program(altprogram("ornekler/selam.flow", 0)),
+            ),
+        );
+    let imaj = imaj_uret(&kok, 512, delik).expect("imaj uretilmeli");
     DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali")
 }
 
@@ -917,10 +971,10 @@ fn masa_kos_bilinmeyen_programi_bildirir() {
 
 #[test]
 fn masa_kos_disksiz_makinede_hata_basar() {
-    // Disk yokken sektor okumasi yumusak hatadir: tampon sifir kalir, kok
-    // dizin bos gorunur ve arama basarisiz olur -- tuzak yok.
+    // Disk yokken sektor okumasi yumusak hatadir: tampon sifir kalir, CekyFS
+    // sihirbaz imzasi bulunamaz -- tuzak yok, gorunur bir hata.
     let cpu = masa_kos(&[tus_adimi("kos SELAM\n", KARE)]);
-    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Bulunamadi");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Disk");
 }
 
 #[test]
@@ -1000,7 +1054,7 @@ fn masa_kos_altprogrami_calistirip_geri_doner() {
     // Altprogram COLLATZ zincirini gercekten hesaplamis olmali: en uzun zincir
     // 1..500 icin 143'tur (n = 327).
     let f = cpu
-        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 297)
+        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 303)
         .expect("collatz cercevesi");
     assert_eq!(f, 143, "1..500 arasindaki en uzun Collatz zinciri");
 
@@ -1072,6 +1126,63 @@ fn altprograma_giris_derinligi(tuslar: &'static str) -> usize {
 }
 
 #[test]
+fn masa_kos_parcalanmis_dosyayi_zincirle_yukler() {
+    // Sartname §4: dosya artik ardisik durmuyor; surucu C-FAT zincirini
+    // takip ederek 64 sozcukluk bloklar halinde kod bolgesine doker.
+    let disk = masa_diski_delikli(1);
+    let cpu = masa_kos_diskli(
+        &[
+            tus_adimi("kos COLLATZ\n", KOS_ADIMI),
+            adim(300, 200, 0, KARE),
+        ],
+        Some(disk),
+    );
+    let satir = satir_metni(&cpu, 1, WS_SATIR3);
+    assert!(
+        satir.starts_with("TAMAM D:0000"),
+        "parcali dosya sifir dokulmeyle kosmali: {satir}"
+    );
+
+    // Konugun cercevesi: en uzun Collatz zinciri 1..500 icin 143'tur.
+    let f = cpu
+        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 303)
+        .expect("konuk cercevesi");
+    assert_eq!(f, 143, "parcali yuklenen program dogru calismali");
+
+    // Yuklenen kod ikilinin kendisiyle sozcuk sozcuk ayni olmali.
+    let ikili = altprogram("ornekler/collatz_opt.flow", 4);
+    let taban = crate::KOD_BITI | DISK_KOD_TABANI;
+    for (i, &sozcuk) in ikili.kod.iter().enumerate() {
+        assert_eq!(
+            cpu.ram_oku(taban + i as u32).unwrap(),
+            sozcuk,
+            "sozcuk {i} zincirden dogru gelmeli"
+        );
+    }
+}
+
+#[test]
+fn masa_kos_cekyfs_olmayan_diski_reddeder() {
+    // Sihirbaz imzasi yoksa surucu diski CekyFS saymaz.
+    let bos = vec![0u8; 64 * 4 * 8];
+    let disk = DiskAygiti::imajdan(&bos).expect("imaj");
+    let cpu = masa_kos_diskli(&[tus_adimi("kos COLLATZ\n", KARE)], Some(disk));
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Disk");
+}
+
+#[test]
+fn masa_kos_alt_dizindeki_dosyayi_kok_dizinde_aramaz() {
+    // ARACLAR/ALTTA kok dizinde degildir; "kos ALTTA" bulamamali.
+    let cpu = masa_kos_diskli(&[tus_adimi("kos ALTTA\n", KARE)], Some(masa_diski()));
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Bulunamadi");
+
+    // Ama alt dizinin kendisi kok dizinde bir kayittir (dizin bayrakli).
+    let cpu = masa_kos_diskli(&[tus_adimi("kos ARACLAR\n", KARE)], Some(masa_diski()));
+    // Dizin kaydinin yukleme ofseti 0'dir -> "ofset" hatasi.
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "HATA: Ofset");
+}
+
+#[test]
 fn masa_kos_masaustunun_uzerine_yuklemeyi_reddeder() {
     // 0x1000, masaustunun 6693 sozcukluk kodunun ortasina denk gelir; boyle
     // bir programi yuklemek calisan cekirdegin ustune yazmak demektir.
@@ -1084,8 +1195,9 @@ fn masa_kos_masaustunun_uzerine_yuklemeyi_reddeder() {
     let (montaj, _) =
         crate::dil::derle_dosyalari_ayarli(&yollar, ayarlar).expect("derlenmeli");
     let ikili = crate::derleyici::derle(&montaj).expect("montaj derlenmeli");
-    let imaj = crate::disk_imaji::imaj_olustur_secenekli(&[("SELAM".to_string(), ikili)], true)
-        .expect("imaj uretilmeli");
+    let kok = crate::cekyfs_imaji::Dugum::dizin()
+        .ekle("SELAM", crate::cekyfs_imaji::Dugum::program(ikili));
+    let imaj = crate::cekyfs_imaji::imaj_uret(&kok, 128, 0).expect("imaj uretilmeli");
     let disk = DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali");
 
     let cpu = masa_kos_diskli(&[tus_adimi("kos SELAM\n", KOS_ADIMI)], Some(disk));
@@ -1342,4 +1454,168 @@ fn masa_duzenleyici_kos_sonrasi_masaustu_bozulmaz() {
         murekkep,
         "'>' istemi"
     );
+}
+
+// --- Terminalden ag istegi (`get <URL>`) -------------------------------------
+
+/// Ağ yanıt tamponu: kök dizin tamponuyla ortak (`ws[208..271]`).
+const WS_AG_TAMPONU: u32 = 208;
+
+#[test]
+fn masa_get_mock_yaniti_terminale_doker() {
+    // Sartname senaryosu 5: "get TEST" mock yanitini konsola akitir.
+    let cpu = masa_kos_tam(
+        &[tus_adimi("get TEST\n", KARE)],
+        None,
+        &[("TEST", "CEKY-31 OS\nikinci satir")],
+    );
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: TAMAM 200");
+    assert_eq!(
+        satir_metni(&cpu, 1, WS_SATIR2),
+        "CEKY-31 OS",
+        "yanitin ilk satiri gecmise duser"
+    );
+    assert_eq!(pencere_alani(&cpu, 1, WS_GIRDI_UZUNLUK), 0, "girdi temizlenir");
+
+    // Govde gercekten DMA ile tampona yazilmis olmali.
+    let taban = ws_tabani(&cpu) + WS_AG_TAMPONU;
+    assert_eq!(cpu.ram_oku(taban).unwrap() & 0x7F, b'C' as u32);
+    assert_eq!((cpu.ram_oku(taban).unwrap() >> 7) & 0x7F, b'E' as u32);
+
+}
+
+#[test]
+fn masa_get_yuku_pencereye_hic_girmez() {
+    // Gelen govde DMA ile RAM'e dokulur; tek bir sozcugu bile donanim
+    // penceresinden gecmez. Kanit: 5 sozcukluk ve 64 sozcukluk yanit ayni
+    // dokulme sayacini uretir. (Masaustunun kendi cizim zinciri dokuluyor;
+    // olculen sey aradaki *fark*.)
+    let kisa = "B".repeat(20);
+    let uzun = "B".repeat(256);
+    let dokulme = |govde: &str| {
+        let mut cpu = masa_kos_tam(
+            &[tus_adimi("get TEST\n", KARE)],
+            None,
+            &[("TEST", govde)],
+        );
+        assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: TAMAM 200");
+        cpu.bellek_oku(crate::cevre::MMIO_SAYAC_DOKULME).unwrap()
+    };
+    assert_eq!(
+        dokulme(&kisa),
+        dokulme(&uzun),
+        "yuk buyudukce pencere baskisi artmamali"
+    );
+}
+
+#[test]
+fn masa_get_bilinmeyen_adresi_bildirir() {
+    let cpu = masa_kos_tam(
+        &[tus_adimi("get YOK\n", KARE)],
+        None,
+        &[("TEST", "CEKY-31 OS")],
+    );
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: HATA 404");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "get YOK", "komut yankilanir");
+}
+
+#[test]
+fn masa_get_tasiyicisiz_makinede_503_verir() {
+    // Mock modu kurulmamis bir makinede donanimin TCP/IP yigini yoktur.
+    let cpu = masa_kos(&[tus_adimi("get TEST\n", KARE)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: HATA 503");
+}
+
+#[test]
+fn masa_get_uzun_yaniti_tampona_sigdirir() {
+    // Tampon 64 sozcuk; 300 glif (75 sozcuk) sinirin ustunde -> 413.
+    let uzun = "A".repeat(300);
+    let cpu = masa_kos_tam(&[tus_adimi("get BUYUK\n", KARE)], None, &[("BUYUK", &uzun)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: HATA 413");
+
+    // Tam sinirdaki yanit (64 sozcuk = 256 glif) gecmeli.
+    let tam = "B".repeat(256);
+    let cpu = masa_kos_tam(&[tus_adimi("get TAM\n", KARE)], None, &[("TAM", &tam)]);
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: TAMAM 200");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "BBBBBBBBBBBBBBBBBBBB");
+}
+
+#[test]
+fn masa_get_sonrasi_terminal_calismaya_devam_eder() {
+    // Ag istegi terminali bozmamali: ardindan gelen komut normal isler.
+    let cpu = masa_kos_tam(
+        &[tus_adimi("get TEST\n", KARE), tus_adimi("topl 3 4\n", KARE)],
+        None,
+        &[("TEST", "CEKY-31 OS")],
+    );
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "SONUC: 07");
+    assert!(cpu.calisiyor, "masaustu dongusu devam etmeli");
+}
+
+#[test]
+fn masa_get_takili_tasiyiciyi_kullanir() {
+    // Mock tablosu degil, ana bilgisayarin taktigi tasiyici devrede olmali.
+    // (Gercek soket yolu `ag_tasiyici` testlerinde WNIC ile ucu uca sinaniyor;
+    // burada sinanan sey masaustunun hangi kanali kullandigi.)
+    struct SahteTasiyici {
+        gorulen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl AgTasiyici for SahteTasiyici {
+        fn getir(&mut self, url: &str) -> Result<(u32, String), u32> {
+            self.gorulen.lock().unwrap().push(url.to_string());
+            Ok((201, "MERHABA CEKY\nikinci".to_string()))
+        }
+    }
+
+    let gorulen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cpu = masa_kos_tasiyicili(
+        &[tus_adimi("get TEST\n", KARE)],
+        Box::new(SahteTasiyici {
+            gorulen: gorulen.clone(),
+        }),
+    );
+
+    assert_eq!(
+        gorulen.lock().unwrap().as_slice(),
+        ["TEST".to_string()],
+        "tasiyici cozulmus URL'yi gormeli"
+    );
+    // Sunucunun kendi kodu aynen korunur.
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: TAMAM 201");
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR2), "MERHABA CEKY");
+}
+
+#[test]
+fn masa_get_adresi_girdi_satirina_sigmali() {
+    // Girdi satiri 20 gliftir ve "get " dordunu yer: terminalden verilebilecek
+    // en uzun adres 16 gliftir. Daha uzugu kirpilir ve tasiyici kirpik adresi
+    // gorur -- sessiz yanlis baglanti yerine gorunur bir 404/504 uretir.
+    struct KayitTasiyici {
+        gorulen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl AgTasiyici for KayitTasiyici {
+        fn getir(&mut self, url: &str) -> Result<(u32, String), u32> {
+            self.gorulen.lock().unwrap().push(url.to_string());
+            Err(504)
+        }
+    }
+
+    let gorulen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cpu = masa_kos_tasiyicili(
+        // 24 gliflik komut: kuyruk 16 sozcuk oldugu icin iki adima bolunur,
+        // girdi satiri da 20 glifte doldugu icin fazlasi dusurulur.
+        &[
+            tus_adimi("get HTTP://ceky.", KARE),
+            tus_adimi("org/uzun\n", KARE),
+        ],
+        Box::new(KayitTasiyici {
+            gorulen: gorulen.clone(),
+        }),
+    );
+    assert_eq!(
+        gorulen.lock().unwrap().as_slice(),
+        ["HTTP://ceky.org/".to_string()],
+        "adres 16 glifte kirpilir"
+    );
+    assert_eq!(satir_metni(&cpu, 1, WS_SATIR3), "AG: HATA 504");
 }

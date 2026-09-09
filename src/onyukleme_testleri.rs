@@ -10,10 +10,10 @@ use std::path::PathBuf;
 
 use crate::cevre::onyukleyici::{rom, ROM_BOYU, ROM_TABANI};
 use crate::cevre::vpu::{renk_kur, EKRAN_GENISLIK};
-use crate::cevre::{BAYRAK_OTOMATIK_BOOT, DIZIN_GIRDI_SAYISI};
+use crate::cevre::BAYRAK_OTOMATIK_BOOT;
 use crate::cpu::Cpu;
 use crate::dil::UretimAyarlari;
-use crate::disk_imaji::{imaj_olustur_bayrakli, ImajHatasi};
+use crate::cekyfs_imaji::{imaj_uret, Dugum, FsHatasi};
 use crate::ikili::Ikili;
 use crate::{CalismaDurumu, CpuTrap, DiskAygiti, FaultKind, KOD_BITI};
 
@@ -43,10 +43,25 @@ fn konuk_ikilisi() -> Ikili {
     crate::derleyici::derle(&montaj).expect("montaj derlenmeli")
 }
 
-/// Verilen kayıtlardan disk üretir.
+/// Verilen kayıtlardan **parçalanmış** bir CekyFS diski üretir.
+///
+/// `delik = 1`: ayırıcı her ikinci sektörü atlar. Önyükleme programı buna
+/// rağmen ardışık yerleşmelidir — maske ROM C-FAT'ı takip edemez, `lba + i`
+/// diye okur.
 fn diski_kur(programlar: &[(String, Ikili)], bayraklar: &[u32]) -> DiskAygiti {
-    let imaj =
-        imaj_olustur_bayrakli(programlar, true, bayraklar).expect("imaj uretilmeli");
+    let mut kok = Dugum::dizin();
+    for (i, (ad, ikili)) in programlar.iter().enumerate() {
+        let onyukleme = bayraklar.get(i).copied().unwrap_or(0) & BAYRAK_OTOMATIK_BOOT != 0;
+        kok = kok.ekle(
+            ad,
+            if onyukleme {
+                Dugum::onyukleme(ikili.clone())
+            } else {
+                Dugum::program(ikili.clone())
+            },
+        );
+    }
+    let imaj = imaj_uret(&kok, 512, 1).expect("imaj uretilmeli");
     DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali")
 }
 
@@ -114,8 +129,13 @@ fn bayraksiz_disk_onyuklenemez() {
         matches!(sonuc, Err(CpuTrap::NonBootableDisk)),
         "beklenen NonBootableDisk, bulunan: {sonuc:?}"
     );
-    // Kok dizin okundu ama kod bolgesine tek sozcuk bile aktarilmadi.
-    assert_ne!(cpu.ram_oku(0x1000).unwrap(), 0, "kok dizin tamponu dolmali");
+    // Sektor 0 okundu ama kod bolgesine tek sozcuk bile aktarilmadi.
+    // Kanit: CekyFS sihirbaz imzasi tamponda (0x1000 + 16).
+    assert_eq!(
+        cpu.ram_oku(0x1010).unwrap(),
+        crate::cevre::cekyfs::CEKYFS_SIHIRBAZ_DEGERI,
+        "superblok tampona alinmali"
+    );
     assert_eq!(cpu.ram_oku(KOD_BITI).unwrap(), 0, "kod bolgesi bos kalmali");
     assert!(!cpu.kod_yazma_izni(), "W^X kapisi hic acilmamali");
 }
@@ -126,13 +146,10 @@ fn onyukleme_kaydinin_girisi_kod_tabaninda_olmali() {
     // sifir olmayan bir imaj uretim aninda reddedilir.
     let mut ikili = masa_ikilisi();
     ikili.giris = ikili.kod_tabani + 4;
-    let sonuc = imaj_olustur_bayrakli(
-        &[("MASA".to_string(), ikili)],
-        true,
-        &[BAYRAK_OTOMATIK_BOOT],
-    );
+    let kok = Dugum::dizin().ekle("MASA", Dugum::onyukleme(ikili));
+    let sonuc = imaj_uret(&kok, 512, 0);
     assert!(
-        matches!(sonuc, Err(ImajHatasi::OnyuklemeGirisi { ofset: 4, .. })),
+        matches!(sonuc, Err(FsHatasi::OnyuklemeGirisi { ofset: 4, .. })),
         "bulunan: {sonuc:?}"
     );
 }
@@ -287,7 +304,7 @@ fn ozerk_masaustu_diskten_altprogram_kosturur() {
 
     // Konugun cercevesi: en uzun Collatz zinciri 1..500 icin 143'tur.
     let f = cpu
-        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 297)
+        .ram_oku(crate::dil::kod_uretec::ARENA_BASLANGICI + 303)
         .expect("konuk cercevesi");
     assert_eq!(f, 143, "altprogram gercekten kosmus olmali");
     assert!(cpu.calisiyor, "masaustu dongusu devam etmeli");
@@ -296,17 +313,19 @@ fn ozerk_masaustu_diskten_altprogram_kosturur() {
 // --- Kök dizin kapasitesi ----------------------------------------------------
 
 #[test]
-fn kok_dizin_dort_kayit_alir() {
-    // Kayit 16 sozcuge cikinca sektor 0'a dort program siar.
-    assert_eq!(DIZIN_GIRDI_SAYISI, 4);
+fn kok_dizin_artik_dort_kayitla_sinirli_degil() {
+    // Eski duz dizin sektor 0'a sigan dort kayitla siniriydi. CekyFS kok
+    // dizini bir dosyadir: zincir uzadikca kayit sayisi da uzar.
     let ikili = konuk_ikilisi();
-    let cok: Vec<(String, Ikili)> = (0..5)
-        .map(|i| (format!("P{i}"), ikili.clone()))
-        .collect();
-    assert!(matches!(
-        imaj_olustur_bayrakli(&cok, true, &[]),
-        Err(ImajHatasi::CokFazlaProgram { sinir: 4, .. })
-    ));
+    let mut kok = Dugum::dizin();
+    for i in 0..20 {
+        kok = kok.ekle(&format!("P{i}"), Dugum::program(ikili.clone()));
+    }
+    let imaj = imaj_uret(&kok, 512, 0).expect("yirmi kayit sigmali");
+    let g = crate::cevre::cekyfs::Imaj::yeni(&imaj.sozcukler);
+    assert_eq!(g.kok().expect("kok").len(), 20);
+    // Kok dizin birden fazla sektore yayildi.
+    assert!(g.zincir(imaj.kok_sektor).expect("zincir").len() >= 3);
 }
 
 #[test]

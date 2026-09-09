@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use yigin31::cevre::ag_tasiyici::StandartAgTasiyici;
 use yigin31::cevre::onyukleyici::ROM_TABANI;
-use yigin31::cevre::{DiskAygiti, BAYRAK_OTOMATIK_BOOT, DIZIN_AD_UZUNLUGU};
+use yigin31::cevre::{DiskAygiti, DIZIN_AD_UZUNLUGU};
 use yigin31::derleyici::derle;
 use yigin31::dil;
-use yigin31::disk_imaji::{imaj_olustur_bayrakli, DiskImaji};
+use yigin31::cekyfs_imaji::{imaj_uret, Dugum};
+use yigin31::cevre::cekyfs;
 use yigin31::ikili::Ikili;
 use yigin31::komut::sokum;
 use yigin31::tui::{self, VARSAYILAN_HIZ_MS};
@@ -62,14 +64,16 @@ Komutlar:
                  penceresini, MMIO durumunu ve konsol ciktisini gosterir.
                  --hiz, devam (c) kipinde adimlar arasi gecikmedir (ms);
                  0 verilirse azami hizda calisir. Varsayilan 50 ms.
-  disk-olustur   Verilen programlari sektor 0'daki kok dizine kaydederek tek
-                 bir imaj dosyasi uretir. Imaj yalnizca kod tasir;
-                 --veriyi-atla verilirse veri bolumu olan programlar
-                 reddedilmek yerine yalnizca koduyla yazilir (kabugun altinda
-                 calisan .flow programlari veri bolumunu kabuktan devralir).
-                 --boot <prog> verilen programi kayit 0'a koyar ve
-                 OTOMATIK_BOOT bayragini isler; imaj boylece onyuklenebilir
-                 olur. --ekle <prog>, konumsal argumanla ayni anlamdadir.
+  disk-olustur   Verilen programlardan bir CekyFS imaji uretir: dinamik
+                 C-FAT, parcalanabilir dosyalar ve ic ice dizinler.
+                 --boot <prog> programi kok dizine koyar, ARDISIK yerlestirir
+                 ve sektor 0'daki eski onyukleme kaydini doldurur; maske ROM
+                 yalnizca o kayda bakar. --ekle <prog> ya da konumsal arguman
+                 sirasindaki programi ekler. --dizin <ad> sonraki --ekle'leri
+                 o alt dizine koyar (--dizin / ile koke doner).
+                 --sektor <n> disk kapasitesi (varsayilan 512).
+                 --delik <n> parcalanma benzetimi: ayirici her n. sektoru
+                 atlar, dosyalar zorunlu olarak parcalanir.
   baslat         Ozerk acilis: yalnizca imaji disk denetleyicisine baglar ve
                  islemciyi maske ROM'undan (0x4000FFC0) serbest birakir.
                  Ana bilgisayar bellege hicbir program yuklemez; ROM kok
@@ -77,6 +81,11 @@ Komutlar:
 
 kos ve sok, hem derlenmis .bin dosyalarini hem de kaynak metni kabul eder;
 dosya CEKY imzasiyla basliyorsa ikili, aksi halde kaynak olarak islenir.
+
+--ag bayragi sanal ag kartina gercek bir soket surucusu takar (yalnizca
+std::net; HTTP/1.0 ve TLS'siz gemini://). Verilmezse WNIC ya mock modunda
+kalir ya da 503 (tasiyici takili degil) doner: makine kendiliginden disari
+baglanti acmaz.
 
 kos ve baslat calisirken programin konsol cikisi stdout'a, emulatorun durum
 satirlari stderr'e gider; boylece program ciktisi boru hattinda temiz kalir. Program
@@ -335,6 +344,7 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut disk_yolu: Option<PathBuf> = None;
     let mut azami_adim = VARSAYILAN_ADIM;
     let mut grafik = false;
+    let mut ag = false;
     let mut i = 0;
     while i < argumanlar.len() {
         match argumanlar[i].as_str() {
@@ -349,6 +359,10 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
             }
             "--grafik" => {
                 grafik = true;
+                i += 1;
+            }
+            "--ag" => {
+                ag = true;
                 i += 1;
             }
             "--disk" => {
@@ -380,6 +394,7 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         );
         cpu.disk_tak(Some(disk));
     }
+    agi_tak(&mut cpu, ag);
     cpu.ikiliyi_yukle(&ikili)
         .map_err(|t| format!("program yuklenemedi: {t}"))?;
 
@@ -403,6 +418,23 @@ fn kos_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         Some(kod) => ExitCode::from((kod & 0xFF) as u8),
         None => ExitCode::SUCCESS,
     })
+}
+
+/// `--ag` verildiyse gerçek soket sürücüsünü takar.
+///
+/// Ağ erişimi varsayılan olarak kapalıdır: bayrak verilmedikçe sanal ağ kartı
+/// ya mock modunda kalır ya da `503` (taşıyıcı takılı değil) döner, yani
+/// makine kendiliğinden dışarı bağlantı açmaz.
+fn agi_tak(cpu: &mut Cpu, ag: bool) {
+    if !ag {
+        return;
+    }
+    let tasiyici = StandartAgTasiyici::yeni();
+    eprintln!(
+        "ag acik: HTTP/1.0, zaman asimi {} ms (TLS yok)",
+        tasiyici.zaman_asimi.as_millis()
+    );
+    cpu.ag_tasiyici_tak(Some(Box::new(tasiyici)));
 }
 
 /// Programı, `--grafik` verildiyse pencereyle birlikte çalıştırır.
@@ -504,7 +536,11 @@ fn izle_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
 fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut cikti_yolu: Option<PathBuf> = None;
     let mut onyukleme: Option<PathBuf> = None;
-    let mut girdiler: Vec<PathBuf> = Vec::new();
+    // (dizin yolu, program yolu) -- dizin bos ise kok.
+    let mut girdiler: Vec<(String, PathBuf)> = Vec::new();
+    let mut simdiki_dizin = String::new();
+    let mut sektor_sayisi = 512usize;
+    let mut delik = 0u32;
     let mut veriyi_atla = false;
     let mut i = 0;
     while i < argumanlar.len() {
@@ -530,7 +566,30 @@ fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
                 let deger = argumanlar
                     .get(i + 1)
                     .ok_or("--ekle secenegi bir program ister")?;
-                girdiler.push(PathBuf::from(deger));
+                girdiler.push((simdiki_dizin.clone(), PathBuf::from(deger)));
+                i += 2;
+            }
+            "--dizin" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--dizin secenegi bir ad ister")?;
+                simdiki_dizin = if deger == "/" { String::new() } else { deger.clone() };
+                i += 2;
+            }
+            "--sektor" => {
+                let deger = argumanlar
+                    .get(i + 1)
+                    .ok_or("--sektor bir sayi ister")?;
+                sektor_sayisi = deger
+                    .parse()
+                    .map_err(|_| format!("--sektor icin gecersiz sayi: '{deger}'"))?;
+                i += 2;
+            }
+            "--delik" => {
+                let deger = argumanlar.get(i + 1).ok_or("--delik bir sayi ister")?;
+                delik = deger
+                    .parse()
+                    .map_err(|_| format!("--delik icin gecersiz sayi: '{deger}'"))?;
                 i += 2;
             }
             "--veriyi-atla" => {
@@ -538,7 +597,7 @@ fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
                 i += 1;
             }
             baska => {
-                girdiler.push(PathBuf::from(baska));
+                girdiler.push((simdiki_dizin.clone(), PathBuf::from(baska)));
                 i += 1;
             }
         }
@@ -548,56 +607,81 @@ fn disk_olustur_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
         return Err("disk-olustur en az bir program ister".to_string());
     }
 
-    // Onyukleme programi daima kayit 0'dir: maske ROM'u kok dizinin ilk
-    // kaydina bakar.
-    let mut programlar = Vec::with_capacity(girdiler.len() + 1);
-    let mut bayraklar = Vec::with_capacity(girdiler.len() + 1);
+    // Agaci kur: --dizin ile verilen alt klasorler kokun altinda olusur.
+    let mut kok = Dugum::dizin();
     if let Some(yol) = &onyukleme {
-        programlar.push((program_adi(yol)?, ikili_yukle(yol)?));
-        bayraklar.push(BAYRAK_OTOMATIK_BOOT);
+        kok = kok.ekle(&program_adi(yol)?, Dugum::onyukleme(ikili_yukle(yol)?));
     }
-    for girdi in &girdiler {
-        let ikili = ikili_yukle(girdi)?;
-        programlar.push((program_adi(girdi)?, ikili));
-        bayraklar.push(0);
-    }
-
-    if veriyi_atla {
-        // Onyukleme kaydinin verisi her halukarda tasinir, uyari ona islemez.
-        for ((ad, ikili), bayrak) in programlar.iter().zip(&bayraklar) {
-            if !ikili.veri.is_empty() && bayrak & BAYRAK_OTOMATIK_BOOT == 0 {
-                eprintln!(
-                    "uyari: '{ad}' {} sozcukluk veri bolumu imaja alinmadi",
-                    ikili.veri.len()
-                );
-            }
+    let mut alt: std::collections::BTreeMap<String, Dugum> =
+        std::collections::BTreeMap::new();
+    for (dizin, yol) in &girdiler {
+        let ad = program_adi(yol)?;
+        let ikili = ikili_yukle(yol)?;
+        if !ikili.veri.is_empty() && !veriyi_atla {
+            eprintln!(
+                "uyari: '{ad}' {} sozcukluk veri bolumu imaja alinmadi \
+                 (kabuk altinda calisan program veriyi cagirandan devralir)",
+                ikili.veri.len()
+            );
+        }
+        if dizin.is_empty() {
+            kok = kok.ekle(&ad, Dugum::program(ikili));
+        } else {
+            let d = alt.remove(dizin).unwrap_or_else(Dugum::dizin);
+            alt.insert(dizin.clone(), d.ekle(&ad, Dugum::program(ikili)));
         }
     }
-    let imaj: DiskImaji = imaj_olustur_bayrakli(&programlar, veriyi_atla, &bayraklar)
-        .map_err(|h| h.to_string())?;
+    for (ad, d) in alt {
+        kok = kok.ekle(&ad, d);
+    }
+
+    let imaj = imaj_uret(&kok, sektor_sayisi, delik).map_err(|h| h.to_string())?;
     let baytlar = imaj.bayta_cevir();
     std::fs::write(&cikti_yolu, &baytlar)
         .map_err(|e| format!("{} yazilamadi: {e}", cikti_yolu.display()))?;
 
     println!(
-        "imaj olusturuldu: {} ({} sektor, {} bayt)",
+        "CekyFS imaji: {} ({} sektor, {} bayt)",
         cikti_yolu.display(),
         imaj.sektor_sayisi(),
         baytlar.len()
     );
-    println!("  ad               sektor  adet  giris  yukleme   bayrak");
-    for girdi in &imaj.girdiler {
-        let bayrak = if girdi.bayraklar & BAYRAK_OTOMATIK_BOOT != 0 {
-            "BOOT"
-        } else {
-            "-"
-        };
-        println!(
-            "  {:<16} {:>6}  {:>4}  {:>5}  0x{:<6X}  {bayrak}",
-            girdi.ad, girdi.baslangic, girdi.sektor_sayisi, girdi.giris_ofseti, girdi.yukleme_ofseti
-        );
+    if let Some((ad, lba, adet)) = &imaj.onyukleme {
+        println!("  onyukleme : {ad} @ sektor {lba} ({adet} sektor, ardisik)");
     }
+    println!("  kok dizin : sektor {}", imaj.kok_sektor);
+    let g = crate::cekyfs::Imaj::yeni(&imaj.sozcukler);
+    dizini_yaz(&g, imaj.kok_sektor, "  /");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Bir dizini (ve altındaki her şeyi) özyinelemeli listeler.
+fn dizini_yaz(g: &crate::cekyfs::Imaj, sektor: u32, on_ek: &str) {
+    let zincir = match g.zincir(sektor) {
+        Some(z) => z,
+        None => return,
+    };
+    let Some(kayitlar) = g.dizin(sektor, (zincir.len() * 64) as u32) else {
+        return;
+    };
+    for k in kayitlar {
+        if k.dizin_mi() {
+            println!("{on_ek}{}/", k.ad);
+            dizini_yaz(g, k.ilk_sektor, &format!("{on_ek}{}/", k.ad));
+        } else {
+            let parca = g.zincir(k.ilk_sektor).map_or(0, |z| z.len());
+            let ardisik = g
+                .zincir(k.ilk_sektor)
+                .is_some_and(|z| z.windows(2).all(|p| p[1] == p[0] + 1));
+            println!(
+                "{on_ek}{:<16} {:>6} sozcuk  {} sektor{}",
+                k.ad,
+                k.boyut,
+                parca,
+                if ardisik { "" } else { "  (parcali)" }
+            );
+        }
+    }
 }
 
 /// `baslat`: makineyi yalnızca disk takıp maske ROM'undan serbest bırakır.
@@ -608,6 +692,7 @@ fn baslat_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut imaj_yolu: Option<PathBuf> = None;
     let mut azami_adim = VARSAYILAN_ADIM;
     let mut grafik = false;
+    let mut ag = false;
     let mut i = 0;
     while i < argumanlar.len() {
         match argumanlar[i].as_str() {
@@ -622,6 +707,10 @@ fn baslat_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
             }
             "--grafik" => {
                 grafik = true;
+                i += 1;
+            }
+            "--ag" => {
+                ag = true;
                 i += 1;
             }
             baska if imaj_yolu.is_none() => {
@@ -644,6 +733,7 @@ fn baslat_komutu(argumanlar: &[String]) -> Result<ExitCode, String> {
     let mut cpu = Cpu::yeni();
     cpu.io_ayarla(Box::new(TerminalIo::yeni()));
     cpu.disk_tak(Some(disk));
+    agi_tak(&mut cpu, ag);
     cpu.onyukle();
     eprintln!("RESET: SK = 0x{:08X} (maske ROM)", ROM_TABANI);
 

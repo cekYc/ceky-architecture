@@ -1,0 +1,300 @@
+# CEKY-31 — Teknik Rapor v2.0
+
+**31 bitlik pencereli yığın işlemcisinden özerk, pencereli, ağ bağlantılı bir
+işletim sistemine.**
+
+Bu belge projenin bugünkü hâlini ve oraya nasıl gelindiğini özetler. Ayrıntılı
+gerekçeler — 157 karar kaydının tam metni — [README.md](README.md) içindedir;
+bu rapor onları gruplayıp aralarındaki bağı kurar. v1.0 raporu
+([RAPOR.md](RAPOR.md)) ilk 90 kararın anlık görüntüsüdür ve tarihsel kayıt
+olarak duruyor.
+
+---
+
+## 1. Bugün elimizde ne var?
+
+| Ölçüt | Değer |
+| --- | ---: |
+| Karar kaydı (ADR) | 157 |
+| Rust kaynağı | 19 644 satır (32 dosya) |
+| `.flow` kaynağı | 2 804 satır |
+| `.ceky` montaj örnekleri | 508 satır |
+| Test | 453 birim/entegrasyon + 1 doküman testi |
+| Bağımlılıksız çekirdek | `--no-default-features`: 433 test, sıfır bağımlılık |
+| Komut kümesi | 32 opcode |
+| MMIO yazmacı | 42 |
+| Masaüstü çekirdeği | 10 273 sözcük |
+| Maske ROM (IPL) | 76 sözcük |
+
+Makine `ceky baslat sistem.img` ile **ana bilgisayarın belleğe hiçbir
+müdahalesi olmadan** açılıyor: maske ROM diski okuyor, işletim sistemini DMA
+ile getiriyor, denetimi devrediyor. Açılan masaüstünde sürüklenebilir
+pencereler, bir mini terminal (`yard`, `sil`, `bilg`, `topl`, `renk`,
+`kos <AD>`, `get <URL>`), diskten altprogram yükleyen bir yükleyici, bellekte
+derleyip çalıştıran bir canlı kod düzenleyicisi ve sözcük tabanlı bir ağ kartı
+var.
+
+Bağımlılıklar isteğe bağlıdır ve hiçbiri çekirdekte değildir:
+`ratatui`/`crossterm` yalnızca `ceky izle` hata ayıklayıcısı, `minifb` yalnızca
+VPU penceresi içindir. Ağ sürücüsü bile saf `std::net`'tir.
+
+---
+
+## 2. Mimarinin merkezindeki gerilim
+
+Her şey iki karardan türedi:
+
+1. **Sözcük 31 bittir.** Bit 30 kod bölgesini işaretler, kalan 30 bit ofsettir.
+   Bu, sözcüğe 4 adet **7 bitlik** glif sığdırma zorunluluğunu doğurdu: 8 bitlik
+   paketleme 31 bite sığmazdı (4 × 8 = 32), 7 bitlik ise 28 bit tutar. Metin,
+   dosya adları, URL'ler, terminal satırları
+   ve derleyici sabitleri hep **4 glif/sözcük** paketli.
+
+2. **Yığın penceresi 8 yuvadır.** `Yk` alanı 3 bittir, dolayısıyla `Y8`
+   adreslenemez. Pencere dolduğunda donanım RAM'e döker (spill) ve geri çeker
+   (fill).
+
+İkincisi projenin *tekrar eden* gerilimi oldu: **pencere küresel bir
+kaynaktır.** Çağrılan bir akışın çerçevesi, çağıranın canlı yuvalarının
+üstüne biner. Bu yüzden "şu fonksiyon 5 yuva kullanıyor, 8'e sığar" cümlesi
+tek başına hiçbir şey söylemez — önemli olan çağrı zinciri boyunca **birikmiş**
+derinliktir.
+
+Bu tek gerçek, birbirinden bağımsız görünen şu kararların hepsini üretti:
+
+- Bütçe denetiminin fonksiyon başına değil **çağrı grafiği üzerinden**
+  yapılması (karar 78). Fonksiyon başına denetim `collatz_opt` için
+  "8/8, dökülme yok" diyordu; program koşarken **89 063** kez döküyordu.
+- Otomatik çerçeve tahliyesi: pencereye sığmayan akışın **bütün** değişkenleri
+  `@data`'ya taşınır, karma yerleşim denendi ve yetmedi (karar 86).
+- `kos` komutunun klavye işleyicisinden **ana döngüye** ertelenmesi
+  (karar 120). Klavye zinciri dört kademe derindi; trambolin anında ölçülen
+  derinlik **8**'di, konuğa yuva kalmıyordu ve `collatz_opt` **7 138** sözcük
+  döküyordu. Ana döngüden çağrıldığında derinlik **3**, dökülme **0**.
+- Maske ROM'un pencereyi **boşaltarak** devretmesi (karar 135).
+- Canlı kod üretecinin sonucu `Y0`'da değil bir bellek hücresinde döndürmesi
+  (karar 137): trambolinin sözleşmesi "pencereyi bulduğun gibi bırak"tır.
+
+---
+
+## 3. Yolculuk: yedi katman
+
+### 3.1 Donanım çekirdeği
+
+31-bit sözcük, 8 yuvalı dairesel pencere, ayrı dönüş yığını, 32 opcode.
+`CAGIR` dönüş adresini pencereye değil **ayrı bir yığına** iter — bu ayrım
+sonradan her şeyi kolaylaştırdı: pencere yalnızca canlı değişkenleri taşıyor.
+
+Kesmeler vektör **indeksleriyle** çalışır (`VEKTOR_IRQ0 = 16`, IRQ *n* →
+vektör 16 + *n*), bağlam serileştirme `BAGLAM_KAYDET`/`BAGLAM_YUKLE`
+yazmaçlarıyla donanımdadır. `mini_os.ceky` bunun üstünde zaman dilimli iki
+görevli bir çekirdek koşturuyor.
+
+### 3.2 `.flow` dili ve kod üreteci
+
+`flow` / `entry` / `guard…else` / `loop` / `alloc … in @data` / `~>` / `<~`.
+Tip kafesi `glyph`(7) < `half`(15) < `imm`(22) < `cell`(31); `pack` ve `fixed`
+kafesin dışında.
+
+İki öncelik kararı gerçek hatalara mal oldu ve ikisi de belgelendi:
+
+- **`&`, `==`'den gevşektir.** `(desen >> i) & 1 == 0` ifadesi
+  `x & (1 == 0)` = 0 diye ayrıştı; bütün glifler dolu blok olarak çizildi.
+  "Beyaz piksel var mı" sorusu bunu yakalayamazdı — kareyi ASCII'ye dökmek
+  yakaladı. Testler artık glif **içindeki boş** pikselleri de sınıyor.
+- **`as` dilin en gevşek işlecidir.** `ad != ("yard" as pack) as cell`
+  ifadesi `(ad != pack) as cell` diye ayrıştı.
+
+Kod üreteci soyut çerçeve (`Vec<Yuva>`) kullanır, yazmaç ayırma yapmaz;
+peephole eniyilemesi sabit noktaya kadar (en çok 10 geçiş) koşar ve koşulları
+`KARS` sonucuna doğrudan dallanarak birleştirir (`0/1`'e dönüştürme yok).
+
+### 3.3 Pencere bütçesi: dökülmeyle savaş
+
+Bu, projenin en çok ölçüm yapılan alanı.
+
+`ornekler/bench.flow` iki uç iş yükünü koşturuyor:
+
+| İş yükü | Komut | Dökülme | Spill/Op |
+| --- | ---: | ---: | ---: |
+| Özyinelemeli `fib(18)` | 133 775 | 37 485 | %28,0 |
+| `collatz(1..500)` | 1 008 188 | **0** | %0,0 |
+
+Fark algoritmik değil **yerleşimsel**: birincisinde her katman çağıranın
+yerellerini aşağı itiyor, ikincisinde tüm durum beş yuvada kalıyor.
+
+`--taban-pencere N` bayrağı "tabanda N yuva çağıranın" demektir: derleyici
+çağrı zinciri boyunca `8 − N` yuvayı aşan her akışı **derleme zamanında**
+reddeder. Sıfır dökülme böylece bir çalışma zamanı gözlemi değil, derleyici
+sözü hâline geldi.
+
+En büyük kanıt standart kütüphanenin kendisi: `--taban-pencere 4` ile
+derlendiğinde `print_int`, `read_line`, `print_str` gibi yordamların tamamı
+`@data` çerçevesine tahliye ediliyor ve zincir tam **4 + 4 = 8/8**'de kapanıyor
+— kabuğun altında koşarken `SAYAC_DOKULME` sıfır. Aynı programın bütçesiz
+derlenmiş hâlinin döktüğünü ayrı bir test kilitliyor.
+
+### 3.4 Depolama, W^X ve dinamik yükleme
+
+`SK` yalnızca kod bölgesinde gezebilir, ama diskten gelen program oraya
+yazılmak zorundadır. Çözüm `KOD_YAZMA_IZNI` (`0xFE15`): çekirdek izni açar,
+DMA aktarımını yapar, izni kapatır. İzin kapalıyken hem `YAZ` hem DMA
+`FaultKind::WriteToCode` üretir.
+
+Dolaylı çağrı için komut kümesinde bir şey yoktu (`CAGIR` hedefi 22 bitlik
+gömülü sabittir). Derleyiciye `kod_cagir` gömülü akışı eklendi: kodun sonundaki
+`__kod_cagir_trambolin`'deki `CAGIR 0` komutunun hedef alanı çalışma zamanında
+yamalanıyor (izin yine açılıp hemen kapanıyor).
+
+### 3.5 Grafik ve pencereli masaüstü
+
+VPU 31-bit pikselle çalışır: 10-10-10 renk + bit 30 katman biti. 320×240 çift
+tampon, V-Blank IRQ2, donanımsal hücre doldurucu (blitter).
+
+Masaüstü ölçümle biçimlendi:
+
+| İşlem | Maliyet |
+| --- | ---: |
+| Tüm ekranı temizle (blitter) | 26 komut |
+| Bir satır dolgusu (blitter) | ~110 komut |
+| Aynı satır yazılımla | ~3 120 komut |
+| Tek piksel (kırpmalı) | 61 komut |
+
+Bir ekran satırı `@data`'da bitişik olduğu için satır dolgusu donanıma verildi;
+sütun bitişik olmadığından dikey çizgiler yazılımsal kaldı. Kare maliyeti o aşamada
+160 000 komuttan ~80 000'e indi; terminal, konsol geçmişi ve dört satırlık
+düzenleyici eklendikten sonra bugün ~160 000 komuttur (300 karelik özerk
+koşu 48 020 030 komut).
+
+Pencere durumu tek bir `@data` bloğundadır (`ws[302]`); odak değişimi
+dört sözcüklük Z tablosunu kaydırır, pencere verisi hiç taşınmaz.
+
+### 3.6 Özerk açılış
+
+`RESET` anında `SK` doğrudan maske ROM'a konur. ROM diski okur, kök dizindeki
+önyükleme bayrağını doğrular, W^X kapısını açar, işletim sistemini DMA ile
+`0x4000_0000`'a döker, kapıyı kilitler ve `ATLA 0` ile devreder.
+
+Şartname ROM'u `0x7FFF_0000`'a koyuyordu; bu komut kümesiyle mümkün değildi:
+dallanmalar hedefi 22 bitlik mutlak kod ofseti olarak taşır, oradaki bir yordam
+ne döngü kurabilir ne koşul sınayabilirdi. ROM kod bölgesinin son 128
+sözcüğüne yerleşti — ve asıl güvenlik gerekçesi güçlendi: **ROM aralığı
+donanımda yazılamaz**, `KOD_YAZMA_IZNI` açıkken bile, DMA ile bile.
+
+Ölçüm bir eksiği ortaya çıkardı: yalnızca kodu yüklemek yetmiyordu. Kod
+bölgesi dolu olsa da `__arena_ptr` ve `__cerceve_ptr` sıfır kalıyor, masaüstü
+ilk `alloc`'ta çalışma alanını adres 0'a açıyor ve makine 200 milyon komut
+boyunca hiç sonlanmıyordu. Dizin kaydı 8 sözcükten 16'ya çıkarıldı ve ROM
+ikinci bir DMA döngüsüyle **veri görüntüsünü** de getiriyor.
+
+En güçlü kanıt: özerk açılan makinenin çerçeve tamponu, aynı ikiliyi ana
+bilgisayar yükleyerek koşturan makineninkiyle **sözcük sözcük aynı**.
+
+### 3.7 Canlı kod ve ağ
+
+**Mini IDE.** Pencere 0 dört satırlık bir düzenleyicidir; yazılan mikro-Flow
+kaynağı bellekte 31-bit makine koduna derlenir, `@code[0x4000_5000]`'e enjekte
+edilir ve trambolinden çalıştırılır. Üretilen sözcükler testte `montaj::i/m/r`
+kodlayıcılarının ürettikleriyle birebir karşılaştırılıyor: iki bağımsız
+uygulama birbirini doğruluyor.
+
+İfade zirvesi en fazla 3 yuva, taban 3 yuva → **6 ≤ 8**: canlı kod donanımsal
+dökülme üretmiyor.
+
+**Ağ kartı (WNIC).** Çekirdek TCP el sıkışması, paket kaybı ya da TLS ile
+ilgilenmez; gördüğü tek şey sözcük düzeyinde bir arayüzdür. URL `@data`'da 4
+glif/sözcük paketli durur, gövde yine paketli olarak DMA ile RAM'e dökülür —
+8 bitlik oktet akışı mimariye hiç girmez.
+
+Gövde donanım tarafından yazıldığı için **tek bir sözcüğü bile pencereden
+geçmez**: 5 sözcüklük ve 64 sözcüklük yanıt aynı dökülme sayacını üretiyor.
+
+Taşıma katmanı takılabilir. `StandartAgTasiyici` yalnızca `std::net` kullanır
+(HTTP/1.0 + `Connection: close`, kısa zaman aşımları) ve `--ag` bayrağının
+arkasındadır: bayrak verilmedikçe makine kendiliğinden dışarı bağlantı açmaz.
+
+```
+$ ceky kos ag_getir.bin --ag
+ag acik: HTTP/1.0, zaman asimi 1500 ms (TLS yok)
+KOD 200
+SOZCUK 4
+MERHABA CEKY-31
+```
+
+---
+
+## 4. Şartnamelerle çatışan yerler
+
+Proje boyunca tekrar eden bir örüntü: şartname bir şey söylüyor, ölçüm başka
+bir şey gösteriyor. Bunların hepsi uygulandı ve gerekçesiyle belgelendi.
+
+| Şartname | Ölçüm / mimari kısıt | Sonuç |
+| --- | --- | --- |
+| Bütçe fonksiyon başına | `collatz_opt` "8/8" derken 89 063 kez döküyordu | Çağrı grafiği üzerinden denetim |
+| Maske ROM `0x7FFF_0000`'da | Dallanma hedefi 22 bit; orada döngü kurulamaz | ROM kod bölgesinin tepesinde, yazılamaz |
+| ROM ≤ 24 sözcük | Yığın makinesinde her MMIO yazması 3 komut, iki DMA döngüsü var | 76 sözcük, sınır teste sabitlendi |
+| İmaj yalnızca kod taşır | Veri gelmeyince makine hiç sonlanmıyordu | Kayıt 16 sözcük, veri de DMA ile geliyor |
+| `kos` klavye işleyicisinden | Trambolin anında derinlik 8, dökülme 7 138 | Ana döngüye ertelendi; derinlik 3, dökülme 0 |
+| Sonuç `Y0`'da döner | Trambolin sözleşmesini bozar, çerçeve modeli kayar | Sonuç bellek hücresinde |
+| Verilen paketli sabitler | Hiçbir paketleme düzeniyle uyuşmuyordu | `("yard" as pack) as cell` — derleyici hesaplıyor |
+| Verilen opcode tablosu | Bu mimarininki değil (`YUKLE 0x30`, alan bit 25'te) | Gerçek kodlama; test `montaj::*` ile karşılaştırıyor |
+| `loop … => yield ()` ile bekle | `.flow`'da `yield ()` **döner**, beklemez; aygıt zaten atomik | Bekleme döngüsü yazılmadı |
+| Canlı HTTP/Gemini | Çekirdek bağımlılıksız olmalı; testler dışarı çıkmamalı | Takılabilir taşıyıcı + `--ag`; Gemini TLS'siz |
+
+---
+
+## 5. Doğrulama stratejisi
+
+**453 test**, üç yapılandırmada da yeşil (`default`, `--release`,
+`--no-default-features`), clippy sıfır uyarı.
+
+Üç şey öğrenildi:
+
+1. **Piksel testi tek başına yetmez.** "Beyaz piksel var mı" sorusu, dolu blok
+   basan bir hatayı da geçirir. Kareyi ASCII'ye dökmek iki gerçek hatayı
+   yakaladı (`&` önceliği, ters `guard` koşulu); testler artık glif içindeki
+   **boş** pikselleri de sınıyor.
+
+2. **Ölçüm iddiadan önce gelir.** Derleyicinin "dökülme yok" raporu ile
+   donanım sayacının söylediği şey iki kez ayrıştı; ikisinde de sayaç haklıydı.
+   Taban pencere invaryantı artık doğrudan donanım penceresinin derinliğinden
+   okunuyor (`masa_kos_taban_penceresi_dort_yuvayi_asmaz`).
+
+3. **Test, tasarım hatasını da bulur.** Ağ komutunun URL'si girdi satırından
+   doğrudan veriliyordu; satır tam 20 glifken sonlandırıcı kalmıyor ve donanım
+   bir sonraki sözcüğü — yanıp sönen imlecin sayacını — adrese katıyordu.
+   Test bunu `"HTTP://ceky.org/\u{2}"` diye yakaladı; URL artık kendi
+   tamponuna kopyalanıp açıkça sonlandırılıyor.
+
+Testler dış dünyaya bağımlı değildir: ağ testleri `127.0.0.1:0` üzerinde
+geçici bir dinleyici kaldırır, disk testleri imajı bellekte üretir, VPU
+testleri pencere açmaz.
+
+---
+
+## 6. Bilinen sınırlar
+
+- **TLS yok.** `https://` desteklenmiyor; `gemini://` yalnızca düz TCP
+  konuşuyor (yerel sahte kapsül için). DNS çözümlemesi zaman aşımsızdır —
+  `std` bunun için arayüz vermiyor.
+- **Terminal adresi 16 glifle sınırlı.** Girdi satırı 20 glif, `"get "`
+  dördünü yiyor.
+- **Kök dizin 4 program alıyor.** Kayıt 16 sözcüğe çıkınca sektör 0'a dört
+  kayıt sığıyor.
+- **Mikro-Flow bir alt kümedir:** `cell`/`yield`, dört işlem, tek harfli
+  değişkenler, parantez yok. İlk `yield` programı bitirir.
+- **Özyineleme `--taban-pencere` altında reddedilir:** sıfır dökülme sözü
+  statik olarak verilemez.
+- **`grafik` özelliği olmadan pencere açılmaz**, ama VPU'nun tüm mantığı
+  çekirdektedir ve testleri özellikten bağımsız koşar.
+
+---
+
+## 7. Kapanış
+
+Projenin karakteri tek bir cümlede toplanabilir: **donanımın söylediği,
+şartnamenin söylediğinden önce gelir.** 157 kararın en az on beşi, bir
+belgenin iddia ettiği şeyin ölçüldüğünde tutmadığını gösterip yerine ölçülebilir
+bir alternatif koyuyor. Sıfır dökülme sözü de, W^X garantisi de, özerk açılışın
+"ana bilgisayar hiç dokunmadı" iddiası da bu yüzden test edilebilir birer olgu
+— slogan değil.

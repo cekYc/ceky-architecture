@@ -1,3 +1,12 @@
+//! **ESKİ BİÇİM** — düz, ardışık disk imajı.
+//!
+//! Yerini [`crate::cekyfs_imaji`] aldı: `disk-olustur`, `masa.flow` ve
+//! `sh.flow` artık CekyFS kullanıyor (dinamik C-FAT, parçalanabilir dosyalar,
+//! iç içe dizinler). Bu modül yalnızca `ornekler/yukleyici_os.ceky` için
+//! duruyor — sektör 0'daki düz dizini montaj diliyle okuyan pedagojik
+//! yükleyici. CekyFS'in hibrit sektör 0'ı o kaydı zaten koruduğu için ikisi
+//! aynı diskte yan yana yaşayabilir.
+//!
 //! Derlenmiş programlardan önyüklenebilir disk imajı üretir.
 //!
 //! İmaj ham sektör dizisidir: sektör 0 kök dizin tablosu, ardından programların

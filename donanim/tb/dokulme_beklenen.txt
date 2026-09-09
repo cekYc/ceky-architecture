@@ -1,0 +1,7 @@
+durum   : Durdu(3247)
+komut   : 3247
+dokulme : 814
+dolma   : 814
+uart    : 3 bayt
+---
+55

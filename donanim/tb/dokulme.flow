@@ -1,0 +1,37 @@
+-- dokulme.flow -- RTL'in dokulme/dolma yolunu zorlayan kucuk is yuku.
+--
+-- Ozyinelemeli fib her katmanda cagiranin yerellerini pencerede asagi iter;
+-- 8 yuva surekli asilir ve donanim RAM'e doker. Kucuk tutuldu (fib(10)) ki
+-- simulasyon makul surede bitsin -- bench.flow'un fib(18)'i ayni yolu 133 bin
+-- komutla yuruyor, RTL simulasyonunda saatler alirdi.
+
+flow fib(cell n) -> (cell f) =>
+    guard n >= 2 else =>
+        yield (n)
+    [: end :]
+    fib(n - 1) ~> (cell a)
+    fib(n - 2) ~> (cell b)
+    yield (a + b)
+[: end :]
+
+-- Sayiyi onluk basar (stdlib'siz, tek basina calissin diye).
+flow bas_sayi(cell x) =>
+    guard x != 0 else =>
+        @io[0xFE00] <~ 48
+        yield ()
+    [: end :]
+    guard x >= 10 else =>
+        @io[0xFE00] <~ (x + 48)
+        yield ()
+    [: end :]
+    bas_sayi(x / 10)
+    @io[0xFE00] <~ ((x % 10) + 48)
+[: end :]
+
+entry main =>
+    @io[0xFE0A] <~ 0
+    @io[0xFE0B] <~ 0
+    fib(10) ~> (cell sonuc)
+    bas_sayi(sonuc)
+    @io[0xFE00] <~ 10
+[: end :]

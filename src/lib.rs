@@ -39,6 +39,7 @@ pub mod cevre;
 pub mod cpu;
 pub mod derleyici;
 pub mod dil;
+pub mod cekyfs_imaji;
 pub mod disk_imaji;
 pub mod ikili;
 #[cfg(test)]
@@ -50,6 +51,8 @@ pub mod ornek_program;
 pub mod grafik;
 #[cfg(test)]
 mod grafik_testleri;
+#[cfg(test)]
+mod donanim_vektor;
 #[cfg(test)]
 mod onyukleme_testleri;
 #[cfg(feature = "tui")]

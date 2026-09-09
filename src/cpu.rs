@@ -10,10 +10,15 @@ use crate::cevre::{
     MMIO_BLIT_HEDEF, MMIO_BLIT_RENK, MMIO_BLIT_UZUNLUK, MMIO_KONSOL_YAZ, MMIO_SAYAC_DOKULME,
     MMIO_SAYAC_DOLMA, MMIO_SAYAC_KOMUT, MMIO_TABANI, MMIO_TAVANI, MMIO_VPU_DURUM,
     MMIO_VPU_FB_TABAN, MMIO_VPU_FPS_LIMIT, MMIO_VPU_GENISLIK, MMIO_VPU_KARE_SAYAC,
-    MMIO_ONYUKLEME_HATASI, MMIO_VPU_KONTROL, MMIO_VPU_YUKSEKLIK, MMIO_ZAMANLAYICI,
+    IRQ_AG, MMIO_ONYUKLEME_HATASI, MMIO_VPU_KONTROL, MMIO_VPU_YUKSEKLIK, MMIO_WNIC_DURUM,
+    MMIO_WNIC_KOMUT, MMIO_WNIC_KONTROL, MMIO_WNIC_RAM_HEDEF, MMIO_WNIC_URL_PTR,
+    MMIO_WNIC_UZUNLUK, MMIO_ZAMANLAYICI, WNIC_AZAMI_URL,
     MMIO_ZAMANLAYICI_ESIK, ONYUKLEME_DISK_YOK, SEKTOR_BOYU,
 };
 use crate::cevre::onyukleyici;
+use crate::cevre::wnic::{
+    AgTasiyici, Sonuc, Wnic, WNIC_KOMUT_GET, WNIC_KOMUT_IPTAL, WNIC_KOMUT_TEMIZLE,
+};
 use crate::cevre::vpu::{Vpu, EKRAN_GENISLIK, EKRAN_YUKSEKLIK};
 use crate::cevre::{
     Fare, Klavye, GIRDI_FARE_DEGISTI, GIRDI_KLAVYE_HAZIR, IRQ_VSYNC, MMIO_FARE_DURUM,
@@ -327,6 +332,7 @@ pub struct Cpu {
     disk_durum: u32,
     /// Açıkken kod bölgesine yazmaya (ve DMA aktarımına) izin verilir.
     kod_yazma_izni: bool,
+    wnic: Wnic,
     /// Zamanlayıcı periyodu (komut); 0 iken zamanlayıcı kapalıdır.
     zamanlayici_esigi: u32,
     /// Zamanlayıcının kalan geri sayımı.
@@ -413,6 +419,7 @@ impl Cpu {
             disk_ram_hedef: 0,
             disk_durum: DISK_BOSTA,
             kod_yazma_izni: false,
+            wnic: Wnic::yeni(),
             zamanlayici_esigi: 0,
             zamanlayici_sayaci: 0,
             kesme_etkin: false,
@@ -683,6 +690,27 @@ impl Cpu {
         self.kod_yazma_izni
     }
 
+    /// Ağ kartı (salt okunur).
+    pub fn wnic(&self) -> &Wnic {
+        &self.wnic
+    }
+
+    /// Ağ kartının mock tablosuna bir yanıt ekler.
+    ///
+    /// Testler canlı bağlantı olmadan koşar: `WNIC_KONTROL` bit 1 kurulduğunda
+    /// istekler bu tabloya düşer.
+    pub fn wnic_mock_ekle(&mut self, url: &str, govde: &str) {
+        self.wnic.mock_ekle(url, govde);
+    }
+
+    /// Ana bilgisayarın ağ taşıyıcısını takar.
+    ///
+    /// Donanımın kendi TCP/IP yığını yoktur; taşıyıcı takılı değilken istekler
+    /// `503` ile döner.
+    pub fn ag_tasiyici_tak(&mut self, tasiyici: Option<Box<dyn AgTasiyici>>) {
+        self.wnic.tasiyici = tasiyici;
+    }
+
     /// `DISK_KOMUT` yazmacına gelen komutu yürütür.
     ///
     /// Kod bölgesine izinsiz aktarım donanımsal koruma ihlalidir ve
@@ -701,7 +729,7 @@ impl Cpu {
                 let Ok(veri) = disk.sektor_oku(sektor) else {
                     return Ok(());
                 };
-                if !self.dma_yaz(hedef, &veri)? {
+                if self.dma_yaz(hedef, &veri)?.is_some() {
                     return Ok(());
                 }
             }
@@ -720,8 +748,67 @@ impl Cpu {
         Ok(())
     }
 
-    /// Sektör verisini RAM'e aktarır. `Ok(false)` yumuşak hata demektir.
-    fn dma_yaz(&mut self, hedef: u32, veri: &[u32]) -> Result<bool, CpuTrap> {
+    /// `WNIC_KOMUT` yazmasını işler.
+    ///
+    /// Aktarım komutun içinde biter (disk denetleyicisiyle aynı model), bu
+    /// yüzden `MESGUL` biti programa hiç görünmez.
+    ///
+    /// Hedef adres hatası burada **tuzaktır**, diskteki gibi yumuşak hata
+    /// değil: çıkarılabilir bir aygıtın okuma hatası beklenen bir olaydır,
+    /// DMA hedefinin bellek dışına düşmesi ise program hatasıdır.
+    fn wnic_komutu(&mut self, komut: u32) -> Result<(), CpuTrap> {
+        match komut {
+            WNIC_KOMUT_TEMIZLE => {
+                self.wnic.temizle();
+                return Ok(());
+            }
+            WNIC_KOMUT_IPTAL => {
+                // Aktarım atomik olduğu için iptal edilecek bir iş yoktur;
+                // komut yine de bayrakları temizler.
+                self.wnic.temizle();
+                return Ok(());
+            }
+            WNIC_KOMUT_GET => {}
+            _ => return Ok(()),
+        }
+
+        let ptr = self.wnic.url_ptr;
+        let url = Wnic::url_coz(|a| self.ram_oku(a).ok(), ptr, WNIC_AZAMI_URL);
+        let hedef = self.wnic.ram_hedef & KELIME_MASKESI;
+        let kapasite = self.wnic.azami_kapasite;
+
+        let sonuc = self.wnic.getir(&url);
+        match sonuc {
+            Sonuc::Hata { kod } => self.wnic.hata(kod),
+            Sonuc::Govde { kod, sozcukler } => {
+                if sozcukler.len() as u64 > kapasite as u64 {
+                    // Payload Too Large: aktarım hiç başlamaz.
+                    self.wnic.hata(413);
+                } else {
+                    match self.dma_yaz(hedef, &sozcukler)? {
+                        None => self.wnic.tamamlandi(kod, sozcukler.len() as u32),
+                        Some(kind) => {
+                            return Err(CpuTrap::MemoryFault {
+                                address: hedef,
+                                kind,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if self.wnic.kesme_ister() {
+            self.bekleyen_kesmeler |= IRQ_AG;
+        }
+        Ok(())
+    }
+
+    /// Veriyi RAM'e aktarır.
+    ///
+    /// `Ok(None)` başarı, `Ok(Some(tür))` yumuşak hata, `Err` donanımsal
+    /// koruma ihlalidir. Yumuşak hatanın **türü** de döner: disk onu yalnızca
+    /// `DISK_HATA` yapar, ağ kartı ise tuzağa çevirir (bkz. `wnic_komutu`).
+    fn dma_yaz(&mut self, hedef: u32, veri: &[u32]) -> Result<Option<FaultKind>, CpuTrap> {
         // Once tum aralik dogrulanir; kismi aktarim olmaz.
         let mut indeksler = Vec::with_capacity(veri.len());
         for i in 0..veri.len() {
@@ -739,17 +826,17 @@ impl Cpu {
                 });
             }
             if mmio_mu(adres) {
-                return Ok(false);
+                return Ok(Some(FaultKind::MmioWindow));
             }
             let Ok(indeks) = self.fiziksel(adres) else {
-                return Ok(false);
+                return Ok(Some(FaultKind::OutOfRange));
             };
             indeksler.push(indeks);
         }
         for (&indeks, &deger) in indeksler.iter().zip(veri) {
             self.bellek[indeks] = deger & KELIME_MASKESI;
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// Diske yazılacak sektörü RAM'den toplar; geçersizse `None`.
@@ -823,6 +910,11 @@ impl Cpu {
                 .map_or(0, |disk| disk.sektor_sayisi() as u32)
                 & KELIME_MASKESI,
             MMIO_KOD_YAZMA_IZNI => self.kod_yazma_izni as u32,
+            MMIO_WNIC_DURUM => self.wnic.durum,
+            MMIO_WNIC_URL_PTR => self.wnic.url_ptr,
+            MMIO_WNIC_RAM_HEDEF => self.wnic.ram_hedef,
+            MMIO_WNIC_UZUNLUK => self.wnic.aktarilan_uzunluk,
+            MMIO_WNIC_KONTROL => self.wnic.kontrol,
             // KONSOL_YAZ, CIKIS, DISK_KOMUT, BAGLAM_* ve ayrılmış adresler.
             _ => 0,
         }
@@ -846,6 +938,11 @@ impl Cpu {
             MMIO_DISK_RAM_HEDEF => self.disk_ram_hedef = deger,
             MMIO_DISK_KOMUT => return self.disk_komutu(deger),
             MMIO_KOD_YAZMA_IZNI => self.kod_yazma_izni = deger != 0,
+            MMIO_WNIC_KOMUT => return self.wnic_komutu(deger),
+            MMIO_WNIC_URL_PTR => self.wnic.url_ptr = deger,
+            MMIO_WNIC_RAM_HEDEF => self.wnic.ram_hedef = deger,
+            MMIO_WNIC_UZUNLUK => self.wnic.azami_kapasite = deger,
+            MMIO_WNIC_KONTROL => self.wnic.kontrol = deger,
             MMIO_ONYUKLEME_HATASI => {
                 return Err(match deger {
                     ONYUKLEME_DISK_YOK => CpuTrap::NoBootDevice,
@@ -1356,6 +1453,7 @@ impl Cpu {
         self.disk_ram_hedef = 0;
         self.disk_durum = DISK_BOSTA;
         self.kod_yazma_izni = false;
+        self.wnic.temizle();
     }
 
     /// Maske ROM'undan açılış: yürütme durumunu temizler ve `SK`'yi

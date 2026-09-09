@@ -9,13 +9,24 @@ yalnızca `ceky izle` hata ayıklayıcısı içindir ve varsayılan `tui` özell
 bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 çekirdeği derler.
 
-> **[RAPOR.md](RAPOR.md)** — v1.0 teknik raporu: mimari özeti, derleyici
-> eniyilemeleri, kıyaslama bulguları ve 90 karar kaydının gruplanmış dizini.
-> Bu dosya kararların tam gerekçe metinlerini tutar; rapor onları özetler.
+> **[TEKNIK_RAPOR.md](TEKNIK_RAPOR.md)** — v2.0 teknik raporu: 157 karar
+> kaydının yedi katmana gruplandığı özet, ölçüm tabloları ve şartnamelerle
+> çatışan yerlerin dizini. Bu dosya kararların tam gerekçe metinlerini tutar;
+> rapor onları gruplandırıp aralarındaki bağı kurar.
+> [RAPOR.md](RAPOR.md) ilk 90 kararın v1.0 anlık görüntüsüdür.
+>
+> **[DONANIM_PLANI.md](DONANIM_PLANI.md)** — FPGA (Tang Nano) portu için RTL
+> sözleşmesi: dört çekirdek modülün sinyal arayüzü, kesin adres haritası ve
+> öykünücünün ölçülmüş davranışıyla çelişen noktalar.
+>
+> **[donanim/](donanim/OKUBENI.md)** — Verilog uygulaması: döner pencere, ALU,
+> bölücü, çekirdek, bellek/MMIO, UART ve üst modül. Testbench'ler beklenen
+> değerleri kendi hesaplamaz; öykünücüden üretilen altın model vektörlerini
+> kullanır ve dört gerçek `.flow` programını bit-tam koşturur.
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 411 birim testi + 1 doküman testi
+cargo test                            # 467 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -38,6 +49,10 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `src/cevre/vpu.rs` | Sanal grafik donanımı: 31-bit piksel, çift tampon, hücre doldurucu |
 | `src/cevre/girdi.rs` | İşaretleme aygıtı ve klavye FIFO kuyruğu |
 | `src/cevre/onyukleyici.rs` | Donanımsal maske ROM (IPL): sıfırıncı aşama önyükleyici |
+| `src/cevre/wnic.rs` | Sanal ağ kartı: sözcük tabanlı URL/gövde, DMA, mock tablosu |
+| `src/cevre/ag_tasiyici.rs` | `std::net` ile HTTP/1.0 sürücüsü (bağımlılıksız) |
+| `src/cevre/cekyfs.rs` | CekyFS biçimi: süperblok, C-FAT, dizin kaydı |
+| `src/cekyfs_imaji.rs` | CekyFS imaj üreteci: dinamik tahsis, alt dizinler |
 | `src/grafik.rs` | `minifb` pencere sürücüsü (yalnızca `grafik` özelliğiyle) |
 | `src/disk_imaji.rs` | Derlenmiş programlardan önyüklenebilir disk imajı üretir |
 | `src/tui.rs` | `ceky izle` canlı hata ayıklayıcısı (yalnızca `tui` özelliğiyle) |
@@ -49,6 +64,8 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `src/dil/eniyileme.rs` | Komut düzeyinde peephole eniyileme geçişi |
 | `kutuphane/stdlib.flow` | `.flow` standart kütüphanesi (G/Ç ve biçimlendirme) |
 | `kutuphane/grafik.flow` | VPU sürücüsü: renk, çift tampon, çizim |
+| `kutuphane/ag.flow` | WNIC sürücüsü: `ag_istek_get`, durum kodu, glif okuma |
+| `kutuphane/cekyfs.flow` | CekyFS sürücüsü: süperblok, C-FAT zinciri, dizin arama |
 | `src/kabuk_testleri.rs` | `sh.flow` kabuğunun uçtan uca testleri |
 | `ornekler/mini_os.ceky` | Zaman dilimli iki görevli mini çekirdek |
 | `ornekler/yukleyici_os.ceky` | Diskten program yükleyen çekirdek |
@@ -60,6 +77,7 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `ornekler/collatz_opt.flow` | Taban pencere bütçesine derlenmiş, sıfır dökülen iş yükü |
 | `ornekler/demo_grafik.flow` | Çift tamponlu VPU animasyonu |
 | `ornekler/masa.flow` | Pencereli masaüstü: sürükleme, odak, mini terminal, `kos`, canlı kod düzenleyici |
+| `ornekler/ag_getir.flow` | WNIC ile yerel bir HTTP sunucusundan gövde çeker |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
 | `src/bin/ceky.rs` | `ceky` komut satırı aracı |
@@ -678,6 +696,12 @@ kapsülüyle korunur; hata ayıklayıcı nasıl sonlanırsa sonlansın ham kipte
 çıkılır ve ekran geri verilir.
 
 ## Sanal blok depolama ve dinamik yükleyici
+
+> **Not:** Aşağıdaki düz biçim artık yalnızca `ornekler/yukleyici_os.ceky`
+> (montaj diliyle yazılmış pedagojik yükleyici) için duruyor. `disk-olustur`,
+> `masa.flow` ve `sh.flow` **CekyFS** kullanıyor — bkz. bir sonraki bölüm.
+> CekyFS'in hibrit sektör 0'ı bu kaydı koruduğu için ikisi aynı diskte yan
+> yana yaşayabilir.
 
 Sektör 64 sözcüktür. İmaj dosyası ham sektör dizisidir; her sözcük 4 baytlık
 küçük sonlu `u32` olarak saklanır. Sektör 0 kök dizindir ve 16 sözcüklük
@@ -1361,6 +1385,229 @@ içinde kalır; `src/cevre/vpu.rs` hiçbir pencereleme bağımlılığı taşım
 `cargo test --no-default-features` 328 testi geçirir — grafik boru hattının
 piksel doğruluğu pencere olmadan sınanır.
 
+## CekyFS — zincirli tahsisli dosya sistemi
+
+Düz ve ardışık disk modelinin yerini alır: dosyalar **parçalanabilir**,
+dizinler **iç içe** geçebilir. Bayt kavramı yoktur; sektör 64 sözcüktür ve
+tahsis tablosu doğrudan sektör numarası (LBA) taşıyan bir sözcük dizisidir.
+
+### Hibrit sektör 0
+
+En büyük kısıt maske ROM'un donanım oluşudur: `@data[0x1004..0x100A]`
+okumaları silikondadır, değiştirilemez. Sektör 0'ın ilk 16 sözcüğü bu yüzden
+**olduğu gibi** korunur; CekyFS başlığı `+16`'dan başlar.
+
+| Ofset | Alan |
+| --- | --- |
+| `+0..+15` | Eski önyükleme kaydı — **ROM buraya bakar, dokunulmaz** |
+| `+16` | `CEKYFS_SIHIRBAZ` = `0x1C31F5` |
+| `+17` | Disk sektör sayısı |
+| `+18` | `FAT_BASLANGIC` |
+| `+19` | `FAT_SEKTOR_ADEDI` |
+| `+20` | `KOK_DIZIN_SEKTOR` |
+| `+21..+63` | Rezerve |
+
+Önyükleme programı **hem** eski kayıtta (ardışık uzam olarak) **hem de** kök
+dizinde normal bir dosya olarak görünür. Çelişki yok: ardışık yerleşen bir
+dosyanın C-FAT zinciri de ardışıktır. Ayırıcı parçalanmayı zorlarken bile
+önyükleme uzamını ardışık ayırır — ROM zincir takip edemez, `lba + i` diye
+okur.
+
+### C-FAT
+
+Her sektör için bir sözcük. `0` boş, `0x7FFF_FFFF` zincir sonu,
+`0x7FFF_FFFE` ayrılmış (süperblok ve C-FAT'ın kendisi), başka her değer
+zincirdeki bir sonraki LBA. 512 sektörlük bir disk 512 sözcüklük — yani
+8 sektörlük — bir tablo ister.
+
+### Dizin kaydı (8 sözcük, sektöre 8 tane)
+
+| Ofset | Alan |
+| --- | --- |
+| `+0..+3` | `AD_PACK` — 16 karaktere kadar, ilk glif en yüksek bitlerde |
+| `+4` | `ILK_SEKTOR` — C-FAT zincirinin başı |
+| `+5` | `BOYUT_SOZCUK` — son sektördeki dolgu sayılmaz |
+| `+6` | Bayraklar (alt 8 bit) \| yükleme ofseti (bit 8+) |
+| `+7` | Giriş noktası ofseti |
+
+Bayraklar: bit 0 dizin, bit 1 salt okunur, bit 2 gizli. Alt dizinler mimari
+olarak **sadece bir bayrak taşıyan normal dosyalardır**; kök dizin de bir
+dosyadır, dolayısıyla zincir uzadıkça kayıt sayısı da uzar — eski düz dizinin
+"dört program" sınırı kalktı.
+
+### Sürücü: `kutuphane/cekyfs.flow`
+
+```
+fs_baglan          süperbloğu okur, sihirbaz imzasını doğrular
+fs_dizin_ara       dizin zincirini gezip adı arar (O(1) sözcük karşılaştırması)
+fs_fat_sonraki     C-FAT'ın bir sonrakini verir; FAT sektörünü önbelleğe alır
+fs_zincir_yukle    zinciri takip ederek dosyayı hedefe DMA ile döker
+```
+
+Sürücü **tek** bir 64 sözcüklük tampon kullanır: dizin taraması bittikten
+sonra aynı tampon C-FAT önbelleği olur. Önbellek bu yüzden kırılgandır —
+tamponun üzerine yazan her yol `onbellek[0]`'ı sıfırlamak zorundadır. Bu
+tam olarak bir kez unutuldu ve kabuğun `ls` komutu sonsuz döngüye girdi.
+
+### Uçtan uca
+
+```bash
+ceky disk-olustur --boot masa.bin --ekle COLLATZ.bin \
+    --dizin ARACLAR --ekle SELAM.bin --cikis sistem.img --delik 2
+```
+
+```
+CekyFS imaji: sistem.img (512 sektor, 131072 bayt)
+  onyukleme : MASA @ sektor 26 (167 sektor, ardisik)
+  kok dizin : sektor 198
+  /ARACLAR/
+  /ARACLAR/SELAM               445 sozcuk  7 sektor  (parcali)
+  /COLLATZ             242 sozcuk  4 sektor  (parcali)
+  /MASA              10674 sozcuk  167 sektor
+```
+
+`--delik n` parçalanma benzetimidir: ayırıcı her *n*. sektörü atlar ve
+dosyalar zorunlu olarak parçalanır. Testler bu kipte koşar — sürücü zinciri
+gerçekten takip etmek zorunda kalsın diye.
+`masa_kos_parcalanmis_dosyayi_zincirle_yukler`, parçalı yüklenen programın
+kod bölgesindeki görüntüsünü ikilinin kendisiyle **sözcük sözcük**
+karşılaştırır ve dökülmenin sıfır kaldığını doğrular.
+
+## Sanal ağ kartı (WNIC)
+
+Çekirdek TCP el sıkışması, paket kaybı, pencere boyutu ya da TLS ile
+ilgilenmez: taşıma ve uygulama katmanının tamamı donanım tarafındadır.
+Çekirdeğin gördüğü tek şey **sözcük** düzeyinde bir arayüzdür — 8 bitlik oktet
+akışı mimariye hiç girmez.
+
+```text
+URL   : @data'da 4 glif/sözcük paketli, sıfır glif ile sonlanır
+Yanıt : @data'ya 4 glif/sözcük paketli olarak DMA ile dökülür
+```
+
+Sözcük düzeni stdlib'inkiyle aynıdır (glif *i*, `7*i` bitinden başlar), bu
+yüzden gelen gövde doğrudan `ciz_paket` ile ekrana basılabilir; ara bir
+dönüşüm katmanı yoktur.
+
+### Taşıma katmanı takılabilir
+
+Donanım yalnızca "şu URL'yi getir" der; taşıma protokolü `AgTasiyici`
+arayüzünün arkasındadır. Üç seçenek var:
+
+| Yapılandırma | Davranış |
+| --- | --- |
+| Taşıyıcı yok, mock kapalı | İstek `503` döner — makine dışarı bağlanmaz |
+| `WNIC_KONTROL` bit 1 (mock) | Dahili tablo yanıtlar (`Cpu::wnic_mock_ekle`) |
+| `StandartAgTasiyici` takılı | Gerçek TCP soketi açılır (`--ag`) |
+
+Ağ erişimi **varsayılan olarak kapalıdır**: `ceky kos`/`ceky baslat` yalnızca
+`--ag` verildiğinde soket sürücüsünü takar. Bayrak yoksa makine kendiliğinden
+dışarı bağlantı açmaz ve testler determinist kalır.
+
+`masa.flow` `WNIC_KONTROL`'e **hiç dokunmaz**: taşıma politikası işletim
+sisteminin değil, makineyi kuran tarafın kararıdır.
+
+### `StandartAgTasiyici`: bağımlılıksız HTTP/1.0
+
+Sürücü yalnızca `std::net::TcpStream` kullanır; `--no-default-features` ile
+derlenen çekirdek onu da içerir.
+
+```text
+[ 1. Soket ]   TcpStream::connect_timeout(konak:port, 1500 ms)
+                 └─ başarısız → 504
+[ 2. İstek ]   "GET /yol HTTP/1.0\r\nHost: …\r\nConnection: close\r\n\r\n"
+[ 3. Oku ]     read_to_end (azami 64 KiB)
+[ 4. Ayrıştır ] durum satırının ikinci alanı → kod; ilk "\r\n\r\n" sonrası → gövde
+                 └─ başlık bozuksa → 502
+[ 5. Normalize ] '\r' düşer, ASCII olmayan baytlar süzülür (7-bit glif saflığı)
+```
+
+**Neden senkron ve HTTP/1.0?** Öykünücü döngüsü tek iş parçacıklı ve
+deterministiktir; arka planda dönen bir çalışma zamanı ikisini de bozardı.
+HTTP/1.1'in `chunked` gövde kodlaması gövdenin nerede bittiğini anlamak için
+ayrı bir durum makinesi ister; 1.0 + `Connection: close` ile "dosyanın sonu"
+ile "gövdenin sonu" aynı şeydir.
+
+**Bilinen sınırlar.** TLS yok, dolayısıyla `https://` desteklenmez.
+`gemini://` yalnızca **düz TCP** üzerinden konuşur (standart Gemini TLS zorunlu
+kılar) — yerel bir sahte kapsül içindir; iki haneli Gemini kodu terminalin üç
+haneli alanına ×10 ile ölçeklenir (`20` → `200`). DNS çözümlemesi zaman
+aşımsızdır: `std` bunun için arayüz vermiyor, IP adresi verildiğinde bu adım
+hiç çalışmaz.
+
+Testler dış internete çıkmaz: her biri `127.0.0.1:0` üzerinde geçici bir
+`TcpListener` kaldırır, işletim sisteminin verdiği boş porta bağlanır ve
+dinleyici tek isteği yanıtlayıp kapanır.
+
+```bash
+ceky derle-flow kutuphane/stdlib.flow kutuphane/ag.flow \
+    ornekler/ag_getir.flow -o ag_getir.bin
+ceky kos ag_getir.bin --ag
+```
+
+```
+ag acik: HTTP/1.0, zaman asimi 1500 ms (TLS yok)
+KOD 200
+SOZCUK 4
+MERHABA CEKY-31
+```
+
+`--ag` verilmezse aynı program `KOD 503` / `AG HATASI` basar ve düzgün çıkar.
+
+### DMA ve koruma
+
+Ağ kartının DMA motoru disk ve blitter ile aynı koruma yolundan geçer: maske
+ROM'a yazma, izinsiz kod bölgesi yazması `FaultKind::WriteToCode` üretir.
+Bellek dışına düşen bir hedef ise **tuzaktır** (`FaultKind::OutOfRange`),
+diskteki gibi yumuşak hata değil — çıkarılabilir bir aygıtın okuma hatası
+beklenen bir olaydır, DMA hedefinin bellek dışına düşmesi program hatasıdır.
+
+Gövde `WNIC_UZUNLUK` ile verilen kapasiteyi aşarsa aktarım **hiç başlamaz**:
+`HATA` biti kalkar, durum kodu `413` olur ve tampona tek sözcük bile yazılmaz
+(kısmi aktarım yok, disk DMA'sıyla aynı ilke).
+
+Aktarım `WNIC_KOMUT` yazmasının içinde biter, bu yüzden `MESGUL` biti programa
+hiç görünmez — disk denetleyicisiyle aynı model. `WNIC_KONTROL` bit 0
+kuruluysa iş bitiminde (ya da hatada) IRQ4 (vektör 20) tetiklenir; masaüstü
+yoklamak yerine kesmeyle uyanabilir.
+
+### Yükün pencereye maliyeti sıfır
+
+Gövde donanım tarafından RAM'e dökülür; tek bir sözcüğü bile yığın
+penceresinden geçmez. `masa_get_yuku_pencereye_hic_girmez` testi bunu
+ölçüyor: 5 sözcüklük ve 64 sözcüklük yanıt **aynı** dökülme sayacını üretiyor.
+
+### `.flow` sürücüsü
+
+```
+ag_istek_get(ws + o + 11, ws + 208, 64) ~> (cell basarili, cell adet)
+ag_durum_kodu() ~> (cell kod)
+```
+
+Bekleme döngüsü yoktur; şartnamenin önerdiği `loop … => yield () [: end :]`
+`.flow`'da beklemez, akıştan döner (disk sürücüsündeki aynı gerekçe).
+
+### Terminal komutu: `get <URL>`
+
+`"get "` tam dört gliftir, dolayısıyla argüman sözcük sınırına oturur:
+`GIRDI_PACK[1..4]` donanımın beklediği paketli, sıfır sonlandırmalı biçimde
+zaten hazırdır — kopyalamaya gerek yok. Yanıt kök dizin tamponuyla ortak olan
+`ws[208..271]`'e dökülür (ikisi de yalnızca kendi komutu sürerken canlıdır).
+
+```
+ceky-os> get TEST
+CEKY-31 OS
+AG: TAMAM 200
+```
+
+Hata durumunda `AG: HATA 404` (bulunamadı), `AG: HATA 413` (tampona sığmadı),
+`AG: HATA 504` (bağlanılamadı) ya da `AG: HATA 503` (taşıyıcı takılı değil).
+
+Girdi satırı 20 gliftir ve `"get "` dördünü yer: terminalden verilebilecek en
+uzun adres **16 gliftir**, fazlası kırpılır. URL donanıma verilmeden önce
+kendi tamponuna kopyalanıp açıkça sıfırla sonlandırılır — satır tam doluyken
+`GIRDI_PACK`'in ardındaki sözcük (`IMLEC_SAYAC`) adrese karışırdı.
+
 ## Pencereli masaüstü (`ornekler/masa.flow`)
 
 31-bit sözcükler üzerinde, harici kütüphane olmadan çalışan pencere yöneticisi.
@@ -1418,7 +1665,7 @@ Düzenleyici kipi (`KIP == 2`):
 | `ws[142..159]` | Mikro-derleyicinin ayrıştırma ve üretim durumu |
 | `ws[144..150]` | 5×7 imleç satırları |
 | `ws[160..203]` | 4×6 glif tablosu (boşluk, A–Z, 0–9, `>`, `:`, `~`, `+`, `-`, `*`, `/`) |
-| `ws[208..271]` | Kök dizin sektör tamponu (64 sözcük) |
+| `ws[208..271]` | Kök dizin sektör / ağ yanıt tamponu (64 sözcük) |
 | `ws[272..291]` | Düzenleyicinin kod tamponu: 4 satır × 5 sözcük |
 | `ws[292..296]` | Mikro-VM değişken hücreleri ve sonuç hücresi |
 
@@ -1555,6 +1802,7 @@ ayrışır.)
 | `topl X Y` | Beşinci ve yedinci glifleri tek haneli sayı olarak toplar |
 | `renk` | Gövde rengini üç tema arasında döndürür |
 | `kos <AD>` | Diskteki programı yükleyip altprogram olarak koşturur |
+| `get <URL>` | Sanal ağ kartından kaynağı çeker, ilk satırını geçmişe döker |
 | başka | `BILINMEYEN` |
 
 Tanınmayan komutta bile yankı korunur: sessiz kalmak, kullanıcıya tuşun
@@ -2510,6 +2758,132 @@ dökülme sayacı koşu sonunda **0**'dır.
      (32..126) altında, sistemde başka anlamı olmayan kodlar seçildi (5, 17,
      18, 19, 20) — böylece klavye yolu tek tipli kaldı, ikinci bir olay
      kanalı açılmadı.
+
+144. **Ağ kartı kendi başına dışarı bağlanmıyor.** Şartname HTTP/Gemini'den
+     veri çekmeyi tarif ediyordu; donanım tamamlandı ama taşıma katmanı
+     `AgTasiyici` arayüzünün arkasına alındı. İki gerekçe: çekirdek
+     bağımlılıksızdır (gerçek bir HTTP istemcisi DNS + TLS + zaman aşımı taşır)
+     ve şartnamenin kendisi bütün testleri mock üzerinden tanımlıyor —
+     öykünücü testleri koşarken kendiliğinden dışarı bağlantı açmamalı.
+     Taşıyıcı takılı değilken istek `503` döner.
+
+145. **Taşıma politikası işletim sisteminin kararı değil.** `masa.flow`
+     `WNIC_KONTROL`'e hiç dokunmuyor: mock modunu ve IRQ iznini makineyi kuran
+     taraf (test, ya da gerçek bir firmware) kuruyor. İlk taslakta
+     `masa_baslat` mock modunu açıyordu; bu, işletim sistemine ait olmayan bir
+     kararı koda gömmek olurdu.
+
+146. **Ağ DMA'sında sınır aşımı tuzak, diskte yumuşak hata.** İkisi de aynı
+     `dma_yaz` yolundan geçiyor ama sonucu farklı yorumluyorlar: çıkarılabilir
+     bir aygıtın okuma hatası beklenen bir olaydır ve `DISK_HATA` ile
+     bildirilir; DMA hedefinin bellek dışına düşmesi ise program hatasıdır ve
+     `FaultKind::OutOfRange` üretir. `dma_yaz` bu yüzden `bool` yerine yumuşak
+     hatanın **türünü** döndürüyor.
+
+147. **Kapasite aşımında kısmi aktarım yok.** Gövde `WNIC_UZUNLUK`'u aşarsa
+     tampona tek sözcük bile yazılmaz; yalnızca `HATA` biti ve `413` kurulur.
+     Disk DMA'sıyla aynı ilke: yarım yazılmış bir tampon, hiç yazılmamış bir
+     tampondan beterdir.
+
+148. **`MESGUL` biti tanımlı ama gözlemlenemez.** Aktarım `WNIC_KOMUT`
+     yazmasının içinde bitiyor (disk denetleyicisiyle aynı model), dolayısıyla
+     yoklama döngüleri doğru çalışır ama biti hiç görmez. Şartnamenin önerdiği
+     `loop (@io[0xFE21] & 1) == 1 => yield () [: end :]` üstelik `.flow`'da
+     beklemez, akıştan döner — sürücüye yazılmadı.
+
+149. **Ağ tamponu disk tamponuyla ortak.** `ws[208..271]` ikisi tarafından da
+     kullanılıyor: her ikisi de yalnızca kendi komutu sürerken canlı, ikinci
+     bir 64 sözcüklük alan boşuna dururdu.
+
+150. **ASCII olmayan baytlar gövdeden düşürülüyor.** Paket 7 bitlik glif
+     taşır; UTF-8'in çok baytlı dizileri bu düzende anlamsız olurdu.
+     Alternatif (baytı ikiye bölmek) 8 bitlik oktet akışını mimariye geri
+     sokardı — kartın var oluş sebebi tam olarak bunu engellemek.
+
+151. **Gerçek taşıyıcı `std::net` ile yazıldı.** Karar 144'te açılan
+     `AgTasiyici` seamine bağımlılıksız bir HTTP/1.0 sürücüsü kondu:
+     `TcpStream::connect_timeout` + kısa zaman aşımları. Böylece
+     `--no-default-features --lib` derlemesi bozulmadı ve öykünücü tek iş
+     parçacıklı, deterministik kaldı.
+
+152. **HTTP/1.0 + `Connection: close`.** HTTP/1.1'in `chunked` gövde
+     kodlaması ve kalıcı bağlantıları, gövdenin nerede bittiğini anlamak için
+     ayrı bir durum makinesi ister. 1.0'da "dosyanın sonu" ile "gövdenin
+     sonu" aynı şeydir; `read_to_end` yeter.
+
+153. **Ağ erişimi `--ag` bayrağının arkasında.** Bayrak verilmedikçe taşıyıcı
+     takılmaz ve WNIC `503` döner. Bir öykünücü, kullanıcı açıkça istemeden
+     dışarı bağlantı açmamalı; testler de bu sayede determinist kalıyor.
+
+154. **`gemini://` düz TCP konuşuyor.** Standart Gemini TLS zorunlu kılar;
+     çekirdeğe TLS eklemek yüzlerce satırlık bir bağımlılık demekti.
+     Şartnamenin ikinci rotası seçildi: yerel, TLS'siz sahte kapsül. İki
+     haneli Gemini kodu terminalin üç haneli alanına ×10 ile ölçekleniyor
+     (`20` → `200`, `51` → `510`), böylece başarı kodları görsel olarak
+     HTTP'ninkilerle hizalı kalıyor.
+
+155. **Zaman aşımına uğrayan okuma kısmi gövdeyi döndürüyor.** `Connection:
+     close` protokolünde yarım okunmuş bir yanıt da anlamlı bir gövdedir;
+     elde ne varsa onunla devam etmek, hiç veri vermemekten iyidir. Bağlantı
+     hiç kurulamadıysa `504` döner.
+
+156. **Gövde 64 KiB'de kesiliyor.** Sonsuz bir akış öykünücünün belleğini
+     doldurabilirdi; WNIC'in kendi kapasite denetimi (`413`) bunun üstüne
+     biner.
+
+157. **Terminaldeki URL kendi tamponuna kopyalanıyor.** İlk sürüm adresi
+     doğrudan `GIRDI_PACK`'ten veriyordu. Girdi satırı tam 20 glifken
+     `+11..+14`'ün ardında sonlandırıcı sıfır kalmıyor ve donanım bir sonraki
+     sözcüğü — `IMLEC_SAYAC`'ı — adrese katıyordu; test bunu
+     `"HTTP://ceky.org/\u{2}"` diye yakaladı. Dört sözcük artık `ws[297..301]`
+     tamponuna kopyalanıp açıkça sonlandırılıyor. Aynı sınır belgelendi:
+     terminalden verilebilecek en uzun adres 16 gliftir.
+
+158. **Sektör 0 hibrit yapıldı, ROM'a dokunulmadı.** Maske ROM
+     `@data[0x1004..0x100A]` okumalarıyla silikondadır. İlk 16 sözcük olduğu
+     gibi korundu, CekyFS başlığı `+16`'dan başlatıldı. Alternatif — ROM'u
+     değiştirmek — donanımı yazılım uğruna değiştirmek olurdu.
+
+159. **Önyükleme programı hem ardışık hem zincirli.** ROM basit bir `lba + i`
+     döngüsüyle okur, C-FAT takip edemez; işletim sistemi ise onu kök dizinde
+     normal bir dosya olarak görür. Ayırıcı bu yüzden önyükleme uzamını
+     parçalanma zorlaması altında bile ardışık ayırır. Çelişki yok: ardışık
+     bir dosyanın zinciri de ardışıktır.
+
+160. **Yükleme ve giriş ofseti dizin kaydına girdi.** Şartname `+7`'yi
+     "damga/sağlama toplamı" için ayırıyordu. Yükleyici o alan olmadan
+     çalışamaz: programın kod bölgesindeki adresi ve giriş noktası bir yere
+     yazılmak zorunda. `+6` bayraklarla yükleme ofsetini paylaşıyor (karar
+     131'deki bölüşümün aynısı), `+7` giriş ofseti oldu. Damga henüz
+     kimsenin ihtiyacı değil.
+
+161. **Kök dizin artık dört kayıtla sınırlı değil.** Eski düz dizin sektör
+     0'a sığan dört kayıttı. CekyFS'te kök dizin bir **dosyadır**: zinciri
+     uzadıkça kayıt sayısı da uzar. Test yirmi kaydı üç sektöre yayıp
+     doğruluyor.
+
+162. **Sürücü tek tampon kullanıyor — ve bu bir hataya mal oldu.** Dizin
+     taraması bittikten sonra aynı 64 sözcüklük tampon C-FAT önbelleği olur;
+     ikinci bir tampon çalışma alanını boşuna büyütürdü. Ama önbellek
+     "yüklü" derken tamponda dizin verisi durabiliyor: kabuğun `ls` komutu
+     sonsuz döngüye girdi ve süperbloğu dizin sanıp listeledi. Kural artık
+     açık: tamponun üzerine yazan her yol `onbellek[0]`'ı sıfırlar.
+
+163. **`ad_coz` 17 sözcük yazıyor.** Kabuğun çalışma alanında C-FAT durum
+     hücrelerini ad çözme tamponunun hemen ardına koymuştum; ilk ad çözümü
+     onları eziyordu. Hücreler `ws[201..203]`'e taşındı ve tamponun gerçek
+     boyu yorumda yazıldı.
+
+164. **Parçalanma testlerde varsayılan.** `--delik n` ayırıcıyı her *n*.
+     sektörü atlamaya zorlar. Bütün disk testleri bu kipte koşuyor: sürücü
+     zinciri gerçekten takip etmek zorunda kalsın diye. Ardışık yerleşimle
+     sınamak, zincir mantığını hiç çalıştırmadan "geçti" derdi.
+
+165. **Eski düz biçim silinmedi.** `ornekler/yukleyici_os.ceky` sektör
+     0'daki düz dizini montaj diliyle okuyan pedagojik bir yükleyici;
+     CekyFS'in hibrit sektör 0'ı o kaydı zaten koruduğu için ikisi aynı
+     diskte yan yana yaşayabiliyor. `disk_imaji.rs` bu yüzden duruyor ve
+     başlığında "eski biçim" olarak işaretli.
 
 ## Yığın penceresi
 

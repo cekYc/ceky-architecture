@@ -72,10 +72,15 @@
 --   ws[144..150] 5x7 imlec satirlari
 --   ws[160..203] 4x6 glif tablosu (0 bosluk, 1..26 A..Z, 27..36 0..9,
 --                37 '>', 38 ':', 39 '~', 40 '+', 41 '-', 42 '*', 43 '/')
---   ws[208..271] kok dizin sektor tamponu (64 sozcuk)
+--   ws[208..271] CekyFS sektor / ag yanit tamponu (64 sozcuk)
+--
+-- Disk ve ag tamponu ayni yerdedir: ikisi de yalnizca kendi komutlari
+-- surerken canlidir, ikinci bir 64 sozcukluk alan bosuna dururdu.
 --   ws[272..291] duzenleyicinin kod tamponu: 4 satir x 5 sozcuk
 --   ws[292..295] mikro-VM degisken hucreleri (uretilen kodun okudugu adresler)
 --   ws[296]      mikro-VM sonuc hucresi
+--   ws[297..301] ag istegi icin sonlandirilmis URL tamponu
+--   ws[302]      CekyFS C-FAT onbellek durumu (0 bos, yuklu sektor + 1)
 --
 -- Kod tamponu pencere kaydinin icinde degil: dort satir 20 sozcuk tutuyor,
 -- kayitta ise +21..+31 arasi 11 sozcuk bos. Sartname satirlari kayit ile bir
@@ -87,6 +92,8 @@
 -- tutardi ve pencere butcesi 8 yuvadir.
 
 include "kutuphane/grafik.flow"
+include "kutuphane/ag.flow"
+include "kutuphane/cekyfs.flow"
 
 -- ===========================================================================
 -- A. Calisma alani erisimi
@@ -330,79 +337,6 @@ flow komut_renk(cell ws, cell o) =>
 -- D2. Disk ve altprogram yukleme
 -- ===========================================================================
 
--- Sektoru DMA ile hedef adrese okur.
---
--- Bekleme dongusu yoktur: denetleyici aktarimi YAZ komutunun icinde bitirir,
--- DISK_DURUM hicbir zaman MESGUL (1) okunmaz. (Ayrica `.flow` icinde
--- `yield ()` govdesi olan bir dongu beklemez, akistan doner.)
-flow sektor_oku(cell lba, cell hedef) =>
-    @io[0xFE10] <~ lba
-    @io[0xFE11] <~ hedef
-    @io[0xFE12] <~ 1
-[: end :]
-
--- Girdi satirindaki paketli bir sozcugu dizin duzenine cevirir.
---
--- Iki paketleme duzeni terstir: girdi satirinda glif i, 7*i bitinden baslar
--- (stdlib duzeni); disk kok dizininde ILK glif en yuksek bitlerdedir. Dort
--- glifi ters cevirmek sabit maliyetlidir, dolayisiyla dizin aramasi hala
--- sozcuk basina tek karsilastirmadir. Kucuk harfler ayrica buyutulur: dizin
--- adlari daima buyuk harftir (bkz. `program_adi`).
-flow ad_sozcugu(cell p) -> (cell d) =>
-    0 ~> cell sonuc
-    0 ~> cell i
-    loop i < 4 =>
-        ((p >> (i * 7)) & 0x7F) ~> cell g
-        guard g < 97 else =>
-            guard g > 122 else =>
-                (g - 32) ~> g
-            [: end :]
-        [: end :]
-        (sonuc | (g << ((3 - i) * 7))) ~> sonuc
-        i + 1 ~> i
-    [: end :]
-    yield (sonuc)
-[: end :]
-
--- Kok dizinde girdi satirindaki adi arar; girdinin ws ofsetini ya da -1 doner.
---
--- Ad, GIRDI_PACK'in +11..+14 sozcuklerindedir: "kos " tam dort glif oldugu
--- icin arguman sozcuk sinirina oturur ve dizgi cozmeye gerek kalmaz.
-flow dizin_ara(cell ws, cell o) -> (cell t) =>
-    0 ~> cell e
-    loop e < 4 =>
-        (208 + (e * 16)) ~> cell k
-        guard ws[k + 5] == 0 else =>
-            guard ws[k] != ad_sozcugu(ws[o + 11]) else =>
-                guard ws[k + 1] != ad_sozcugu(ws[o + 12]) else =>
-                    guard ws[k + 2] != ad_sozcugu(ws[o + 13]) else =>
-                        guard ws[k + 3] != ad_sozcugu(ws[o + 14]) else =>
-                            yield (k)
-                        [: end :]
-                    [: end :]
-                [: end :]
-            [: end :]
-        [: end :]
-        e + 1 ~> e
-    [: end :]
-    yield (0 - 1)
-[: end :]
-
--- 'adet' sektoru kod bolgesindeki 'yukleme' ofsetine aktarir.
---
--- W^X kilidi yalnizca aktarim suresince acilir. Ayri bir akis olmasinin nedeni
--- pencere butcesidir: dongunun sayaci komut_kos'ta yasasaydi altprograma kalan
--- taban pencere bir yuva daralirdi.
-flow sektorleri_yukle(cell lba, cell adet, cell yukleme) =>
-    @io[0xFE15] <~ 1
-    0 ~> cell i
-    loop i < adet =>
-        sektor_oku(lba + i, 0x40000000 | (yukleme + (i * 64)))
-        i + 1 ~> i
-    [: end :]
-    @io[0xFE15] <~ 0
-[: end :]
-
 -- Telemetriyi sifirlar ve altprogrami trambolinden cagirir.
 --
 -- Tek argumani, hic yereli ve hic ic cagrisi vardir. Nedeni pencere
@@ -449,29 +383,43 @@ flow hata_yaz(cell ws, cell o, cell p1, cell p2, cell p3) =>
     p3 ~> ws[o + 30]
 [: end :]
 
--- "kos <AD>": diskteki programi yukleyip altprogram olarak calistirir.
+-- "kos <AD>": CekyFS kok dizinindeki programi yukleyip calistirir.
 --
--- Dizin alanlari `ws[t + n]` diye degil adlandirilmis yerellerde tutulur.
--- Bu yalnizca okunabilirlik degil, pencere butcesi kararidir: yedi degisken
--- artı bes argumanlik `hata_yaz` cagrisi pencereye sigmaz, dolayisiyla
--- derleyici akisin tamamini @data cercevesine tahliye eder ve komut_kos
--- altprogram kosarken donanim penceresinde tek yuva tutmaz.
+-- Eski surum sektor 0'daki duz dizini tariyor ve dosyanin ardisik durdugunu
+-- varsayiyordu. Artik dosya parcalanmis olabilir: kayittan alinan ilk sektor
+-- C-FAT zincirinin basidir ve `fs_zincir_yukle` zinciri takip eder.
+--
+-- Dokuz degiskeni ve bes argumanli cagrilariyla pencereye sigmadigi icin
+-- derleyici bu akisi @data cercevesine tahliye eder; boylece trambolinden
+-- konuga gecildiginde pencerede yalnizca ana dongunun iki yuvasi durur.
 flow komut_kos(cell ws, cell o) =>
-    sektor_oku(0, ws + 208)
-    dizin_ara(ws, o) ~> (cell t)
+    -- 1. Superblok: disk gercekten CekyFS mi?
+    fs_sektor_oku(0, ws + 208)
+    guard ws[208 + 16] == 0x1C31F5 else =>
+        girdiyi_temizle(ws, o)
+        konsol_kaydir(ws, o)
+        hata_yaz(ws, o, (": Di" as pack) as cell, ("sk" as pack) as cell,
+                 ("" as pack) as cell)
+        yield ()
+    [: end :]
+    ws[208 + 18] ~> cell fat_bas
+    ws[208 + 20] ~> cell kok
+
+    -- 2. Kok dizin zincirinde adi ara.
+    fs_dizin_ara(ws + 208, fat_bas, kok, ws + o + 11, ws + 302) ~> (cell k)
     girdiyi_temizle(ws, o)
     konsol_kaydir(ws, o)
 
-    guard t >= 0 else =>
+    guard k >= 0 else =>
         hata_yaz(ws, o, (": Bu" as pack) as cell, ("luna" as pack) as cell,
                  ("madi" as pack) as cell)
         yield ()
     [: end :]
 
-    ws[t + 4] ~> cell lba
-    ws[t + 5] ~> cell adet
-    ws[t + 6] ~> cell giris
-    (ws[t + 7] >> 8) ~> cell yukleme
+    -- 3. Kayit alanlarini kopyala: tampon birazdan FAT icin kullanilacak.
+    ws[208 + k + 4] ~> cell ilk
+    (ws[208 + k + 6] >> 8) ~> cell yukleme
+    ws[208 + k + 7] ~> cell giris
 
     -- Uretilen kod konum bagimlidir; program masaustunun uzerine binmemeli.
     guard yukleme >= 0x4000 else =>
@@ -480,7 +428,11 @@ flow komut_kos(cell ws, cell o) =>
         yield ()
     [: end :]
 
-    sektorleri_yukle(lba, adet, yukleme)
+    -- 4. Zinciri kod bolgesine dok. W^X kapisi yalnizca aktarim suresince acik.
+    @io[0xFE15] <~ 1
+    fs_zincir_yukle(ws + 208, fat_bas, ilk, 0x40000000 | yukleme, 64, ws + 302)
+        ~> (cell adet)
+    @io[0xFE15] <~ 0
 
     guard @io[0xFE13] == 0 else =>
         hata_yaz(ws, o, (": Di" as pack) as cell, ("sk" as pack) as cell,
@@ -492,6 +444,61 @@ flow komut_kos(cell ws, cell o) =>
     @io[0xFE09] ~> ws[139]
     @io[0xFE0A] ~> ws[140]
     sonucu_yaz(ws, o)
+[: end :]
+
+-- "get <URL>": sanal ag kartindan kaynagi ceker ve terminale doker.
+--
+-- URL, girdi satirinin +11..+14 sozcuklerindedir: "get " tam dort glif oldugu
+-- icin arguman sozcuk sinirina oturur. Yine de kendi tamponuna kopyalanir:
+-- 20 gliflik satir tam doluysa +14'un ardinda sonlandirici sifir kalmaz ve
+-- donanim bir sonraki sozcugu (IMLEC_SAYAC) da adrese katardi.
+--
+-- Yanit ws[208..271]'e (CekyFS tamponuyla ortak) dokulur; ilk satiri SATIR2'ye,
+-- ozet SATIR3'e yazilir.
+flow komut_get(cell ws, cell o) =>
+    ws[o + 11] ~> ws[297]
+    ws[o + 12] ~> ws[298]
+    ws[o + 13] ~> ws[299]
+    ws[o + 14] ~> ws[300]
+    0 ~> ws[301]
+
+    ag_istek_get(ws + 297, ws + 208, 64) ~> (cell basarili, cell adet)
+    ag_durum_kodu() ~> (cell kod)
+
+    girdiyi_temizle(ws, o)
+    konsol_kaydir(ws, o)
+
+    guard basarili != 0 else =>
+        satir_temizle(ws, o + 27)
+        ("AG: " as pack) as cell ~> ws[o + 27]
+        ("HATA" as pack) as cell ~> ws[o + 28]
+        (" " as pack) as cell ~> ws[o + 29]
+        satira_sayi_yaz(ws, o + 27, 9, kod % 1000, 3)
+        yield ()
+    [: end :]
+
+    -- Gelen verinin ilk satiri gecmise dusurulur.
+    satir_temizle(ws, o + 22)
+    0 ~> cell i
+    loop i < 20 =>
+        ag_glif(ws + 208, i) ~> cell g
+        guard g != 0 else =>
+            20 ~> i
+        [: end :]
+        guard g != 10 else =>
+            20 ~> i
+        [: end :]
+        guard i >= 20 else =>
+            satir_glif_yaz(ws, o + 22, i, g)
+            i + 1 ~> i
+        [: end :]
+    [: end :]
+
+    satir_temizle(ws, o + 27)
+    ("AG: " as pack) as cell ~> ws[o + 27]
+    ("TAMA" as pack) as cell ~> ws[o + 28]
+    ("M " as pack) as cell ~> ws[o + 29]
+    satira_sayi_yaz(ws, o + 27, 10, kod % 1000, 3)
 [: end :]
 
 -- Girdi satirini komut olarak yorumlar ve sonucu SATIR3'e yazar.
@@ -518,8 +525,8 @@ flow konsol_komut_calistir(cell ws, cell o) =>
         ("PL" as pack) as cell ~> ws[o + 26]
         ("RENK" as pack) as cell ~> ws[o + 27]
         (" KOS" as pack) as cell ~> ws[o + 28]
-        (" PRO" as pack) as cell ~> ws[o + 29]
-        ("GRAM" as pack) as cell ~> ws[o + 30]
+        (" GET" as pack) as cell ~> ws[o + 29]
+        (" ADR" as pack) as cell ~> ws[o + 30]
         yield ()
     [: end :]
 
@@ -548,6 +555,11 @@ flow konsol_komut_calistir(cell ws, cell o) =>
     guard ad != (("renk" as pack) as cell) else =>
         komut_renk(ws, o)
         girdiyi_temizle(ws, o)
+        yield ()
+    [: end :]
+
+    guard ad != (("get " as pack) as cell) else =>
+        komut_get(ws, o)
         yield ()
     [: end :]
 
@@ -1320,7 +1332,7 @@ flow pencere_susle(cell ws, cell id, cell baslik, cell govde, cell p1, cell p2) 
 
 flow masa_baslat(cell ws) =>
     0 ~> cell i
-    loop i < 297 =>
+    loop i < 303 =>
         0 ~> ws[i]
         i + 1 ~> i
     [: end :]
@@ -1416,6 +1428,10 @@ flow masa_baslat(cell ws) =>
     (" REP" as pack) as cell ~> ws[32 + 20]
     ("L" as pack) as cell ~> ws[32 + 21]
 
+    -- Ag kartinin WNIC_KONTROL yazmacina dokunulmaz: tasima politikasi
+    -- (IRQ izni, mock modu) isletim sisteminin degil, makineyi kuran ana
+    -- bilgisayarin karari. Yapilandirilmamis bir makinede `get` 503 doner.
+
     -- Terminal odakta acilir.
     z_sirasi_one_al(ws, 1)
 [: end :]
@@ -1436,7 +1452,7 @@ flow kareyi_ciz(cell ws) =>
 [: end :]
 
 entry main =>
-    alloc ws[297] in @data
+    alloc ws[303] in @data
     vpu_ac()
     masa_baslat(ws)
 

@@ -1,0 +1,61 @@
+#!/bin/sh
+# sina.sh -- RTL cekirdegini altin modele karsi sinar.
+#
+# Her program icin:
+#   1. tb/<ad>_kod.hex + tb/<ad>_veri.hex yuklenir (oykunucunun derledigi ikili)
+#   2. RTL kosturulur, sonuc tb/<ad>_rtl.txt'e altin modelin biciminde yazilir
+#   3. tb/<ad>_beklenen.txt ile birebir karsilastirilir
+#
+# Goruntuler ve beklenen ciktilar oykunucudan uretilir:
+#   cargo test --lib program_goruntulerini_uret -- --ignored --nocapture
+#
+# Kullanim:  ./sina.sh [bekleme_cevrimi]
+#            bekleme > 0 iken duraklatma agi (harici PSRAM) sinanir.
+
+set -e
+BEK=${1:-0}
+KAYNAK="pencere.v alu.v bolucu.v cekirdek.v bellek.v"
+HATA=0
+
+echo "=== RTL <-> altin model (bellek beklemesi: $BEK cevrim) ==="
+
+# --- Birim testleri ---------------------------------------------------------
+iverilog -g2012 -o /tmp/ceky_pencere.out pencere.v tb/pencere_tb.v
+vvp /tmp/ceky_pencere.out | grep -v '\$finish' || true
+
+iverilog -g2012 -o /tmp/ceky_alu.out alu.v bolucu.v tb/alu_tb.v
+vvp /tmp/ceky_alu.out | grep -v '\$finish' || true
+
+# --- Program kosulari -------------------------------------------------------
+for AD in tam_akis divmod dokulme demo; do
+    iverilog -g2012 -o /tmp/ceky_$AD.out \
+        -DKOD_DOSYA=\"tb/${AD}_kod.hex\" \
+        -DVERI_DOSYA=\"tb/${AD}_veri.hex\" \
+        -DRTL_CIKTI=\"tb/${AD}_rtl.txt\" \
+        -DGIRIS=31\'h40000000 \
+        -DBEKLEME=$BEK \
+        -DAZAMI_CEVRIM=20000000 \
+        $KAYNAK tb/cekirdek_tb.v
+    printf '%-10s ' "$AD"
+    vvp /tmp/ceky_$AD.out 2>/dev/null | grep '^RTL:' || true
+    # Verilog Windows uzerinde CRLF yazar; karsilastirma satir sonundan bagimsiz.
+    if diff -q --strip-trailing-cr "tb/${AD}_beklenen.txt" "tb/${AD}_rtl.txt" > /dev/null 2>&1; then
+        echo "           -> altin modelle BIREBIR ayni"
+    else
+        echo "           -> FARK VAR:"
+        diff --strip-trailing-cr "tb/${AD}_beklenen.txt" "tb/${AD}_rtl.txt" | head -10
+        HATA=1
+    fi
+done
+
+# --- Ust modul: gercek UART pininden cikan bayt dizisi ----------------------
+iverilog -g2012 -o /tmp/ceky_top.out     -DKOD_DOSYA=\"tb/demo_kod.hex\"     -DVERI_DOSYA=\"tb/demo_veri.hex\"     pencere.v alu.v bolucu.v cekirdek.v bellek.v uart_tx.v ceky31.v tb/ceky31_tb.v
+printf '%-10s ' "ceky31"
+vvp /tmp/ceky_top.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+
+if [ $HATA -eq 0 ]; then
+    echo "=== TAMAM: butun programlar altin modelle ayni ==="
+else
+    echo "=== HATA: farklar var ==="
+    exit 1
+fi
