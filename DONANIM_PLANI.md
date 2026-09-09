@@ -401,7 +401,7 @@ alımlı çizelgelemeye geçince bu gerekçe düştü ve birim eklendi:
 göstergesiyle **taşınması**, ve çerçevenin tek derinlik olması.
 
 Doğrulama iki katmanlıdır. `coklu_gorev` programı altın modelle bit-tam aynı
-koşar (171 478 komut, 141 bayt); `coklu_gorev_tb.v` ise pin seviyesinde
+koşar (174 528 komut, 141 bayt); `coklu_gorev_tb.v` ise pin seviyesinde
 gönderim sayısını, vektör okumasını ve çizelgeleyicinin derinlik 0'da uyanıp
 uyanmadığını sınar.
 

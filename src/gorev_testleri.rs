@@ -26,6 +26,10 @@ const BEKLEYEN_SAYISI: u32 = CEKIRDEK + 12;
 
 /// Görev bloğundaki `DURUM` alanının ofseti.
 const D_DURUM: u32 = 112;
+/// Görev bloğundaki `ONCELIK_TABAN` alanının ofseti.
+const D_ONCELIK_TABAN: u32 = 120;
+/// Görev bloğundaki `AC_KALMA_DILIMI` alanının ofseti.
+const D_ACLIK: u32 = 122;
 
 // Görev durumları (`kutuphane/gorev.flow` ile aynı). Tablo eksiksiz tutuluyor:
 // testler hepsini kullanmasa da durum kodlarının tek bir yerde okunabilmesi,
@@ -162,9 +166,9 @@ fn coklu_gorev_ornegi_gorevleri_ic_ice_kosturur() {
     );
 }
 
-/// Görev tablosundaki `pid` bloğunun adresi (`cek[0] + pid * 120`).
+/// Görev tablosundaki `pid` bloğunun adresi (`cek[0] + pid * 128`).
 fn taban_pid(cpu: &Cpu, pid: u32) -> u32 {
-    cpu.ram_oku(CEKIRDEK).expect("tablo adresi") + pid * 120
+    cpu.ram_oku(CEKIRDEK).expect("tablo adresi") + pid * 128
 }
 
 /// Ön alım kapalıyken aynı örnek **ilerleyemez**: görevler hiç koşmaz.
@@ -183,7 +187,7 @@ flow gorev_a() =>
 [: end :]
 
 entry main =>
-    alloc tablo[240] in @data
+    alloc tablo[256] in @data
     0x2000 ~> cell p
     0 ~> p[0]
     gorev_baslat(tablo, 2)
@@ -216,7 +220,7 @@ flow kisa_gorev() =>
 [: end :]
 
 entry main =>
-    alloc tablo[240] in @data
+    alloc tablo[256] in @data
     0x2000 ~> cell p
     0 ~> p[0]
     gorev_baslat(tablo, 2)
@@ -264,7 +268,7 @@ flow sahtekar() =>
 [: end :]
 
 entry main =>
-    alloc tablo[240] in @data
+    alloc tablo[256] in @data
     gorev_baslat(tablo, 2)
     gorev_kur(1, akis_adresi(sahtekar), 0x2400, 0x2800)
     gorev_on_alim_ac(1000)
@@ -307,7 +311,7 @@ flow derin(cell a, cell b, cell c, cell d) -> (cell n) =>
 [: end :]
 
 entry main =>
-    alloc tablo[120] in @data
+    alloc tablo[128] in @data
     gorev_baslat(tablo, 1)
     @io[0xFE0A] <~ 0
     gorev_on_alim_ac(1000)
@@ -349,6 +353,147 @@ entry main =>
         alan(&metin, "dok:"),
         0,
         "cizelgeleyici bos pencerede uyandigi icin dokulme olmamali:\n{metin}"
+    );
+}
+
+// --- Öncelik ve açlık önleme --------------------------------------------------
+
+/// Aynı işi yapan iki görev; yüksek öncelikli olan belirgin biçimde daha çok
+/// CPU alır, düşük öncelikli olan **aç kalmaz**.
+///
+/// İki iddia birlikte sınanıyor. Yalnızca oran sınansaydı, yaşlandırmayı
+/// tamamen kaldırmak testi geçerdi; yalnızca alt sınır sınansaydı, önceliği
+/// yok saymak geçerdi.
+#[test]
+fn oncelik_sirayi_belirler_ama_aclik_uretmez() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+-- Iki gorev de ayni govdeyi kosar; tek fark oncelik sinifi. Dongu olcum
+-- penceresinde bitmeyecek kadar uzun: biri bitseydi digeri kalan sureyi tek
+-- basina alir ve oran anlamsizlasirdi.
+flow isci() =>
+    0 ~> cell n
+    loop n < 2000000 =>
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+entry main =>
+    alloc tablo[384] in @data
+    gorev_baslat(tablo, 3)
+    -- Olcumu yapan gorev ortada duruyor (varsayilan sinif): hizli isci onu
+    -- gecmeli, yavas isci gecmemeli.
+    gorev_oncelik_kur(0, 2)
+    gorev_kur(1, akis_adresi(isci), 0x2400, 0x2800)
+    gorev_kur(2, akis_adresi(isci), 0x2C00, 0x2E00)
+    gorev_oncelik_kur(1, 1)
+    gorev_oncelik_kur(2, 3)
+    gorev_on_alim_ac(2000)
+    0 ~> cell i
+    loop i < 20000 =>
+        i + 1 ~> i
+    [: end :]
+    gorev_on_alim_kapat()
+    print_pack("hiz:" as pack)
+    gorev_komut_sayisi(1) ~> (cell a)
+    print_int(a)
+    print_nl()
+    print_pack("yav:" as pack)
+    gorev_komut_sayisi(2) ~> (cell b)
+    print_int(b)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (metin, cpu) = kos(&gecici_derle("oncelik", kaynak), 9_000_000);
+    let hizli = alan(&metin, "hiz:");
+    let yavas = alan(&metin, "yav:");
+
+    // Olculen dagilim (sinif 1 / 2 / 3): 1 020 970 / 407 378 / 202 650.
+    assert!(hizli > 100_000, "yuksek oncelikli gorev kosmali: {hizli}");
+    assert!(
+        hizli > yavas * 3,
+        "oncelik siraya yansimali ({hizli} vs {yavas}):\n{metin}"
+    );
+    // Aclik onleme: yaslandirma olmasaydi seviye 3 hic secilmezdi.
+    assert!(
+        yavas > 20_000,
+        "dusuk oncelikli gorev de ilerlemeli, ac kalmamali ({yavas}):\n{metin}"
+    );
+
+    // Taban oncelik kalicidir; anlik oncelik kostuktan sonra tabana doner.
+    let b2 = taban_pid(&cpu, 2);
+    assert_eq!(cpu.ram_oku(b2 + D_ONCELIK_TABAN).unwrap(), 3);
+    assert!(cpu.ram_oku(b2 + D_ACLIK).unwrap() < 4, "sayac esigin altinda");
+}
+
+/// Arka plan görevi yaşlanarak sınıf atlıyor mu?
+///
+/// Ölçüm zamanlamadan bağımsızdır: gözetmen, koşu boyunca gördüğü **en düşük**
+/// `ONCELIK_ETKIN` değerini saklar. Anlık bir okuma yanıltıcı olurdu — görev
+/// tırmanıp seçildiği anda önceliği tabanına geri düşer.
+///
+/// Ölçülen en düşük değer 1'dir, 0 değil: sınıf 0'a terfi ile seçilme **aynı
+/// tarama geçişinde** olur (terfi karşılaştırmadan önce yapılır), dolayısıyla
+/// sınıf 0 dışarıdan hiç gözlemlenemez. Görevin gerçekten koştuğunu
+/// `oncelik_sirayi_belirler_ama_aclik_uretmez` gösteriyor.
+#[test]
+fn arka_plan_gorevi_kritik_sinifa_kadar_yaslanir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+flow arka_plan() =>
+    0 ~> cell n
+    loop n < 2000000 =>
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    0x2000 ~> cell p
+    3 ~> p[0]
+    gorev_baslat(tablo, 2)
+    gorev_oncelik_kur(0, 0)
+    gorev_kur(1, akis_adresi(arka_plan), 0x2400, 0x2800)
+    gorev_oncelik_kur(1, 3)
+    gorev_on_alim_ac(2000)
+
+    -- Duvar saati komut sayacina gore olc: gozetmen dilimini ne zaman
+    -- aldigindan bagimsiz, sabit bir pencere.
+    @io[0xFE03] ~> cell t0
+    loop (@io[0xFE03] - t0) < 300000 =>
+        gorev_onceligi(1) ~> (cell s)
+        guard s >= p[0] else =>
+            s ~> p[0]
+        [: end :]
+    [: end :]
+    gorev_on_alim_kapat()
+
+    print_pack("min:" as pack)
+    print_int(p[0])
+    print_nl()
+    print_pack("tab:" as pack)
+    0x200 ~> cell cek
+    (cek[0] + 128) ~> cell b
+    print_int(b[120])
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (metin, _) = kos(&gecici_derle("yaslandirma", kaynak), 9_000_000);
+    assert_eq!(
+        alan(&metin, "min:"),
+        1,
+        "sinif 3 gorev en az iki kademe tirmanmali:\n{metin}"
+    );
+    assert_eq!(
+        alan(&metin, "tab:"),
+        3,
+        "yaslandirma taban onceligi degistirmemeli:\n{metin}"
     );
 }
 
@@ -406,7 +551,7 @@ flow bekleyen() =>
 [: end :]
 
 entry main =>
-    alloc tablo[240] in @data
+    alloc tablo[256] in @data
     0x2000 ~> cell p
     0 ~> p[0]
     0 ~> p[1]
@@ -501,7 +646,7 @@ include "kutuphane/stdlib.flow"
 include "kutuphane/gorev.flow"
 
 entry main =>
-    alloc tablo[120] in @data
+    alloc tablo[128] in @data
     gorev_baslat(tablo, 1)
     gorev_on_alim_ac(2000)
     gorev_uyut(100000)
@@ -539,8 +684,9 @@ entry main =>
 /// geçişin kendisinden kısa olursa IRQ0 çizelgeleyicinin içinde yeniden kalkar
 /// ve hiçbir görev ilerleyemez.
 ///
-/// Yedi durumlu modelle bedel 208'den ~370'e çıktı: koşan görevin durumunun
-/// çevrilmesi, sarma denetimi ve sıranın blok adresinden geri hesaplanması.
+/// Bedel iki adımda 208'den 463'e çıktı: önce yedi durumlu model (koşan görevin
+/// durumunun çevrilmesi, sarma denetimi, sıranın blok adresinden geri
+/// hesaplanması) 370'e, sonra öncelik taraması ve yaşlandırma 463'e taşıdı.
 /// Bekleyen görev varken uyandırma taraması `O(görev)` kadar daha ekler.
 #[test]
 fn gorev_baglam_gecisi_olcusu() {
@@ -556,7 +702,7 @@ flow bekle() =>
 [: end :]
 
 entry main =>
-    alloc tablo[120] in @data
+    alloc tablo[128] in @data
     gorev_baslat(tablo, 1)
     @io[0xFE09] <~ 0
     ACMA
@@ -629,7 +775,7 @@ flow uzun() =>
 [: end :]
 
 entry main =>
-    alloc tablo[240] in @data
+    alloc tablo[256] in @data
     0x2000 ~> cell p
     0 ~> p[0]
     0 ~> p[1]

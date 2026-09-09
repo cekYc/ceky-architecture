@@ -4,7 +4,7 @@
 ön alımlı çok görevli bir işletim sistemine.**
 
 Bu belge projenin bugünkü hâlini ve oraya nasıl gelindiğini özetler. Ayrıntılı
-gerekçeler — 196 karar kaydının tam metni — [README.md](README.md) içindedir;
+gerekçeler — 203 karar kaydının tam metni — [README.md](README.md) içindedir;
 bu rapor onları gruplayıp aralarındaki bağı kurar. v1.0 raporu
 ([RAPOR.md](RAPOR.md)) ilk 90 kararın anlık görüntüsüdür ve tarihsel kayıt
 olarak duruyor.
@@ -15,18 +15,18 @@ olarak duruyor.
 
 | Ölçüt | Değer |
 | --- | ---: |
-| Karar kaydı (ADR) | 196 |
+| Karar kaydı (ADR) | 203 |
 | Rust kaynağı | 22 064 satır (39 dosya) |
-| `.flow` kaynağı | 3 917 satır |
+| `.flow` kaynağı | 4 027 satır |
 | `.ceky` montaj örnekleri | 508 satır |
 | Verilog (RTL + testbench) | 2 424 satır |
-| Test | 491 birim/entegrasyon + 1 doküman testi |
-| Bağımlılıksız çekirdek | `--no-default-features`: 471 test, sıfır bağımlılık |
+| Test | 493 birim/entegrasyon + 1 doküman testi |
+| Bağımlılıksız çekirdek | `--no-default-features`: 473 test, sıfır bağımlılık |
 | Komut kümesi | 32 opcode |
 | MMIO yazmacı | 47 |
-| Masaüstü çekirdeği | 12 541 sözcük |
+| Masaüstü çekirdeği | 12 851 sözcük |
 | Maske ROM (IPL) | 76 sözcük |
-| Bağlam geçişi | 369 komut (bekleyen görev yokken) |
+| Bağlam geçişi | 463 komut (bekleyen görev yokken) |
 
 Makine `ceky baslat sistem.img` ile **ana bilgisayarın belleğe hiçbir
 müdahalesi olmadan** açılıyor: maske ROM diski okuyor, işletim sistemini DMA
@@ -267,24 +267,36 @@ verilen yeni vektör (5) bunu "görev bitti" olarak ele alıyor. Alternatif,
 yığına bir çıkış tıkacının adresini koymaktı — ama o adres de dilde ifade
 edilemiyordu.
 
-Ölçüm: bağlam geçişi 369 komut, masaüstünün kullandığı 20000 komutluk dilimde
+Ölçüm: bağlam geçişi 463 komut, masaüstünün kullandığı 20000 komutluk dilimde
 ~%2 ek yük. Taban periyot bir kilitlenmeyle bulundu — 50 komutluk dilimde IRQ0
 çizelgeleyicinin içinde yeniden kalkıyor ve hiçbir görev tek komut bile
 yürütemiyor.
 
-Görev durumu sonradan ikiliden yediye çıktı (`BOS`, `HAZIR`, `KOSUYOR`,
+Çizelgeleme sonradan iki kez daha derinleşti. Önce görev durumu ikiliden
+yediye çıktı (`BOS`, `HAZIR`, `KOSUYOR`,
 `BLOKLU_DISK`, `BLOKLU_AG`, `UYKU`, `ZOMBI`). Sebep ölçülebilir bir israftı:
 aygıt bekleyen bir görev 20 000 komutluk dilimini yoklama döngüsünde
 harcıyordu. Çizelgeleyici artık yalnızca `HAZIR` görevleri sıraya alıyor,
 uyandırma taraması bekleyen yokken hiç koşmuyor ve `gorev_birak` kalan dilimi
 zamanlayıcı sayacını 1'e çekerek bırakıyor — ayrı bir "çizelgele" komutu
 eklenmedi. Kazanç `ornekler/uyuyan_gorev.flow` ile ölçülüyor: aynı duvar saati
-boyunca canlı iki görevden uykucu olan, yoğun olanın %8'i kadar komut
+boyunca canlı iki görevden uykucu olan, yoğun olanın %12'si kadar komut
 yürütüyor.
+
+Sonra dört öncelik sınıfı ve yaşlandırma geldi. Seçim tek geçişlidir: aynı
+tarama hem `AC_KALMA_DILIMI` sayaçlarını işletir hem en küçük `ONCELIK_ETKIN`
+değerini bulur. Şartnamenin verdiği model burada bir hata taşıyordu — seçim
+kesin küçüktür ve tarama tablonun başından başlıyordu, dolayısıyla sınıf 0'a
+tırmanan bir görev PID 0 ile berabere kalıp hiçbir zaman seçilemezdi; açlık
+önleme açlık üretirdi. Tarama aktif görevin bir sonrasından başlatıldı.
+
+Ölçüm: aynı gövdeyi koşan üç görev sınıf 1/2/3'te sırasıyla 1 020 970 /
+407 378 / 202 650 komut yürütüyor — öncelik sıraya yansıyor, en düşük sınıf
+aç kalmıyor.
 
 Aynı çekirdek **RTL'de de koşuyor.** `donanim/cekirdek.v`'ye kesme birimi
 eklendi ve `coklu_gorev` programı Verilog'da altın modelle bit-tam aynı
-sonucu veriyor: 171 478 komut, 141 bayt, paylaşılan günlükteki yarış deliğine
+sonucu veriyor: 174 528 komut, 141 bayt, paylaşılan günlükteki yarış deliğine
 kadar. İki tasarım kararı öykünücüden ayrıldı ve ikisi de RTL'in fiziksel
 kısıtından geliyor — zamanlayıcı çevrim değil **komut** sayıyor (çevrim sayısı
 iki gerçeklemede farklı, dolayısıyla eşdeğerliği imkânsız kılardı) ve dökülme
@@ -362,8 +374,11 @@ testleri pencere açmaz.
 - **Ekran kilidi zorlayıcı değil.** İşlemcide kullanıcı/denetçi ayrımı yok; bir
   konuğun VPU yazmaçlarına yazması engellenemez. Sözleşme kural olarak yazıldı:
   ekranı çizen tek süreç PID 0'dır, başkası mesaj kuyruğuna bırakır.
-- **Çizelgelemede öncelik yok.** Sabit dilimli round-robin; uyku, bloklama ve
-  gönüllü çekilme var ama tüm hazır görevler eşit sırada.
+- **Öncelik dört sınıf ve tek boyut.** Sınıf içi sıralama round-robin; gerçek
+  zamanlı garanti, son teslim tarihi veya CPU payı kotası yok.
+- **Masaüstü kritik sınıfta.** Render döngüsü konuğun sekiz katı CPU alıyor;
+  `kos COLLATZ` duvar saati 4,3 milyondan ~17 milyon komuta çıktı. Politika
+  tek çağrıyla değişir.
 - **Bloklama öykünücüde gecikme kazandırmıyor.** Disk ve WNIC aktarımları
   atomiktir; bekleyen görev bir sonraki taramada zaten hazır bulunur. Ölçülebilir
   kazanç `UYKU` durumundadır.
@@ -388,7 +403,7 @@ testleri pencere açmaz.
 ## 7. Kapanış
 
 Projenin karakteri tek bir cümlede toplanabilir: **donanımın söylediği,
-şartnamenin söylediğinden önce gelir.** 196 kararın en az yirmisi, bir
+şartnamenin söylediğinden önce gelir.** 203 kararın en az yirmisi, bir
 belgenin iddia ettiği şeyin ölçüldüğünde tutmadığını gösterip yerine ölçülebilir
 bir alternatif koyuyor. Sıfır dökülme sözü de, W^X garantisi de, özerk açılışın
 "ana bilgisayar hiç dokunmadı" iddiası da bu yüzden test edilebilir birer olgu

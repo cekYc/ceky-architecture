@@ -105,11 +105,16 @@ flow delik_sayisi() -> (cell n) =>
 [: end :]
 
 entry main =>
-    alloc tablo[360] in @data
+    alloc tablo[384] in @data
     0x2000 ~> cell p
     0 ~> p[0]
 
     gorev_baslat(tablo, 3)
+    -- Bu gorev yalnizca cocuklarini yokluyor. PID 0'in varsayilani seviye
+    -- 0'dir (kritik/etkilesim); orada kalsaydi bos bir dongu icin CPU'yu
+    -- tutar ve asil isi yapan gorevleri acliga iterdi. Arka plan sinifina
+    -- cekiliyor -- yoklayan bir gozetmen kritik degildir.
+    gorev_oncelik_kur(0, 3)
     gorev_kur(1, akis_adresi(gorev_a), 0x2400, 0x2800)
     gorev_kur(2, akis_adresi(gorev_b), 0x2C00, 0x2E00)
     gorev_on_alim_ac(2000)

@@ -87,9 +87,9 @@
 --   ws[296]      mikro-VM sonuc hucresi
 --   ws[297..301] ag istegi icin sonlandirilmis URL tamponu
 --   ws[302]      CekyFS C-FAT onbellek durumu (0 bos, yuklu sektor + 1)
---   ws[303..542] gorev tablosu: 2 gorev x 120 sozcuk (bkz. kutuphane/gorev.flow)
---   ws[543..576] konuk mesaj kuyrugu: 2 baslik + 32 glif (kutuphane/mesaj.flow)
---   ws[577]      konuk ciktisinin yazildigi sutun
+--   ws[303..558] gorev tablosu: 2 gorev x 128 sozcuk (bkz. kutuphane/gorev.flow)
+--   ws[559..592] konuk mesaj kuyrugu: 2 baslik + 32 glif (kutuphane/mesaj.flow)
+--   ws[593]      konuk ciktisinin yazildigi sutun
 --
 -- Gorev tablosu ayri bir `alloc` degil, calisma alaninin kuyrugudur: ikinci
 -- bir taban adresi cizelgeleyiciye sabit bir adresten verilmek zorunda ve
@@ -503,14 +503,14 @@ flow komut_kos(cell ws, cell o) =>
 -- yalnizca masaustunun elindedir; konuk buraya glif birakir, cizen odur.
 flow konuk_glifi_yaz(cell ws, cell g) =>
     ws[133] ~> cell o
-    guard (g != 10) & (ws[577] < 20) else =>
+    guard (g != 10) & (ws[593] < 20) else =>
         konsol_kaydir(ws, o)
         satir_temizle(ws, o + 27)
-        0 ~> ws[577]
+        0 ~> ws[593]
     [: end :]
     guard g == 10 else =>
-        satir_glif_kur(ws, o + 27, ws[577], g)
-        (ws[577] + 1) ~> ws[577]
+        satir_glif_kur(ws, o + 27, ws[593], g)
+        (ws[593] + 1) ~> ws[593]
     [: end :]
 [: end :]
 
@@ -1556,7 +1556,7 @@ flow kareyi_ciz(cell ws) =>
 [: end :]
 
 entry main =>
-    alloc ws[578] in @data
+    alloc ws[594] in @data
     vpu_ac()
     masa_baslat(ws)
 
@@ -1567,8 +1567,8 @@ entry main =>
     -- masaustunun tek basina davranisi bit birebir eskisiyle ayni kalir ve
     -- cizelgeleyicinin bedeli hic odenmez.
     gorev_baslat(ws + 303, 2)
-    mesaj_kuyrugu_kur(ws + 543, 32)
-    0 ~> ws[577]
+    mesaj_kuyrugu_kur(ws + 559, 32)
+    0 ~> ws[593]
 
     -- Sonlu kare: penceresiz kosuda da deterministik olarak sonlanir.
     --

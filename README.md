@@ -27,7 +27,7 @@ bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 491 birim testi + 1 doküman testi
+cargo test                            # 493 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -510,6 +510,15 @@ kalanı yazılımındır:
 | `+117` | Görevin sebep olduğu toplam dökülme |
 | `+118` | `ENGEL_ARG` — uykuda kalan komut / beklenen aygıt işlemi |
 | `+119` | `BEKLEME_KODU` — aygıtın döndürdüğü durum kodu |
+| `+120` | `ONCELIK_TABAN` — doğumda verilen kalıcı sınıf (0..3) |
+| `+121` | `ONCELIK_ETKIN` — yaşlandırmadan sonraki anlık öncelik |
+| `+122` | `AC_KALMA_DILIMI` — CPU alamadan geçen ardışık döngü |
+
+Blok 120 sözcükten **128**'e çıktı. Şartname öncelik alanlarını `+114..+116`'ya
+koyuyordu ama o üç hücre `__arena_ptr`, giriş adresi ve komut sayacı
+tarafından tutuluyor; 120 sözcüklük blokta boş hücre kalmamıştı. 128 ayrıca
+ikinin kuvvetidir: blok adresi artık çarpma değil kaydırma
+(`taban + pid << 7`), sıra da bölme değil kaydırmayla geri hesaplanıyor.
 
 `+113` ve `+114` isteğe bağlı değildir. `__cerceve_ptr` (0x0204) ve
 `__arena_ptr` (0x0300) **tek** küresel hücrelerdir; iki görev onları paylaşsa
@@ -537,6 +546,42 @@ zaman dilimini bir yoklama döngüsünde harcıyordu. Yedi duruma ayrıldı:
 sınamasıyla atlanır. Koşan görev arama başında `HAZIR`'a döndürülür, böylece
 "tek koşabilir görev kaldı" hâli kendiliğinden doğru çalışır — arama tam tur
 atıp ona geri döner.
+
+### Öncelik sınıfları ve yaşlandırma
+
+Küçük sayı yüksek öncelik demektir:
+
+| Sınıf | Ad | Kullanım |
+| --- | --- | --- |
+| 0 | Kritik / etkileşim | Masaüstü çekirdeği (PID 0), girdi işleyicileri |
+| 1 | Yüksek / G/Ç | Aygıt bloklamasından yeni uyanan görev |
+| 2 | Normal | Varsayılan kullanıcı süreci |
+| 3 | Arka plan | CPU yoğun hesaplama |
+
+Seçim tek geçişlidir: tarama hem yaşlandırmayı yapar hem en küçük
+`ONCELIK_ETKIN` değerini bulur. Seçimin durumu yerel değil küresel
+(`cek[13]` en iyi öncelik, `cek[14]` en iyi blok) — dördüncü bir yerel pencere
+zirvesini sekizin üstüne çıkarır ve çizelgeleyicinin kendisi dökülürdü.
+
+**Açlık önleme.** Seçilmeyen her `HAZIR` görevin `AC_KALMA_DILIMI` sayacı
+artar; 4'e ulaşınca `ONCELIK_ETKIN` bir kademe yükselir ve sayaç sıfırlanır.
+Görev koştuğu an önceliği tabanına geri düşer. Sınıf 3 bir görev en geç
+3 × 4 = 12 döngüde sınıf 0'a tırmanır.
+
+Aygıt bloklamasından uyanan görev ayrıca sınıf 1'e terfi eder: tamponunu
+hızlıca boşaltması gerekiyor. O da koştuğu an tabanına döner.
+
+**Şartnamedeki açlık hatası.** Şartname seçimi `ONCELIK_ETKIN < en_iyi` ile
+yapıyor ve taramayı tablonun başından başlatıyordu. Sınıf 0'a tırmanan bir
+görev PID 0 ile berabere kalır ve **hiçbir zaman seçilemezdi** — açlık önleme
+tam olarak önlemeye çalıştığı şeyi üretirdi. Tarama burada aktif görevin bir
+sonrasından başlıyor, dolayısıyla eşit öncelikliler arasında sıra dönüyor.
+
+| Akış | İşlev |
+| --- | --- |
+| `gorev_oncelik_kur(pid, sinif)` | Taban ve anlık önceliği kurar |
+| `gorev_onceligi(pid)` | Anlık (yaşlandırılmış) öncelik |
+| `gorev_aclik_dilimi(pid)` | CPU alamadan geçen ardışık döngü |
 
 ### Gönüllü çekilme ve askıya alma
 
@@ -588,7 +633,7 @@ dönüş yığını boş, `SK` = giriş, `IE` = 1) ve ilk zamanlayıcı kesmesin
 
 | Ölçü | Değer |
 | --- | --- |
-| Bağlam geçişi (bekleyen yokken) | **369 komut** (kaydet + seç + muhasebe + yükle) |
+| Bağlam geçişi (bekleyen yokken) | **463 komut** (kaydet + yaşlandır + seç + muhasebe + yükle) |
 | Uyandırma taraması | Bekleyen varken görev başına birkaç on komut |
 | Taban zaman dilimi | 2000 komut (`gorev_on_alim_ac` alttan kırpar) |
 | Masaüstünün kullandığı dilim | 20000 komut (~%1 ek yük) |
@@ -600,8 +645,9 @@ makine kilitlendi. Zaman dilimi geçişin kendisinden kısa olunca IRQ0
 çizelgeleyicinin içinde yeniden kalkıyor, `KDON`'dan sonra hemen tekrar
 dallanıyor ve hiçbir görev tek komut bile yürütemiyor.
 
-Geçiş maliyeti ikili modeldeki 208'den 369'a çıktı: koşan görevin durumunun
-çevrilmesi, sarma denetimi ve sıranın blok adresinden geri hesaplanması. Taban
+Geçiş maliyeti iki adımda 208'den 463'e çıktı: önce yedi durumlu model (koşan
+görevin durumunun çevrilmesi, sarma denetimi, sıranın blok adresinden geri
+hesaplanması) 369'a, sonra öncelik taraması ve yaşlandırma 463'e taşıdı. Taban
 periyot da bu yüzden 1000'den 2000'e alındı.
 
 **Çizelgeleyici hâlâ dökülmüyor** ve bu ucu ucuna sağlandı. `cizelge_sec` üç
@@ -612,6 +658,42 @@ adresinden geri hesaplanıyor. Görev tablosunun bitiş adresi de bu yüzden ayr
 bir küresel (`cek[11]`): sarma denetimi onsuz bir çarpma, çarpma da pencerede
 bir yuva daha ister.
 
+### Öncelik gerçekten sıraya yansıyor mu?
+
+Aynı gövdeyi koşan iki görev, tek farkları öncelik sınıfı. Ölçüm gözetmen de
+dâhil (o da bir görev ve sınıf 2'de):
+
+| Görev | Sınıf | Yürüttüğü komut |
+| --- | --- | --- |
+| PID 1 | 1 | 1 020 970 |
+| PID 0 (gözetmen) | 2 | 407 378 |
+| PID 2 | 3 | 202 650 |
+
+İki iddia birlikte sınanıyor. Yalnızca oran sınansaydı yaşlandırmayı tamamen
+kaldırmak testi geçerdi; yalnızca alt sınır sınansaydı önceliği yok saymak
+geçerdi. Sınıf 3 görev en düşük payı alıyor ama **aç kalmıyor**.
+
+Yaşlandırmanın kendisi ayrı ölçülüyor: gözetmen koşu boyunca gördüğü en düşük
+`ONCELIK_ETKIN` değerini saklıyor. Ölçülen değer 1 — sıfır değil, çünkü sınıf
+0'a terfi ile seçilme aynı tarama geçişinde oluyor ve sınıf 0 dışarıdan hiç
+gözlemlenemiyor.
+
+### Masaüstünde bunun bedeli
+
+`gorev_baslat` PID 0'ı sınıf 0'a koyar (şartname: kritik/etkileşim) ve
+`gorev_kur` konukları sınıf 2'ye. Masaüstünün render döngüsü hiç bitmediği
+için konuk sekiz döngüden birini alıyor:
+
+| | İşbirlikçi | Round-robin | Öncelikli |
+| --- | --- | --- | --- |
+| `kos COLLATZ` duvar saati | ~2,1 M | ~4,3 M | **~17 M** komut |
+
+Konuğun kendi işi değişmiyor (2,13 M komut); değişen, ona düşen paydır. Render
+döngüsünü kritik sınıfa koymanın doğrudan bedeli budur ve tek çağrıyla
+değişir — `gorev_oncelik_kur(0, 2)` eski dengeyi geri getirir. Yoklama yapan
+bir gözetmen için doğru sınıf zaten 3'tür; `ornekler/coklu_gorev.flow` ve
+`ornekler/uyuyan_gorev.flow` kendi PID 0'larını böyle çekiyor.
+
 ### Uyku gerçekten dilim kazandırıyor mu?
 
 `ornekler/uyuyan_gorev.flow` iki görevi aynı duvar saati boyunca canlı tutar.
@@ -619,18 +701,18 @@ Biri hep hesaplar, diğeri az iş yapıp `gorev_uyut(6000)` ile çekilir:
 
 ```
 $ ceky kos uyuyan_gorev.bin
-yog:177316
-uyk:13853
-bag:206
+yog:208461
+uyk:24889
+bag:174
 ```
 
 Sayılar görevlerin **gerçekten yürüttüğü** komutlardır (çizelgeleyici her
 geçişte donanım sayacının artışını kesilen görevin bloğunda biriktirir). Uyku
-olmasaydı round-robin ikisine de yaklaşık eşit dilim verirdi; uykucu %8'inde
+olmasaydı round-robin ikisine de yaklaşık eşit dilim verirdi; uykucu %12'sinde
 kalıyor.
 
 Bir muhasebe ayrıntısı: geçişin kendi maliyeti, kesilen değil **sonraki**
-göreve yazılır (sayaç çizelgeleyicinin içinde güncelleniyor). Uykucunun 13 853
+göreve yazılır (sayaç çizelgeleyicinin içinde güncelleniyor). Uykucunun 24 889
 komutunun büyük kısmı kendi işi değil, uyandığı ~20 dilimin geçiş bedelidir.
 
 ### Görev başına muhasebe
@@ -688,7 +770,7 @@ terminal penceresine yazar.
 Çekirdek yalnızca öykünücüde değil, `donanim/` altındaki Verilog uygulamasında
 da koşuyor. `cekirdek.v`'ye kesme birimi eklendi (IE, IRQ0 gönderimi, `KDON`,
 `SISTEM`, vektör 5, bağlam serileştirme), `bellek.v`'ye zamanlayıcı bloğu ve
-kesme çerçevesi penceresi. `coklu_gorev` programı RTL'de **171 478 komut**
+kesme çerçevesi penceresi. `coklu_gorev` programı RTL'de **174 528 komut**
 yürütüp 141 baytı altın modelle bit-tam aynı basıyor — paylaşılan günlükteki
 yarış deliğine kadar.
 
@@ -697,8 +779,8 @@ geliyor:
 
 - **Zamanlayıcı çevrim değil komut sayar.** Aynı program iki gerçeklemede
   farklı çevrim sayısında koşar; çevrim tabanlı bir sayaç farklı komutta
-  keserdi. 3 çevrimlik bellek gecikmesiyle `coklu_gorev` 1 051 005 yerine
-  1 603 449 çevrim sürüyor ama aynı 171 478 komutu yürütüyor.
+  keserdi. 3 çevrimlik bellek gecikmesiyle `coklu_gorev` 1 069 327 yerine
+  1 633 648 çevrim sürüyor ama aynı 174 528 komutu yürütüyor.
 - **Dökülme ve dönüş yığını kopyalanmaz, taşınır.** 256 dönüş + 3 584 dökülme
   sözcüğü için gölge yazmaç yok; tahliyede taban gösterge kayar, `KDON`'da geri
   konur. Kesme yordamı kesilen görevin verisinin üstüne değil ardına yazar.
@@ -711,9 +793,9 @@ Masaüstü olmadan, üç görevle:
 
 ```
 $ ceky kos coklu_gorev.bin
-AAABBBAAABBBAABBAAABBBAABBAAABBBAAABBBAABBAAABBBAABB...
-gec:46
-bag:72
+AAABBBAABBAABBAABBAABBAABBAABB AABBBAABBAABBAABBAABB...
+gec:56
+bag:73
 yar:1
 ```
 
@@ -3316,15 +3398,15 @@ dökülme sayacı koşu sonunda **0**'dır.
      gerekçesi "`.flow` programları kesme kullanmaz" idi ve ön alım o
      gerekçeyi düşürdü. Birim sonradan eklendi: `IE`, IRQ0 gönderimi,
      zamanlayıcı bloğu, tam tahliye, `KDON`, `SISTEM`, vektör 5 ve bağlam
-     serileştirme. `coklu_gorev` artık RTL'de de koşuyor — 171 478 komut,
+     serileştirme. `coklu_gorev` artık RTL'de de koşuyor — 174 528 komut,
      141 bayt, altın modelle bit-tam aynı (kararlar 182-188).
 
 182. **RTL zamanlayıcısı çevrim değil komut sayıyor.** Çevrim tabanlı bir
      sayaç eşdeğerliği imkânsız kılardı: aynı program öykünücüde ve RTL'de
      farklı çevrim sayısında koşar, dolayısıyla farklı komutta kesilirdi.
      `komut_bitti` darbesi çekirdekten gelir. Ölçüm bunu doğruluyor: 3
-     çevrimlik bellek gecikmesiyle `coklu_gorev` 1 051 005 yerine 1 603 449
-     çevrim sürüyor ama **aynı 171 478 komutu** yürütüyor ve aynı baytları
+     çevrimlik bellek gecikmesiyle `coklu_gorev` 1 069 327 yerine 1 633 648
+     çevrim sürüyor ama **aynı 174 528 komutu** yürütüyor ve aynı baytları
      basıyor.
 
 183. **RTL'de dökülme ve dönüş yığını kopyalanmıyor, taşınıyor.** Öykünücünün
@@ -3427,6 +3509,52 @@ dökülme sayacı koşu sonunda **0**'dır.
      durum oluşur ve çizelgeleyicinin `KDON` ile döneceği yer kalmazdı.
      Ayrı bir boş görev, kod adresi ve bir PID daha isterdi; masaüstü
      çekirdeği beklerken zaten girdiyi yokluyor ve ekranı tazeliyor.
+
+197. **Görev bloğu 120'den 128 sözcüğe çıktı.** Şartname öncelik alanlarını
+     "kullanılmayan `+114..+116`"ya koyuyordu; o üç hücre `__arena_ptr`,
+     giriş adresi ve komut sayacı tarafından tutuluyor ve 120 sözcüklük
+     blokta boş hücre kalmamıştı. 128 ikinin kuvveti olduğu için ayrıca
+     kazanç: blok adresi çarpma değil kaydırma, sıra da bölme değil
+     kaydırmayla geri hesaplanıyor.
+
+198. **Şartnamenin açlık önleme modeli açlık üretiyordu.** Seçim
+     `ONCELIK_ETKIN < en_iyi` ile yapılıyor ve tarama tablonun başından
+     başlıyordu: sınıf 0'a tırmanan bir görev PID 0 ile berabere kalır ve
+     hiçbir zaman seçilemezdi. Tarama aktif görevin bir sonrasından
+     başlatıldı — eşit öncelikliler arasında sıra dönüyor ve tırmanan görev
+     bir sonraki turda PID 0'dan önce görülüyor.
+
+199. **Seçim durumu küresellerde tutuluyor.** "En iyi öncelik" ve "en iyi
+     blok" yerel olsaydı `cizelge_sec` beş yerele çıkar, pencere zirvesi
+     sekizi aşar ve çizelgeleyicinin kendisi dökülürdü — karar 193'te bir kez
+     bu duvara toslanmıştı. `cek[13]` ve `cek[14]` bu yüzden var; şartname de
+     aynı çözümü öneriyordu.
+
+200. **Tarama artık erken çıkmıyor.** Round-robin ilk `HAZIR` görevi bulunca
+     duruyordu; öncelikli seçim en küçüğü aramak zorunda, dolayısıyla tabloyu
+     sonuna kadar geziyor. Maliyet bunun için ödendi: geçiş 369'dan 463
+     komuta çıktı. Şartname 4 görev için ~425 tahmin ediyordu; ölçülen değer
+     tek görevli tabloda 463.
+
+201. **Aygıttan uyanan görev sınıf 1'e terfi ediyor.** Şartnamenin sınıf
+     tanımı ("G/Ç'den yeni uyanan") bir durum değil bir olaydır; uyandırma
+     taraması `ONCELIK_ETKIN`'i 1 yapıyor, görev koştuğu an tabanına dönüyor.
+     Tabanı zaten 0 olan bir görev düşürülmüyor.
+
+202. **Sınıf 0'a terfi dışarıdan gözlemlenemiyor.** Terfi ile karşılaştırma
+     aynı tarama geçişinde, terfi önce yapılıyor: sınıf 1'den 0'a çıkan görev
+     o geçişte seçiliyor ve önceliği hemen tabanına dönüyor. Yaşlandırma
+     testi bu yüzden "en düşük gözlemlenen değer 1" diyor, 0 değil — ölçüm
+     modeli düzeltildi, mekanizma değil.
+
+203. **Masaüstünün render döngüsünü kritik sınıfa koymanın bedeli ölçüldü.**
+     `gorev_baslat` PID 0'ı sınıf 0'a koyuyor (şartname böyle diyor) ve konuk
+     sınıf 2'de kalıyor; konuk sekiz döngüden birini alıyor ve `kos COLLATZ`
+     duvar saati 4,3 milyondan ~17 milyon komuta çıkıyor. Konuğun kendi işi
+     değişmiyor (2,13 milyon). Test bütçeleri buna göre büyütüldü. Karar
+     bilinçli: politika tek çağrıyla değişir (`gorev_oncelik_kur(0, 2)`) ve
+     yoklama yapan gözetmenler için doğru sınıf zaten 3'tür — iki örnek
+     programda kendi PID 0'ları böyle çekiliyor.
 
 ## Yığın penceresi
 

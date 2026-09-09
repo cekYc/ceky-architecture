@@ -22,7 +22,7 @@
 --   dokulme yigini ve donus yigini bosaltilir; cizelgeleyici daima derinlik
 --   0'da uyanir ve `KDON` ucunu de geri getirir.
 --
--- GOREV BLOGU (120 sozcuk)
+-- GOREV BLOGU (128 sozcuk)
 --   +0..111  donanim TCB'si -- bicimini 0xFE07/0xFE08 dayatir
 --     +0     SK            +1  tos_ptr        +2..9  pencere sozcukleri
 --     +10    dokulme boyu  +11 donus boyu     +12    pencere derinligi
@@ -37,6 +37,30 @@
 --   +117     gorevin sebep oldugu toplam dokulme
 --   +118     ENGEL_ARG   uykuda kalan komut / beklenen aygit islemi
 --   +119     BEKLEME_KODU aygitin dondurdugu durum kodu
+--   +120     ONCELIK_TABAN   dogumda verilen kalici sinif (0..3)
+--   +121     ONCELIK_ETKIN   yaslandirmadan sonraki anlik oncelik (0..3)
+--   +122     AC_KALMA_DILIMI HAZIR'ken CPU alamadan gecen ardisik dongu
+--   +123..127 rezerve
+--
+-- ONCELIK SINIFLARI (kucuk sayi = yuksek oncelik)
+--   0 Kritik/Etkilesim  masaustu cekirdegi (PID 0)
+--   1 Yuksek/GC         aygit bloklamasindan yeni uyanan gorev
+--   2 Normal            varsayilan kullanici sureci
+--   3 Arka plan         CPU yogun hesaplama
+--
+-- ACLIK ONLEME. Statik onceliksiz bir sistemde seviye 3 sonsuza dek ac
+-- kalabilir. Her cizelgeleme dongusunde secilmeyen her HAZIR gorevin
+-- AC_KALMA_DILIMI'si artar; 4'e ulasinca ONCELIK_ETKIN bir kademe yukselir
+-- ve sayac sifirlanir. Gorev kostugu an ONCELIK_ETKIN tabana geri duser.
+-- Seviye 3 bir gorev en gec 3 x 4 = 12 dilim sonra seviye 0'a tirmanir.
+--
+-- SARTNAMEDEKI ACLIK HATASI. Sartname secimi `ONCELIK_ETKIN < en_iyi` ile
+-- yapiyor ve tarama tablonun basindan basliyordu; seviye 0'a tirmanan bir
+-- gorev PID 0 ile berabere kalir ve **hicbir zaman secilemezdi** -- aclik
+-- onleme kendi onlemeye calistigi seyi uretirdi. Tarama burada aktif
+-- gorevin bir sonrasindan basliyor: esit oncelikliler arasinda sira doner,
+-- dolayisiyla seviye 0'a tirmanan gorev bir sonraki turda PID 0'dan once
+-- goruluyor.
 --
 -- GOREV DURUMLARI
 --   0 BOS            blok tahsis edilmemis
@@ -56,7 +80,7 @@
 -- koyuyordu ve blogu 114 sozcuk sayiyordu. O iki ofset burada DURUM ve
 -- __cerceve_ptr tarafindan tutuluyor -- ikisi de calisan kodun temeli.
 -- Yeni alanlar blogun zaten rezerve olan son iki sozcugune yerlesti; blok
--- 120 sozcuk kaldi.
+-- blok 120 sozcuktu.
 --
 -- CEKIRDEK KURESELLERI (0x0200'den baslar)
 --   Kesme yordami parametre alamaz; durumu sabit adreslerden okumak zorunda.
@@ -76,8 +100,14 @@
 --   cek[8] = 0x0208  mesaj kuyrugunun adresi (bkz. kutuphane/mesaj.flow)
 --   cek[9] = 0x0209  mesaj kuyrugunun kapasitesi
 --   cek[10] = 0x020A son zaman diliminde gecen komut sayisi (uyku muhasebesi)
---   cek[11] = 0x020B gorev tablosunun bitis adresi (tablo + sayi * 120)
+--   cek[11] = 0x020B gorev tablosunun bitis adresi (tablo + sayi * 128)
 --   cek[12] = 0x020C bekleyen (BLOKLU veya UYKU) gorev sayisi
+--   cek[13] = 0x020D taramada bulunan en kucuk ONCELIK_ETKIN
+--   cek[14] = 0x020E secilen gorev blogunun adresi (0 = bulunamadi)
+--
+-- Secim durumu kuresellerde cunku `cizelge_sec` uc yerelden fazlasini
+-- tasiyamiyor: dorduncu yerel pencere zirvesini sekizin ustune cikariyor ve
+-- cizelgeleyicinin kendisi dokulmeye basliyor (bkz. karar 193).
 --
 -- Tablo sonu ayri bir kuresel cunku cizelgeleyicinin sarma denetimi onsuz bir
 -- carpma ister ve o carpma pencerede bir yuva daha tutar. Sekiz yuvalik
@@ -103,7 +133,7 @@ include "kutuphane/mesaj.flow"
 -- PID'in gorev blogunun adresi.
 flow gorev_blogu(cell pid) -> (cell a) =>
     0x200 ~> cell cek
-    yield (cek[0] + (pid * 120))
+    yield (cek[0] + (pid << 7))
 [: end :]
 
 -- Cekirdegi kurar: tabloyu bosaltir ve PID 0'i calisan gorev ilan eder.
@@ -125,16 +155,22 @@ flow gorev_baslat(cell tablo, cell sayi) =>
     0 ~> cek[8]
     0 ~> cek[9]
     0 ~> cek[10]
-    (tablo + (sayi * 120)) ~> cek[11]
+    (tablo + (sayi << 7)) ~> cek[11]
     0 ~> cek[12]
+    4 ~> cek[13]
+    0 ~> cek[14]
     0 ~> cell i
-    loop i < (sayi * 120) =>
+    loop i < (sayi << 7) =>
         0 ~> tablo[i]
         i + 1 ~> i
     [: end :]
     2 ~> tablo[112]
     cek[4] ~> tablo[113]
     cek[256] ~> tablo[114]
+    -- PID 0 seviye 0'dir: masaustu cekirdegi ve bos gorev.
+    0 ~> tablo[120]
+    0 ~> tablo[121]
+    0 ~> tablo[122]
 [: end :]
 
 -- Zaman dilimini kurar ve on alimi acar.
@@ -145,9 +181,9 @@ flow gorev_baslat(cell tablo, cell sayi) =>
 -- surumde periyot 50 verilmisti ve makine tam boyle kilitlendi.
 --
 -- Sinir 1000'den 2000'e cikti. Olculen gecis maliyeti bekleyen gorev yokken
--- 369 komut (ikili durum modelinde 208'di); bekleyen varsa uyandirma taramasi
--- tablodaki her gorev icin birkac on komut daha ekler -- tek gorevli tabloda
--- tarama hep kosarken 438 olculmustu. Sinir sessizce uygulanir: hatayi
+-- 463 komut: ikili durum modelinde 208, yedi durumlu modelde 369, oncelik
+-- taramasi ve yaslandirmayla 463. Bekleyen varsa uyandirma taramasi tablodaki
+-- her gorev icin birkac on komut daha ekler. Sinir sessizce uygulanir: hatayi
 -- bildirecek bir yol yok, kilitlenmek ise en kotu sonuc.
 flow gorev_on_alim_ac(cell periyot) =>
     periyot ~> cell p
@@ -189,7 +225,7 @@ flow gorev_on_alim_kapat() =>
 flow gorev_kur(cell pid, cell giris, cell cerceve, cell arena) =>
     gorev_blogu(pid) ~> (cell b)
     0 ~> cell i
-    loop i < 120 =>
+    loop i < 128 =>
         0 ~> b[i]
         i + 1 ~> i
     [: end :]
@@ -201,12 +237,39 @@ flow gorev_kur(cell pid, cell giris, cell cerceve, cell arena) =>
     giris ~> b[115]
     0 ~> b[118]
     0 ~> b[119]
+    -- Varsayilan sinif: normal kullanici sureci.
+    2 ~> b[120]
+    2 ~> b[121]
+    0 ~> b[122]
 [: end :]
 
 -- Gorevin durumu (yukaridaki yedi degerden biri).
 flow gorev_durumu(cell pid) -> (cell d) =>
     gorev_blogu(pid) ~> (cell b)
     yield (b[112])
+[: end :]
+
+-- Gorevin oncelik sinifini kurar (0 en yuksek, 3 en dusuk).
+--
+-- Hem taban hem anlik oncelik yazilir: yaslandirma sayaci da sifirlanir,
+-- yoksa gorev daha ilk dongude terfi edebilirdi.
+flow gorev_oncelik_kur(cell pid, cell seviye) =>
+    gorev_blogu(pid) ~> (cell b)
+    seviye ~> b[120]
+    seviye ~> b[121]
+    0 ~> b[122]
+[: end :]
+
+-- Gorevin o anki (yaslandirilmis) onceligi.
+flow gorev_onceligi(cell pid) -> (cell s) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[121])
+[: end :]
+
+-- Gorevin CPU alamadan bekledigi ardisik cizelgeleme dongusu sayisi.
+flow gorev_aclik_dilimi(cell pid) -> (cell n) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[122])
 [: end :]
 
 -- Gorevin bekledigi aygitin dondurdugu durum kodu.
@@ -296,7 +359,7 @@ flow gorev_birak() =>
 flow gorev_blokla(cell durum, cell arg) =>
     0x200 ~> cell cek
     guard cek[2] == 0 else =>
-        (cek[0] + (cek[2] * 120)) ~> cell b
+        (cek[0] + (cek[2] << 7)) ~> cell b
         durum ~> b[112]
         arg ~> b[118]
         0 ~> b[119]
@@ -363,6 +426,11 @@ flow cizelge_uyandir() =>
                     @io[0xFE13] ~> b[119]
                     1 ~> b[112]
                     (cek[12] - 1) ~> cek[12]
+                    -- Aygittan uyanan gorev G/C sinifina cikar: tamponunu
+                    -- hizlica bosaltmasi gerekiyor. Kostugu an tabana doner.
+                    guard b[120] < 1 else =>
+                        1 ~> b[121]
+                    [: end :]
                 [: end :]
             [: end :]
             guard b[112] != 4 else =>
@@ -370,12 +438,15 @@ flow cizelge_uyandir() =>
                     @io[0xFE21] ~> b[119]
                     1 ~> b[112]
                     (cek[12] - 1) ~> cek[12]
+                    guard b[120] < 1 else =>
+                        1 ~> b[121]
+                    [: end :]
                 [: end :]
             [: end :]
-            -- Blok adresi carpma yerine toplama ile yurur: `cek[0] + i * 120`
-            -- ifadesi pencerede uc gecici ister, `b + 120` iki. Bir yuvalik
+            -- Blok adresi carpma yerine toplama ile yurur: `cek[0] + i * 128`
+            -- ifadesi pencerede uc gecici ister, `b + 128` iki. Bir yuvalik
             -- fark cizelgeleyicinin sekiz yuvaya sigmasini belirliyor.
-            (b + 120) ~> b
+            (b + 128) ~> b
             i + 1 ~> i
         [: end :]
     [: end :]
@@ -398,32 +469,58 @@ flow cizelge_uyandir() =>
 -- bloklanamaz (bkz. `gorev_blokla`).
 --
 -- PENCERE BUTCESI. Akis uc yerelle yaziliyor: `cek`, `b`, `i`. Dorduncu bir
--- yerel (siranin kendisi) zirveyi yediye cikariyor ve kesme yordaminin iki
--- yuvasiyla birlikte sekizi asiyordu -- cizelgeleyicinin kendisi dokulur,
--- yani olcmeye calistigi seyi bozardi. Sira artik tasinmiyor, sondaki tek
--- bolmeyle blok adresinden geri hesaplaniyor.
+-- yerel zirveyi sekizin ustune cikariyor ve kesme yordaminin iki yuvasiyla
+-- birlikte butceyi asiyordu -- cizelgeleyicinin kendisi dokulur, yani olcmeye
+-- calistigi seyi bozardi. Secimin durumu ("simdiye kadarki en iyi oncelik" ve
+-- "en iyi blok") bu yuzden yerel degil kuresel: `cek[13]` ve `cek[14]`.
+-- Secilen gorevin sirasi da tasinmiyor, sondaki tek kaydirmayla blok
+-- adresinden geri hesaplaniyor.
+--
+-- Tarama **tek gecistir**: ayni dongude hem yaslandirma yapilir hem en iyi
+-- aday secilir. Dongu artik erken cikmaz -- en dusuk oncelikliyi bulmak icin
+-- butun tabloyu gormek gerekir.
 flow cizelge_sec() =>
     0x200 ~> cell cek
-    (cek[0] + (cek[2] * 120)) ~> cell b
+    (cek[0] + (cek[2] << 7)) ~> cell b
     guard b[112] != 2 else =>
         1 ~> b[112]
     [: end :]
+    4 ~> cek[13]
+    0 ~> cek[14]
     0 ~> cell i
     loop i < cek[1] =>
-        (b + 120) ~> b
+        (b + 128) ~> b
         guard b < cek[11] else =>
             cek[0] ~> b
         [: end :]
         guard b[112] != 1 else =>
-            cek[1] ~> i
+            -- Yaslandirma: secilmeyen her HAZIR gorev bir dilim aclik sayar.
+            -- Kazanan sayaci dongunun sonunda sifirlanir.
+            (b[122] + 1) ~> b[122]
+            guard b[122] < 4 else =>
+                guard b[121] == 0 else =>
+                    (b[121] - 1) ~> b[121]
+                    0 ~> b[122]
+                [: end :]
+            [: end :]
+            -- Secim: kucuk sayi yuksek oncelik. Kiyas kesin kucuktur ve
+            -- tarama aktif gorevin bir sonrasindan basladigi icin esit
+            -- oncelikliler arasinda sira doner.
+            guard b[121] >= cek[13] else =>
+                b[121] ~> cek[13]
+                b ~> cek[14]
+            [: end :]
         [: end :]
         i + 1 ~> i
     [: end :]
-    guard b[112] == 1 else =>
+    cek[14] ~> b
+    guard b != 0 else =>
         cek[0] ~> b
     [: end :]
     2 ~> b[112]
-    ((b - cek[0]) / 120) ~> cek[2]
+    b[120] ~> b[121]
+    0 ~> b[122]
+    ((b - cek[0]) >> 7) ~> cek[2]
     (cek[3] + 1) ~> cek[3]
 [: end :]
 
@@ -436,7 +533,7 @@ kesme 16 =>
     0x200 ~> cell cek
     guard cek[1] == 0 else =>
         -- 1. Kesilen gorevi dondur.
-        (cek[0] + (cek[2] * 120)) ~> cell b
+        (cek[0] + (cek[2] << 7)) ~> cell b
         @io[0xFE07] <~ b
         cek[4] ~> b[113]
         cek[256] ~> b[114]
@@ -449,7 +546,7 @@ kesme 16 =>
         [: end :]
         cizelge_sec()
         -- 3. Secilen gorevi yukle; KDON onu kaldigi yerden uyandirir.
-        (cek[0] + (cek[2] * 120)) ~> b
+        (cek[0] + (cek[2] << 7)) ~> b
         b[113] ~> cek[4]
         b[114] ~> cek[256]
         @io[0xFE08] <~ b
@@ -471,14 +568,14 @@ kesme 5 =>
         @io[0xFE04] <~ 5
     [: end :]
     guard cek[1] == 0 else =>
-        (cek[0] + (cek[2] * 120)) ~> cell b
+        (cek[0] + (cek[2] << 7)) ~> cell b
         6 ~> b[112]
         gorev_sayacini_isle(b)
         guard cek[12] == 0 else =>
             cizelge_uyandir()
         [: end :]
         cizelge_sec()
-        (cek[0] + (cek[2] * 120)) ~> b
+        (cek[0] + (cek[2] << 7)) ~> b
         b[113] ~> cek[4]
         b[114] ~> cek[256]
         @io[0xFE08] <~ b
@@ -517,8 +614,11 @@ kesme 20 =>
                 @io[0xFE21] ~> b[119]
                 1 ~> b[112]
                 (cek[12] - 1) ~> cek[12]
+                guard b[120] < 1 else =>
+                    1 ~> b[121]
+                [: end :]
             [: end :]
-            (b + 120) ~> b
+            (b + 128) ~> b
             i + 1 ~> i
         [: end :]
     [: end :]

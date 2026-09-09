@@ -23,8 +23,8 @@
 module coklu_gorev_tb;
 
     // Altin modelden gelen beklentiler (bkz. tb/coklu_gorev_beklenen.txt).
-    localparam integer BEKLENEN_KOMUT    = 171478;
-    localparam integer BEKLENEN_GONDERIM = 70;   // 171548 adim - 171478 komut
+    localparam integer BEKLENEN_KOMUT    = 174528;
+    localparam integer BEKLENEN_GONDERIM = 71;   // 174599 adim - 174528 komut
     localparam integer BEKLENEN_UART     = 141;
 
     reg clk = 0, rst = 1;

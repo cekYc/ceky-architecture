@@ -996,6 +996,16 @@ fn masa_diski_delikli(delik: u32) -> DiskAygiti {
 /// komut yürütüyor, sonrasında masaüstü birkaç kare daha çizmeli.
 const KOS_ADIMI: u64 = 8_000_000;
 
+/// Konuğun **bitmesini** bekleyen koşuların adım bütçesi.
+///
+/// Masaüstü çekirdeği öncelik sınıfı 0'dadır (kritik/etkileşim) ve konuk
+/// varsayılan sınıf 2'dedir; yaşlandırma konuğu sekiz döngüde bir sıraya
+/// getirir. `collatz_opt` kendi başına 2,13 milyon komut sürüyor, dolayısıyla
+/// duvar saati olarak ~17 milyon komut gerekiyor. İşbirlikçi sürümde bu sayı
+/// ~4,3 milyondu; fark, render döngüsünü kritik sınıfa koymanın doğrudan
+/// bedelidir (bkz. README, *Öncelik sınıfları*).
+const KOS_BITIS_ADIMI: u64 = 24_000_000;
+
 /// Konuk görevin arenasının tabanı (`masa.flow`: `konuk_arena_tabani`).
 ///
 /// Her görevin kendi `__arena_ptr` değeri vardır; konuğun `alloc`'u
@@ -1083,7 +1093,7 @@ fn masa_kos_altprogrami_calistirip_geri_doner() {
     let disk = masa_diski();
     let cpu = masa_kos_diskli(
         &[
-            tus_adimi("kos COLLATZ\n", KOS_ADIMI),
+            tus_adimi("kos COLLATZ\n", KOS_BITIS_ADIMI),
             adim(300, 200, 0, KARE),
         ],
         Some(disk),
@@ -1153,7 +1163,7 @@ fn masa_kos_pencere_butunlugunu_bozmaz() {
 ///
 /// Tablo çalışma alanının kuyruğundadır (`masa.flow`: `ws[303..542]`).
 fn gorev_alani(cpu: &Cpu, pid: u32, alan: u32) -> u32 {
-    ws_oku(cpu, 303 + pid * 120 + alan)
+    ws_oku(cpu, 303 + pid * 128 + alan)
 }
 
 /// Ön alımın asıl kanıtı: masaüstü, konuk koşarken kare çizmeye devam eder.
@@ -1254,7 +1264,7 @@ fn masa_kos_parcalanmis_dosyayi_zincirle_yukler() {
     let disk = masa_diski_delikli(1);
     let cpu = masa_kos_diskli(
         &[
-            tus_adimi("kos COLLATZ\n", KOS_ADIMI),
+            tus_adimi("kos COLLATZ\n", KOS_BITIS_ADIMI),
             adim(300, 200, 0, KARE),
         ],
         Some(disk),

@@ -295,7 +295,10 @@ fn ozerk_masaustu_diskten_altprogram_kosturur() {
     for glif in "kos COLLATZ\n".bytes() {
         cpu.klavye_tus_bas(glif as u32);
     }
-    for _ in 0..8_000_000 {
+    // Konuk oncelik sinifi 2'de, masaustu 0'da: yaslandirma konugu sekiz
+    // donguden birinde siraya getiriyor ve `collatz_opt` kendi basina 2,13
+    // milyon komut suruyor.
+    for _ in 0..24_000_000 {
         if !cpu.calisiyor {
             break;
         }

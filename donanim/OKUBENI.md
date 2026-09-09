@@ -31,7 +31,7 @@ ve kesme çerçevesi penceresini (`0xFE0E`/`0xFE0F`) taşıyor.
 Çevrim tabanlı bir zamanlayıcı eşdeğerliği imkânsız kılardı: aynı program
 öykünücüde ve RTL'de farklı çevrim sayısında koşar, dolayısıyla farklı yerde
 kesilirdi. Ölçüm bunu doğruluyor — 3 çevrimlik bellek gecikmesiyle
-`coklu_gorev` 1 051 005 yerine 1 603 449 çevrim sürüyor ama **aynı 171 478
+`coklu_gorev` 1 069 327 yerine 1 633 648 çevrim sürüyor ama **aynı 174 528
 komutu** yürütüyor ve aynı 141 baytı basıyor.
 
 **Dökülme ve dönüş yığını kopyalanmaz, taşınır.** Öykünücünün kesme çerçevesi
@@ -93,11 +93,11 @@ dokulme    RTL: komut 3247, dokulme 814, dolma 814, uart 3, cevrim 22347, tuzak 
            -> altin modelle BIREBIR ayni
 demo       RTL: komut 1224, dokulme 0, dolma 0, uart 29, cevrim 8577, tuzak 0
            -> altin modelle BIREBIR ayni
-coklu_gorev RTL: komut 171478, dokulme 258, dolma 258, uart 141, cevrim 1051005, tuzak 0
+coklu_gorev RTL: komut 174528, dokulme 280, dolma 280, uart 141, cevrim 1069327, tuzak 0
            -> altin modelle BIREBIR ayni
 kesme      RTL: komut 16084, dokulme 293, dolma 293, uart 72, cevrim 96747, tuzak 0
            -> altin modelle BIREBIR ayni
-uyuyan_gorev RTL: komut 399883, dokulme 498, dolma 498, uart 29, cevrim 2455632, tuzak 0
+uyuyan_gorev RTL: komut 348375, dokulme 520, dolma 520, uart 29, cevrim 2132265, tuzak 0
            -> altin modelle BIREBIR ayni
 on alim    coklu_gorev_tb: TAMAM -- on alim pin seviyesinde dogrulandi
 ceky31     ceky31_tb: TAMAM -- pinden cikan metin dogru
@@ -123,7 +123,7 @@ dökülme / 814 dolma** üretiyor, öykünücüyle rakam rakam aynı. Dairesel
 pencerenin, dökülme durum makinesinin ve dolma sırasının bit düzeyinde doğru
 olduğunu gösterir.
 
-`coklu_gorev` — üç görevli ön alımlı çizelgeleyici. RTL 171 478 komut yürütüp
+`coklu_gorev` — üç görevli ön alımlı çizelgeleyici. RTL 174 528 komut yürütüp
 141 baytı **NUL glifine kadar** aynı basıyor. O NUL bir kaza değil: paylaşılan
 günlükte kilit olmadığı için ön alım iki satırın arasına düşüyor ve bir yuva
 hiç yazılmadan atlanıyor. RTL ile öykünücünün aynı yarışı aynı yerde
@@ -134,11 +134,11 @@ sonuç" der, bu testbench "doğru yoldan" der:
 
 | Denetim | Ölçülen |
 | --- | --- |
-| IRQ0 gönderimi | 70 (altın modelin adım–komut farkı kadar) |
-| Vektör 16 dolaylı okuması | 70 (her gönderimde bir) |
+| IRQ0 gönderimi | 71 (altın modelin adım–komut farkı kadar) |
+| Vektör 16 dolaylı okuması | 71 (her gönderimde bir) |
 | Vektör 5 (görev bitişi) | 2 (iki görev de en dış çerçeveden döndü) |
-| `BAGLAM_KAYDET` / `BAGLAM_YUKLE` | 70 / 72 |
-| Tahliyeli gönderimde derinlik | 70 ölçüm, **0 ihlal** |
+| `BAGLAM_KAYDET` / `BAGLAM_YUKLE` | 71 / 73 |
+| Tahliyeli gönderimde derinlik | 71 ölçüm, **0 ihlal** |
 | UART'ta `A`↔`B` değişimi | 44 |
 
 `kesme` — çizelgeleyicinin uğramadığı yolları kapatan yönlendirilmiş program
@@ -150,7 +150,8 @@ yordam bir kez bile koşmuyor.
 
 `uyuyan_gorev` — gönüllü askıya alma. Görev durumu yediye çıktıktan sonra
 eklendi: uyku bütçesinin düşülmesi, uyandırma taraması ve bekleyen görevin
-atlanması RTL'de de aynı sonucu veriyor (399 883 komut). RTL'de WNIC yok ve
+atlanması RTL'de de aynı sonucu veriyor (348 375 komut). Öncelik taraması ve
+yaşlandırma da aynı yolda koşuyor. RTL'de WNIC yok ve
 `DISK_DURUM` 0 döner — öykünücüdeki boş aygıt davranışıyla aynı, dolayısıyla
 iki gerçeklem aynı anda uyanıyor.
 
@@ -160,7 +161,7 @@ tuzağı, çerçevesiz `KDON` tuzağı, `BAGLAM_KAYDET`'in yedekleme alanı taş
 denetimleri ve bellek hatası altında serileştirme.
 
 Bellek gecikmesi (`./sina.sh 3`) çevrim sayısını değiştiriyor (22 347 →
-36 987; `coklu_gorev` 1 051 005 → 1 603 449) ama sonuçları değiştirmiyor:
+36 987; `coklu_gorev` 1 069 327 → 1 633 648) ama sonuçları değiştirmiyor:
 duraklatma ağı çalışıyor ve zamanlayıcı komut saydığı için kesme noktası
 kaymıyor.
 
