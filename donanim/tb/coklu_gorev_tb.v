@@ -23,8 +23,8 @@
 module coklu_gorev_tb;
 
     // Altin modelden gelen beklentiler (bkz. tb/coklu_gorev_beklenen.txt).
-    localparam integer BEKLENEN_KOMUT    = 174528;
-    localparam integer BEKLENEN_GONDERIM = 71;   // 174599 adim - 174528 komut
+    localparam integer BEKLENEN_KOMUT    = 174476;
+    localparam integer BEKLENEN_GONDERIM = 71;   // 174547 adim - 174476 komut
     localparam integer BEKLENEN_UART     = 141;
 
     reg clk = 0, rst = 1;
@@ -82,7 +82,9 @@ module coklu_gorev_tb;
         .irq0_istek(irq0_istek), .tam_tahliye_izni(tam_tahliye_izni),
         .baglam_kaydet(baglam_kaydet), .baglam_yukle(baglam_yukle),
         .baglam_tcb(baglam_tcb),
-        .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari)
+        .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari),
+        .klavye_bas(1'b0), .klavye_glif(7'd0),
+        .fare_x_i(16'd0), .fare_y_i(16'd0), .fare_dugme_i(2'd0)
     );
 
     always #5 clk = ~clk;

@@ -43,6 +43,9 @@ mod durum {
     pub const BLOKLU_AG: u32 = 4;
     pub const UYKU: u32 = 5;
     pub const ZOMBI: u32 = 6;
+    pub const BLOKLU_GIRDI: u32 = 7;
+    pub const BLOKLU_IPC_AL: u32 = 8;
+    pub const BLOKLU_IPC_VER: u32 = 9;
 }
 use durum::{BLOKLU_AG as G_BLOKLU_AG, KOSUYOR as G_KOSUYOR, ZOMBI as G_ZOMBI};
 
@@ -354,6 +357,656 @@ entry main =>
         0,
         "cizelgeleyici bos pencerede uyandigi icin dokulme olmamali:\n{metin}"
     );
+}
+
+// --- Arena dilimleri ve sınır nöbetçileri --------------------------------------
+
+/// Standart harita: her görev kendi diliminde, dilimler örtüşmüyor.
+#[test]
+fn arena_dilimleri_ortusmuyor() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+
+flow bas(pack ad, cell v) =>
+    print_pack(ad)
+    print_int(v)
+    print_nl()
+[: end :]
+
+entry main =>
+    alloc tablo[384] in @data
+    gorev_baslat(tablo, 3)
+    arena_sinirlarini_kur(0)
+    arena_sinirlarini_kur(1)
+    arena_sinirlarini_kur(2)
+    bas("t_0:" as pack, arena_tabani(0))
+    bas("v_0:" as pack, arena_tavani(0))
+    bas("t_1:" as pack, arena_tabani(1))
+    bas("v_1:" as pack, arena_tavani(1))
+    bas("t_2:" as pack, arena_tabani(2))
+    bas("v_2:" as pack, arena_tavani(2))
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, _) = kos(&gecici_derle("dilim", kaynak), 3_000_000);
+    let t0 = alan(&m, "t_0:");
+    let v0 = alan(&m, "v_0:");
+    let t1 = alan(&m, "t_1:");
+    let v1 = alan(&m, "v_1:");
+    let t2 = alan(&m, "t_2:");
+    let v2 = alan(&m, "v_2:");
+
+    assert_eq!(t0, 0x4000, "PID 0 derleyicinin arena baslangicinda:\n{m}");
+    assert_eq!(v0, 0x7000, "PID 0 konuk bolgesine tasmiyor:\n{m}");
+    // Konuk dilimleri: taban + 0x400 arena, taban + 0x1000 tavan.
+    assert_eq!(t1, 0x7400, "PID 1 arenasi:\n{m}");
+    assert_eq!(v1, 0x8000, "PID 1 tavani:\n{m}");
+    assert_eq!(t2, 0x8400, "PID 2 arenasi:\n{m}");
+    assert_eq!(v2, 0x9000, "PID 2 tavani:\n{m}");
+    // Ortusme yok: her dilimin tavani bir sonrakinin tabaninin altinda.
+    assert!(v0 <= t1 - 0x400, "PID 0 ile PID 1 ortusmemeli");
+    assert!(v1 <= t2 - 0x400, "PID 1 ile PID 2 ortusmemeli");
+}
+
+/// Nöbetçi gerçekten durduruyor mu: tavanı aşan tahsis 0 döner ve imleç
+/// **kıpırdamaz**.
+///
+/// İkinci koşul birincisi kadar önemli: reddedilen bir tahsis imleci
+/// ilerletseydi, sonraki geçerli tahsis komşunun alanına düşerdi.
+#[test]
+fn arena_tavani_asan_tahsis_reddedilir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+
+flow bas(pack ad, cell v) =>
+    print_pack(ad)
+    print_int(v)
+    print_nl()
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    gorev_baslat(tablo, 2)
+    arena_sinirlarini_kur(0)
+    -- Kalan alanin tamamindan bir fazlasini iste.
+    arena_kalan() ~> (cell n)
+    arena_ayir(n + 1) ~> (cell p)
+    bas("red:" as pack, p)
+    bas("kal:" as pack, arena_kalan())
+    -- Sinira tam oturan tahsis kabul edilmeli.
+    arena_ayir(n) ~> (cell q)
+    bas("kab:" as pack, q)
+    bas("son:" as pack, arena_kalan())
+    -- Artik hicbir sey sigmaz.
+    arena_ayir(1) ~> (cell r)
+    bas("dol:" as pack, r)
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, _) = kos(&gecici_derle("tavan", kaynak), 3_000_000);
+    let kalan = alan(&m, "kal:");
+    assert_eq!(alan(&m, "red:"), 0, "tavani asan tahsis reddedilmeli:\n{m}");
+    assert!(kalan > 0, "reddedilen tahsis imleci ilerletmemeli:\n{m}");
+    assert_ne!(alan(&m, "kab:"), 0, "sinira oturan tahsis kabul edilmeli:\n{m}");
+    assert_eq!(alan(&m, "son:"), 0, "arena tam dolmali:\n{m}");
+    assert_eq!(alan(&m, "dol:"), 0, "dolu arenada tahsis reddedilmeli:\n{m}");
+}
+
+/// İşaret/geri çifti geçici tahsisleri toplu bırakıyor mu?
+///
+/// `arena_sifirla` tabana kadar iner ve çağrılmadan önce yapılmış tahsisleri
+/// de geçersizleştirir. Test bunu da gösteriyor: sıfırlamadan sonra kalan
+/// alan, ölçüme başlanan andakinden `tablo`nun boyu kadar **fazladır** —
+/// yani masaüstü gibi uzun ömürlü yapılarını arenada tutan bir görev
+/// `arena_sifirla` çağırmamalı.
+#[test]
+fn arena_isaret_geri_cifti_gecici_tahsisi_birakir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+
+entry main =>
+    alloc tablo[256] in @data
+    gorev_baslat(tablo, 2)
+    arena_sinirlarini_kur(0)
+    arena_kalan() ~> (cell bas)
+    arena_isaret() ~> (cell m)
+    arena_ayir(100) ~> (cell a)
+    arena_ayir(200) ~> (cell b)
+    print_pack("ara:" as pack)
+    print_int(bas - arena_kalan())
+    print_nl()
+    print_pack("frk:" as pack)
+    print_int(b - a)
+    print_nl()
+    arena_geri(m)
+    print_pack("ger:" as pack)
+    print_int(bas - arena_kalan())
+    print_nl()
+    arena_sifirla()
+    print_pack("faz:" as pack)
+    print_int(arena_kalan() - bas)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, _) = kos(&gecici_derle("sifirla", kaynak), 3_000_000);
+    assert_eq!(alan(&m, "ara:"), 300, "iki tahsis 300 sozcuk tutmali:\n{m}");
+    assert_eq!(alan(&m, "frk:"), 100, "ikinci tahsis ilkinin ardinda:\n{m}");
+    assert_eq!(alan(&m, "ger:"), 0, "isarete donus 300 sozcugu geri vermeli:\n{m}");
+    assert_eq!(
+        alan(&m, "faz:"),
+        256,
+        "sifirlama tabana iner ve tabloyu da serbest birakir:\n{m}"
+    );
+}
+
+/// Görev zombiye düştüğünde arenası tabanına geri çekiliyor mu?
+#[test]
+fn zombi_gorevin_arenasi_geri_alinir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+
+flow konuk() =>
+    arena_ayir(500) ~> (cell p)
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    gorev_baslat(tablo, 2)
+    arena_sinirlarini_kur(0)
+    gorev_dogur(1, akis_adresi(konuk))
+    gorev_on_alim_ac(2000)
+    0 ~> cell i
+    loop (gorev_durumu(1) != 6) & (i < 40000) =>
+        i + 1 ~> i
+    [: end :]
+    gorev_on_alim_kapat()
+    print_pack("dur:" as pack)
+    print_int(gorev_durumu(1))
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, cpu) = kos(&gecici_derle("zombi", kaynak), 9_000_000);
+    assert_eq!(alan(&m, "dur:") as u32, G_ZOMBI, "gorev bitmeli:\n{m}");
+    let b = taban_pid(&cpu, 1);
+    let arena = cpu.ram_oku(b + 114).unwrap();
+    let taban = cpu.ram_oku(b + 126).unwrap();
+    assert_eq!(taban, 0x7400, "PID 1'in arena tabani");
+    assert_eq!(arena, taban, "zombi gorevin imleci tabana cekilmeli");
+}
+
+/// Yeni doğan görev dilimini sıfırlanmış devralıyor mu?
+#[test]
+fn dogan_gorev_dilimini_temiz_devralir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+
+flow konuk() =>
+    0 ~> cell n
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    gorev_baslat(tablo, 2)
+    -- Konugun dilimine cop birak.
+    0x7400 ~> cell p
+    12345 ~> p[0]
+    54321 ~> p[500]
+    gorev_dogur(1, akis_adresi(konuk))
+    print_pack("i_0:" as pack)
+    print_int(p[0])
+    print_nl()
+    print_pack("i_1:" as pack)
+    print_int(p[500])
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, _) = kos(&gecici_derle("temiz", kaynak), 3_000_000);
+    assert_eq!(alan(&m, "i_0:"), 0, "dilim temizlenmeli:\n{m}");
+    assert_eq!(alan(&m, "i_1:"), 0, "dilim sonuna kadar temizlenmeli:\n{m}");
+}
+
+/// Nöbetçi kurulmamışken tahsis sınırsızdır.
+///
+/// `bellek.flow` içeren bir program çekirdek olmadan (kabuk altında) da
+/// koşabilmeli.
+#[test]
+fn nobetci_yokken_tahsis_sinirsiz() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+
+entry main =>
+    arena_ayir(1000) ~> (cell p)
+    print_pack("ayr:" as pack)
+    print_int((p >> 12) & 0xF)
+    print_nl()
+    print_pack("kal:" as pack)
+    print_int(arena_kalan() + 1)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, _) = kos(&gecici_derle("nobetsiz", kaynak), 1_000_000);
+    assert_eq!(alan(&m, "ayr:"), 4, "tahsis 0x4xxx bolgesinden gelmeli:\n{m}");
+    assert_eq!(alan(&m, "kal:"), 0, "sinir yokken kalan -1:\n{m}");
+}
+
+// --- IPC: zarf tabanlı posta kutusu -------------------------------------------
+
+/// Zarf gidiş dönüşü: alan alan aynı mı, kaynak/hedef doldu mu?
+#[test]
+fn ipc_zarfi_alanlariyla_birlikte_tasir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/ipc.flow"
+
+entry main =>
+    alloc tablo[256] in @data
+    alloc pk[128] in @data
+    alloc z[8] in @data
+    gorev_baslat(tablo, 2)
+    ipc_kur(pk)
+
+    3 ~> z[2]
+    2 ~> z[3]
+    1234 ~> z[4]
+    5678 ~> z[5]
+    ipc_gonder(0, z) ~> (cell k)
+    print_pack("gon:" as pack)
+    print_int(k)
+    print_nl()
+    print_pack("say:" as pack)
+    print_int(ipc_sayisi(0))
+    print_nl()
+
+    -- Tamponu boz: alim gercekten kuyruktan okumali.
+    0 ~> z[4]
+    0 ~> z[5]
+    ipc_al(z) ~> (cell v)
+    print_pack("alm:" as pack)
+    print_int(v)
+    print_nl()
+    print_pack("kay:" as pack)
+    print_int(z[0])
+    print_nl()
+    print_pack("hed:" as pack)
+    print_int(z[1])
+    print_nl()
+    print_pack("tip:" as pack)
+    print_int(z[2])
+    print_nl()
+    print_pack("boy:" as pack)
+    print_int(z[3])
+    print_nl()
+    print_pack("y_0:" as pack)
+    print_int(z[4])
+    print_nl()
+    print_pack("y_1:" as pack)
+    print_int(z[5])
+    print_nl()
+    print_pack("bos:" as pack)
+    print_int(ipc_sayisi(0))
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, _) = kos(&gecici_derle("ipczarf", kaynak), 3_000_000);
+    assert_eq!(alan(&m, "gon:"), 1, "zarf birakilmali:\n{m}");
+    assert_eq!(alan(&m, "say:"), 1, "kuyrukta bir zarf:\n{m}");
+    assert_eq!(alan(&m, "alm:"), 1, "zarf alinmali:\n{m}");
+    assert_eq!(alan(&m, "kay:"), 0, "KAYNAK_PID doldurulmali:\n{m}");
+    assert_eq!(alan(&m, "hed:"), 0, "HEDEF_PID doldurulmali:\n{m}");
+    assert_eq!(alan(&m, "tip:"), 3, "MESAJ_TIPI korunmali:\n{m}");
+    assert_eq!(alan(&m, "boy:"), 2, "YUK_BOYU korunmali:\n{m}");
+    assert_eq!(alan(&m, "y_0:"), 1234, "yuk korunmali:\n{m}");
+    assert_eq!(alan(&m, "y_1:"), 5678, "yuk korunmali:\n{m}");
+    assert_eq!(alan(&m, "bos:"), 0, "kuyruk bosalmali:\n{m}");
+}
+
+/// Kuyruk dolduğunda bloklamayan gönderim 0 döner; halka sekizde durur.
+#[test]
+fn ipc_kuyrugu_dolunca_gonderim_reddedilir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/ipc.flow"
+
+entry main =>
+    alloc tablo[256] in @data
+    alloc pk[128] in @data
+    alloc z[8] in @data
+    gorev_baslat(tablo, 2)
+    ipc_kur(pk)
+    0 ~> cell basarili
+    0 ~> cell i
+    loop i < 12 =>
+        ipc_gonder(0, z) ~> (cell k)
+        guard k != 1 else =>
+            basarili + 1 ~> basarili
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    print_pack("kab:" as pack)
+    print_int(basarili)
+    print_nl()
+    print_pack("say:" as pack)
+    print_int(ipc_sayisi(0))
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, _) = kos(&gecici_derle("ipcdolu", kaynak), 3_000_000);
+    assert_eq!(alan(&m, "kab:"), 8, "sekiz zarf kabul edilmeli:\n{m}");
+    assert_eq!(alan(&m, "say:"), 8, "kuyruk sekizde durmali:\n{m}");
+}
+
+/// Posta kutusu kurulmamışken gönderim 2 döner ve bellek bozulmaz.
+///
+/// `ipc.flow` içeren bir konuk çekirdek olmadan da (kabuk altında) koşabilmeli.
+/// Koruma olmasaydı taban 0 üzerinden yazma doğrudan vektör tablosunu ezerdi.
+#[test]
+fn ipc_posta_kutusu_yokken_zarfi_dusurur() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/ipc.flow"
+
+entry main =>
+    alloc z[8] in @data
+    7 ~> z[4]
+    ipc_gonder(0, z) ~> (cell k)
+    print_pack("gon:" as pack)
+    print_int(k)
+    print_nl()
+    print_pack("vek:" as pack)
+    print_int((@data[16] >> 30) & 1)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, cpu) = kos(&gecici_derle("ipcyok", kaynak), 1_000_000);
+    assert_eq!(alan(&m, "gon:"), 2, "posta kutusu yok kodu:\n{m}");
+    assert_eq!(
+        alan(&m, "vek:"),
+        1,
+        "vektor tablosu bozulmamali, hala kod adresi olmali: {m}"
+    );
+    // Cekirdek kuresellerinin tabani da el degmemis olmali.
+    assert_eq!(cpu.ram_oku(CEKIRDEK).unwrap(), 0);
+}
+
+/// Alıcı `BLOKLU_IPC_AL`'da beklerken gönderici onu doğrudan uyandırıyor mu?
+#[test]
+fn ipc_bekleyen_alici_gonderici_tarafindan_uyandirilir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/ipc.flow"
+
+flow gonderen() =>
+    alloc z[8] in @data
+    -- Once biraz oyalanm ki PID 0 gercekten bloklansin.
+    0 ~> cell i
+    loop i < 20000 =>
+        i + 1 ~> i
+    [: end :]
+    42 ~> z[4]
+    ipc_gonder(0, z) ~> (cell k)
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    alloc pk[128] in @data
+    alloc z[8] in @data
+    gorev_baslat(tablo, 2)
+    ipc_kur(pk)
+    gorev_kur(1, akis_adresi(gonderen), 0x2400, 0x2800)
+    gorev_oncelik_kur(0, 2)
+    gorev_on_alim_ac(2000)
+    ipc_al_bekle(z, 4000000) ~> (cell v)
+    gorev_on_alim_kapat()
+    print_pack("alm:" as pack)
+    print_int(v)
+    print_nl()
+    print_pack("yuk:" as pack)
+    print_int(z[4])
+    print_nl()
+    print_pack("kay:" as pack)
+    print_int(z[0])
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, cpu) = kos(&gecici_derle("ipcbekle", kaynak), 9_000_000);
+    assert_eq!(alan(&m, "alm:"), 1, "zarf alinmali:\n{m}");
+    assert_eq!(alan(&m, "yuk:"), 42, "yuk dogru gelmeli:\n{m}");
+    assert_eq!(alan(&m, "kay:"), 1, "gonderen PID 1 olmali:\n{m}");
+    assert_eq!(cpu.ram_oku(BEKLEYEN_SAYISI).unwrap(), 0, "bekleyen sayaci kapanmali");
+}
+
+/// Geri baskı: dolu kuyruğa bloklanarak yazan görev, alıcı boşaltınca uyanıyor.
+#[test]
+fn ipc_geri_baski_alici_bosaltinca_cozulur() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/ipc.flow"
+
+-- On zarf gonderir: kuyruk sekiz aldigi icin ikisinde bloklanir.
+flow tasiran() =>
+    alloc z[8] in @data
+    0 ~> cell i
+    loop i < 10 =>
+        i ~> z[4]
+        ipc_gonder_bekle(0, z)
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    alloc pk[128] in @data
+    alloc z[8] in @data
+    gorev_baslat(tablo, 2)
+    ipc_kur(pk)
+    gorev_kur(1, akis_adresi(tasiran), 0x2400, 0x2800)
+    gorev_oncelik_kur(0, 3)
+    gorev_on_alim_ac(2000)
+
+    -- Gorev bloklanana kadar bekle, sonra tek tek bosalt.
+    0 ~> cell alinan
+    0 ~> cell i
+    loop (alinan < 10) & (i < 200000) =>
+        ipc_al(z) ~> (cell v)
+        guard v == 0 else =>
+            alinan + 1 ~> alinan
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+    gorev_on_alim_kapat()
+    print_pack("alm:" as pack)
+    print_int(alinan)
+    print_nl()
+    print_pack("son:" as pack)
+    print_int(z[4])
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (m, cpu) = kos(&gecici_derle("ipcbaski", kaynak), 9_000_000);
+    assert_eq!(
+        alan(&m, "alm:"),
+        10,
+        "on zarfin hepsi gelmeli, hicbiri dusmemeli:\n{m}"
+    );
+    assert_eq!(alan(&m, "son:"), 9, "son zarfin yuku:\n{m}");
+    assert_eq!(cpu.ram_oku(BEKLEYEN_SAYISI).unwrap(), 0, "bekleyen sayaci kapanmali");
+}
+
+// --- Koşullu olay uykusu ------------------------------------------------------
+
+/// Girdi bekleyen PID 0, CPU'yu konuk göreve bırakıyor mu?
+///
+/// Karşılaştırma tek koşuda yapılıyor: aynı program önce olay uykusu olmadan,
+/// sonra uykuyla ölçülüyor. Tek bir orana bakmak yanıltıcı olurdu — sayı,
+/// gözetmenin döngü gövdesinin ne kadar pahalı olduğuna bağlı.
+#[test]
+fn girdi_uykusu_cpuyu_konuga_birakir() {
+    let govde = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+flow isci() =>
+    0 ~> cell n
+    loop n < 2000000 =>
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+-- Gozetmenin "kare cizimi": her turda bir miktar is yapar.
+flow kare_ciz() =>
+    0 ~> cell n
+    loop n < 3000 =>
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    gorev_baslat(tablo, 2)
+    gorev_kur(1, akis_adresi(isci), 0x2400, 0x2800)
+    gorev_on_alim_ac(2000)
+    @io[0xFE03] ~> cell t0
+    loop (@io[0xFE03] - t0) < 400000 =>
+        kare_ciz()
+        UYKU
+    [: end :]
+    gorev_on_alim_kapat()
+    print_pack("kon:" as pack)
+    gorev_komut_sayisi(1) ~> (cell a)
+    print_int(a)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (uykusuz, _) = kos(
+        &gecici_derle("uykusuz", &govde.replace("UYKU", "0 ~> cell bos")),
+        9_000_000,
+    );
+    let (uykulu, _) = kos(
+        &gecici_derle("uykulu", &govde.replace("UYKU", "gorev_girdi_bekle(40000)")),
+        9_000_000,
+    );
+    let a = alan(&uykusuz, "kon:");
+    let b = alan(&uykulu, "kon:");
+    assert!(
+        b > a * 2,
+        "olay uykusu konugun payini belirgin artirmali ({a} -> {b})"
+    );
+}
+
+/// Uyandıran olayın türü `BEKLEME_KODU`'na yazılıyor mu?
+///
+/// Klavye kuyruğuna bir tuş bırakılıyor; görev bit 0 ile uyanmalı. Tuşun
+/// kendisi kuyrukta kalmalı — çizelgeleyici `GIRDI_DURUM`'u (0xFE44) okur,
+/// klavye kuyruğunu (0xFE43) değil.
+#[test]
+fn girdi_uykusu_tus_gelince_uyanir_ve_tusu_yemez() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+flow isci() =>
+    0 ~> cell n
+    loop n < 2000000 =>
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+entry main =>
+    alloc tablo[256] in @data
+    gorev_baslat(tablo, 2)
+    gorev_kur(1, akis_adresi(isci), 0x2400, 0x2800)
+    gorev_on_alim_ac(2000)
+    gorev_girdi_bekle(4000000)
+    -- Buraya ancak tus gelince donulur; tavan sure cok uzun.
+    gorev_on_alim_kapat()
+    print_pack("kod:" as pack)
+    gorev_girdi_kodu(0) ~> (cell k)
+    print_int(k)
+    print_nl()
+    print_pack("tus:" as pack)
+    print_int(@io[0xFE43])
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let ikili = gecici_derle("girditus", kaynak);
+    let mut cpu = Cpu::yeni();
+    let io = TamponIo::yeni();
+    let cikti = io.cikti_tutamaci();
+    cpu.io_ayarla(Box::new(io));
+    cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+    // Once bir sure kostur: PID 0 uykuya girsin, konuk ilerlesin.
+    for _ in 0..200_000 {
+        if !cpu.calisiyor {
+            break;
+        }
+        cpu.adimi_calistir().expect("tuzaksiz");
+    }
+    assert_eq!(
+        cpu.ram_oku(taban_pid(&cpu, 0) + D_DURUM).unwrap(),
+        durum::BLOKLU_GIRDI,
+        "PID 0 girdi bekliyor olmali"
+    );
+    cpu.klavye_tus_bas(65);
+    let son = cpu.calistir(2_000_000).expect("tuzaksiz");
+    assert!(matches!(son, CalismaDurumu::Durdu(_)), "{son:?}");
+    let metin = String::from_utf8_lossy(&cikti.lock().unwrap()).to_string();
+    assert_eq!(alan(&metin, "kod:") & 1, 1, "klavye biti kurulu olmali:\n{metin}");
+    assert_eq!(alan(&metin, "tus:"), 65, "tus kuyrukta kalmali:\n{metin}");
+}
+
+/// Koşabilir başka görev yokken olay uykusu etkisizdir.
+///
+/// Etkili olsaydı çizelgeleyicinin `KDON` ile döneceği yer kalmazdı.
+#[test]
+fn kosabilir_gorev_yokken_girdi_uykusu_etkisiz() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+entry main =>
+    alloc tablo[128] in @data
+    gorev_baslat(tablo, 1)
+    gorev_on_alim_ac(2000)
+    gorev_girdi_bekle(100000)
+    0 ~> cell i
+    loop i < 20000 =>
+        i + 1 ~> i
+    [: end :]
+    gorev_on_alim_kapat()
+    print_pack("dur:" as pack)
+    print_int(gorev_durumu(0))
+    print_nl()
+    print_pack("bek:" as pack)
+    0x200 ~> cell cek
+    print_int(cek[12])
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (metin, _) = kos(&gecici_derle("girdibos", kaynak), 9_000_000);
+    assert_eq!(
+        alan(&metin, "dur:") as u32,
+        G_KOSUYOR,
+        "PID 0 uykuya girmemeli:\n{metin}"
+    );
+    assert_eq!(alan(&metin, "bek:"), 0, "bekleyen sayaci artmamali:\n{metin}");
 }
 
 // --- Öncelik ve açlık önleme --------------------------------------------------

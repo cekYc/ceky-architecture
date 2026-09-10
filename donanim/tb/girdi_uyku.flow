@@ -1,0 +1,42 @@
+-- girdi_uyku.flow -- RTL'de olay uykusunun gercek girdiyle uyanmasi.
+--
+-- PID 0 iki kez girdi bekler. Tavan sure 0x3FFFFF komut: simulasyonun
+-- surebilecegi her seyden buyuk, dolayisiyla **uyanmanin tek yolu gercek bir
+-- girdi olayidir**. Program biterse olay gelmis demektir; testbench de
+-- uyandiran olayin turunu basilan koddan dogrular.
+--
+--   1. asama: fare oynatilir  -> kod 2 (bit 1)
+--   2. asama: tusa basilir    -> kod 1 (bit 0)
+--
+-- Arka planda bitmeyen bir gorev kosar: `gorev_girdi_bekle` PID 0'i ancak
+-- kosabilir baska bir gorev varsa uyutur.
+
+include "kutuphane/stdlib.flow"
+include "kutuphane/gorev.flow"
+
+flow isci() =>
+    0 ~> cell n
+    loop n < 1000000 =>
+        n + 1 ~> n
+    [: end :]
+[: end :]
+
+entry main =>
+    alloc t[256] in @data
+    gorev_baslat(t, 2)
+    gorev_kur(1, akis_adresi(isci), 0x7000, 0x7400)
+    gorev_on_alim_ac(2000)
+
+    gorev_girdi_bekle(0x3FFFFF)
+    print_pack("k_1:" as pack)
+    print_int(gorev_girdi_kodu(0))
+    print_nl()
+
+    gorev_girdi_bekle(0x3FFFFF)
+    print_pack("k_2:" as pack)
+    print_int(gorev_girdi_kodu(0))
+    print_nl()
+
+    gorev_on_alim_kapat()
+    @io[0xFE04] <~ 0
+[: end :]

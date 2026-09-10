@@ -13,10 +13,11 @@ Tasarım sözleşmesi ve plandaki çelişkilerin çözümü:
 | `pencere.v` | ✅ | Dökülme/dolma dahil birim testi |
 | `alu.v` + `bolucu.v` | ✅ | **3 757 altın model vektörü**, 0 hata |
 | `cekirdek.v` | ✅ | Yedi gerçek `.flow` programı, bit-tam |
-| `bellek.v` | ✅ | Adres kod çözücü, W^X, MMIO, zamanlayıcı |
+| `bellek.v` | ✅ | Adres kod çözücü, W^X, MMIO, zamanlayıcı, girdi |
 | `uart_tx.v` | ✅ | 8N1, seri hat testbench'te çözülüyor |
 | `ceky31.v` | ✅ | Uçtan uca: pinden çıkan bayt dizisi |
 | Kesme birimi | ✅ | Ön alımlı çekirdek RTL'de koşuyor (aşağıda) |
+| Girdi (`0xFE40..44`) | ✅ | Yıkıcı okuma birim testi + olay uykusu zinciri |
 | Disk / VPU / ağ | ⛔ | RTL'e taşınmadı |
 | Boru hattı | ⛔ | Çok çevrimli FSM (gerekçe: `cekirdek.v` başlığı) |
 
@@ -25,13 +26,14 @@ Tasarım sözleşmesi ve plandaki çelişkilerin çözümü:
 `cekirdek.v` artık `KES_AC`/`KES_KAP`, IRQ0 gönderimi, `SISTEM`, `KDON`,
 vektör 5 (görev bitişi) ve `BAGLAM_KAYDET`/`BAGLAM_YUKLE` bağlam
 serileştirmesini yürütüyor. `bellek.v` zamanlayıcı bloğunu (`0xFE50..0xFE52`)
-ve kesme çerçevesi penceresini (`0xFE0E`/`0xFE0F`) taşıyor.
+kesme çerçevesi penceresini (`0xFE0E`/`0xFE0F`) ve girdi bloğunu
+(`0xFE40..0xFE44`) taşıyor.
 
 **Sayaç çevrim değil komut sayar.** `komut_bitti` darbesi çekirdekten gelir.
 Çevrim tabanlı bir zamanlayıcı eşdeğerliği imkânsız kılardı: aynı program
 öykünücüde ve RTL'de farklı çevrim sayısında koşar, dolayısıyla farklı yerde
 kesilirdi. Ölçüm bunu doğruluyor — 3 çevrimlik bellek gecikmesiyle
-`coklu_gorev` 1 069 327 yerine 1 633 648 çevrim sürüyor ama **aynı 174 528
+`coklu_gorev` 1 069 022 yerine 1 633 190 çevrim sürüyor ama **aynı 174 476
 komutu** yürütüyor ve aynı 141 baytı basıyor.
 
 **Dökülme ve dönüş yığını kopyalanmaz, taşınır.** Öykünücünün kesme çerçevesi
@@ -93,12 +95,14 @@ dokulme    RTL: komut 3247, dokulme 814, dolma 814, uart 3, cevrim 22347, tuzak 
            -> altin modelle BIREBIR ayni
 demo       RTL: komut 1224, dokulme 0, dolma 0, uart 29, cevrim 8577, tuzak 0
            -> altin modelle BIREBIR ayni
-coklu_gorev RTL: komut 174528, dokulme 280, dolma 280, uart 141, cevrim 1069327, tuzak 0
+coklu_gorev RTL: komut 174476, dokulme 280, dolma 280, uart 141, cevrim 1069022, tuzak 0
            -> altin modelle BIREBIR ayni
 kesme      RTL: komut 16084, dokulme 293, dolma 293, uart 72, cevrim 96747, tuzak 0
            -> altin modelle BIREBIR ayni
-uyuyan_gorev RTL: komut 348375, dokulme 520, dolma 520, uart 29, cevrim 2132265, tuzak 0
+uyuyan_gorev RTL: komut 353655, dokulme 520, dolma 520, uart 29, cevrim 2164856, tuzak 0
            -> altin modelle BIREBIR ayni
+girdi      girdi_tb: TAMAM -- girdi yazmaclari (bekleme 0)
+olay uykusu girdi_uyku_tb: TAMAM -- olay uykusu girdiyle uyaniyor (bekleme 0)
 on alim    coklu_gorev_tb: TAMAM -- on alim pin seviyesinde dogrulandi
 ceky31     ceky31_tb: TAMAM -- pinden cikan metin dogru
 === TAMAM: butun programlar altin modelle ayni ===
@@ -123,7 +127,7 @@ dökülme / 814 dolma** üretiyor, öykünücüyle rakam rakam aynı. Dairesel
 pencerenin, dökülme durum makinesinin ve dolma sırasının bit düzeyinde doğru
 olduğunu gösterir.
 
-`coklu_gorev` — üç görevli ön alımlı çizelgeleyici. RTL 174 528 komut yürütüp
+`coklu_gorev` — üç görevli ön alımlı çizelgeleyici. RTL 174 476 komut yürütüp
 141 baytı **NUL glifine kadar** aynı basıyor. O NUL bir kaza değil: paylaşılan
 günlükte kilit olmadığı için ön alım iki satırın arasına düşüyor ve bir yuva
 hiç yazılmadan atlanıyor. RTL ile öykünücünün aynı yarışı aynı yerde
@@ -150,10 +154,34 @@ yordam bir kez bile koşmuyor.
 
 `uyuyan_gorev` — gönüllü askıya alma. Görev durumu yediye çıktıktan sonra
 eklendi: uyku bütçesinin düşülmesi, uyandırma taraması ve bekleyen görevin
-atlanması RTL'de de aynı sonucu veriyor (348 375 komut). Öncelik taraması ve
-yaşlandırma da aynı yolda koşuyor. RTL'de WNIC yok ve
-`DISK_DURUM` 0 döner — öykünücüdeki boş aygıt davranışıyla aynı, dolayısıyla
-iki gerçeklem aynı anda uyanıyor.
+atlanması RTL'de de aynı sonucu veriyor (353 655 komut). Öncelik taraması ve
+yaşlandırma da aynı yolda koşuyor.
+
+**Girdi aygitlari (`0xFE40..0xFE44`).** Fare konumu ve düğmeleri seviye,
+klavye 16 gliflik bir FIFO. İki okuma yıkıcıdır ve etkileri istek kenarına
+değil, `hazir` üretilen çevrime bağlı: `0xFE43` en eski glifi düşürür,
+`0xFE44` fare mandalını temizler. Bekleme çevrimlerinde istek birkaç çevrim
+yüksek kalıyor; temizlik istek kenarına bağlansaydı olay vaktinden önce
+yenirdi. `0xFE44` bit 0 (klavye hazır) seviye duyarlıdır — `0xFE44` okumak
+tuşu düşürmez.
+
+`girdi_tb.v` bu sözleşmeyi çekirdeksiz sınar (`bellek.v` doğrudan sürülür),
+`girdi_uyku_tb.v` ise zinciri: görev uyur → çizelgeleyici `0xFE44`'ü yoklar →
+pinden olay gelir → görev derhal HAZIR olur. Uyarıcının zamanlaması sabit bir
+çevrim sayısına değil, **`0xFE44` okumasının görülmesine** bağlı; o okuma
+yalnızca girdi bekleyen bir görev varken oluştuğu için test bekleme
+çevrimlerinden bağımsız çalışıyor.
+
+Bu ikisinde altın model karşılaştırması yok, çünkü öykünücüde girdi
+sürülmüyor: `girdi_uyku.flow` orada tavan süreyle, **8 706 346** komutta
+uyanıyor (üretilen `girdi_uyku_beklenen.txt` bunu kaydeder; canlı bir
+beklenti değildir). RTL'de olay pinden geldiği için aynı program **18 343**
+komutta bitiyor — 475 kat fark. Testbench'in `dongu < 100000` denetimi tam
+olarak bunu kilitler: program bu kadar erken bitiyorsa uyanma zaman
+aşımından değil, olaydan gelmiştir.
+
+RTL'de WNIC yok ve `DISK_DURUM` 0 döner — öykünücüdeki boş aygıt
+davranışıyla aynı, dolayısıyla iki gerçeklem aynı anda uyanıyor.
 
 **Sınanmayan hata yolları.** Şunlar uygulandı ama hiçbir program onlardan
 geçmiyor: `SISTEM` (vektör 32; `.flow` dilinde karşılığı yok), iç içe kesme
@@ -161,7 +189,7 @@ tuzağı, çerçevesiz `KDON` tuzağı, `BAGLAM_KAYDET`'in yedekleme alanı taş
 denetimleri ve bellek hatası altında serileştirme.
 
 Bellek gecikmesi (`./sina.sh 3`) çevrim sayısını değiştiriyor (22 347 →
-36 987; `coklu_gorev` 1 069 327 → 1 633 648) ama sonuçları değiştirmiyor:
+36 987; `coklu_gorev` 1 069 022 → 1 633 190) ama sonuçları değiştirmiyor:
 duraklatma ağı çalışıyor ve zamanlayıcı komut saydığı için kesme noktası
 kaymıyor.
 

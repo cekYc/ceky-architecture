@@ -4,7 +4,7 @@
 ön alımlı çok görevli bir işletim sistemine.**
 
 Bu belge projenin bugünkü hâlini ve oraya nasıl gelindiğini özetler. Ayrıntılı
-gerekçeler — 203 karar kaydının tam metni — [README.md](README.md) içindedir;
+gerekçeler — 221 karar kaydının tam metni — [README.md](README.md) içindedir;
 bu rapor onları gruplayıp aralarındaki bağı kurar. v1.0 raporu
 ([RAPOR.md](RAPOR.md)) ilk 90 kararın anlık görüntüsüdür ve tarihsel kayıt
 olarak duruyor.
@@ -15,16 +15,16 @@ olarak duruyor.
 
 | Ölçüt | Değer |
 | --- | ---: |
-| Karar kaydı (ADR) | 203 |
+| Karar kaydı (ADR) | 226 |
 | Rust kaynağı | 22 064 satır (39 dosya) |
-| `.flow` kaynağı | 4 027 satır |
+| `.flow` kaynağı | 4 541 satır |
 | `.ceky` montaj örnekleri | 508 satır |
-| Verilog (RTL + testbench) | 2 424 satır |
-| Test | 493 birim/entegrasyon + 1 doküman testi |
-| Bağımlılıksız çekirdek | `--no-default-features`: 473 test, sıfır bağımlılık |
+| Verilog (RTL + testbench) | 2 878 satır |
+| Test | 507 birim/entegrasyon + 1 doküman testi |
+| Bağımlılıksız çekirdek | `--no-default-features`: 487 test, sıfır bağımlılık |
 | Komut kümesi | 32 opcode |
 | MMIO yazmacı | 47 |
-| Masaüstü çekirdeği | 12 851 sözcük |
+| Masaüstü çekirdeği | 14 344 sözcük |
 | Maske ROM (IPL) | 76 sözcük |
 | Bağlam geçişi | 463 komut (bekleyen görev yokken) |
 
@@ -294,9 +294,41 @@ tırmanan bir görev PID 0 ile berabere kalıp hiçbir zaman seçilemezdi; açl�
 407 378 / 202 650 komut yürütüyor — öncelik sıraya yansıyor, en düşük sınıf
 aç kalmıyor.
 
+Öncelik masaüstünde bir bedel yarattı: render döngüsü sınıf 0'da ve hiç
+bitmediği için konuk sekiz dilimden birini alıyor, `kos COLLATZ` duvar saati
+17 milyon komuta çıkıyordu. Çözüm yedinci durum oldu — `BLOKLU_GIRDI`.
+Masaüstü her karenin sonunda `gorev_girdi_bekle(400000)` çağırıyor: koşabilir
+başka bir görev varsa uykuya giriyor ve klavye/fare olayında ya da tavan
+süre dolduğunda uyanıyor. Güvenlik değişmezi korunuyor — koşabilir görev
+yoksa çağrı etkisiz. Duvar saati ~3,2 milyona indi; konuğun kendi işi hiç
+değişmedi.
+
+Son katman iletişim oldu. Konuk ile masaüstü arasındaki tek yönlü glif
+halkası, adresli ve tipli bir **posta kutusu** ile değiştirildi: sekiz
+sözcüklük zarf, görev başına sekiz zarflık dairesel kuyruk, geri baskı
+(durum 9) ve zaman aşımlı bekleme (durum 8). Sekiz sözcük ikinin kuvveti
+olduğu için indeksleme çarpma değil kaydırma, zarf da tek seferde pencereye
+sığıyor — kopyalama düz satır yazılabiliyor. Uyandırma çizelgeleyiciden
+geçmiyor: gönderen alıcıyı, alıcı da bekleyen göndereni doğrudan `HAZIR`
+yapıyor, gecikme bir zaman dilimi değil birkaç komut. Eski `mesaj.flow`
+silindi; iki paralel IPC mekanizması ikisini de yarım bırakırdı.
+
+Son olarak dinamik bellek yalıtıldı. İşlemcide MPU/MMU yok — bütün görevler
+tek bir `@data` uzamını paylaşıyor — dolayısıyla yalıtım yerleşimle sağlandı:
+her göreve ayrık bir adres aralığı (`0x7000 + ((pid - 1) << 12)`, 4096 sözcük)
+ve TCB'nin son iki hücresinde o aralığın nöbetçileri. Dilim kendi kendine
+yeter: ilk 1024 sözcük çerçeve yığını, kalan 3072'si arena. Yeni doğan görev
+dilimini sıfırlanmış devralıyor, zombiye düşen görevin imleci `O(1)` maliyetle
+tabanına çekiliyor.
+
+Denetim iki yerde eksik ve ikisi de belgeli: çerçeve yığını (prolog derleyici
+tarafından üretiliyor, araya denetim sokulamıyor) ve `alloc` deyimi (arena
+imlecini satır içi artırıyor). Sınır denetimi `arena_ayir` kullanan programlar
+için geçerli — VPU kilidiyle aynı durum.
+
 Aynı çekirdek **RTL'de de koşuyor.** `donanim/cekirdek.v`'ye kesme birimi
 eklendi ve `coklu_gorev` programı Verilog'da altın modelle bit-tam aynı
-sonucu veriyor: 174 528 komut, 141 bayt, paylaşılan günlükteki yarış deliğine
+sonucu veriyor: 174 476 komut, 141 bayt, paylaşılan günlükteki yarış deliğine
 kadar. İki tasarım kararı öykünücüden ayrıldı ve ikisi de RTL'in fiziksel
 kısıtından geliyor — zamanlayıcı çevrim değil **komut** sayıyor (çevrim sayısı
 iki gerçeklemede farklı, dolayısıyla eşdeğerliği imkânsız kılardı) ve dökülme
@@ -373,12 +405,21 @@ testleri pencere açmaz.
   uzak.
 - **Ekran kilidi zorlayıcı değil.** İşlemcide kullanıcı/denetçi ayrımı yok; bir
   konuğun VPU yazmaçlarına yazması engellenemez. Sözleşme kural olarak yazıldı:
-  ekranı çizen tek süreç PID 0'dır, başkası mesaj kuyruğuna bırakır.
+  ekranı çizen tek süreç PID 0'dır, başkası posta kutusuna zarf bırakır.
+- **Arena sınırı `alloc` deyiminde denetlenmiyor.** Kod üreteci imleci satır
+  içi artırıyor; denetim `arena_ayir` kullanan programlar için geçerli.
+- **Çerçeve yığını nöbetçisiz.** Taşarsa görevin kendi arenasına yürür.
+- **IPC'de kaynak filtresi yok.** Posta kutusu FIFO halkadır; sırasız eleman
+  çıkarmak farklı bir veri yapısı ister. Her zarf `KAYNAK_PID` taşıdığı için
+  ayıklamayı alıcı yapabiliyor.
+- **`ipc_gonder_bekle` zaman aşımsız.** İki görev birbirinin dolu kuyruğuna
+  bloklanarak yazarsa ikisi de uyanmaz.
 - **Öncelik dört sınıf ve tek boyut.** Sınıf içi sıralama round-robin; gerçek
   zamanlı garanti, son teslim tarihi veya CPU payı kotası yok.
-- **Masaüstü kritik sınıfta.** Render döngüsü konuğun sekiz katı CPU alıyor;
-  `kos COLLATZ` duvar saati 4,3 milyondan ~17 milyon komuta çıktı. Politika
-  tek çağrıyla değişir.
+- **Masaüstü boş kareleri de çiziyor.** Olay uykusu CPU'yu konuğa bırakıyor
+  ama tavan süre dolunca kare yine çiziliyor; konuğun payı `tavan /
+  (tavan + 160000)` ile sınırlı. Kirli bayrak (boş kareyi hiç çizmemek)
+  uygulanmadı.
 - **Bloklama öykünücüde gecikme kazandırmıyor.** Disk ve WNIC aktarımları
   atomiktir; bekleyen görev bir sonraki taramada zaten hazır bulunur. Ölçülebilir
   kazanç `UYKU` durumundadır.
@@ -389,8 +430,10 @@ testleri pencere açmaz.
   yordamı içinden `SISTEM` çağırmak tuzak üretir. Öykünücü 32 çerçeve yığar.
 - **RTL'de `BAGLAM_YUKLE`'den sonra `BAGLAM_KAYDET` tanımsız.** Yükleme
   yığınları `KDON`'a kadar taşımıyor; çizelgeleyici zaten önce kaydediyor.
-- **RTL'de disk, VPU ve ağ yok.** Kesme birimi geldi ama çevre birimlerinin
-  çoğu hâlâ yalnızca öykünücüde.
+- **RTL'de disk, VPU ve ağ yok.** Kesme birimi ve girdi bloğu
+  (`0xFE40..0xFE44`) taşındı; disk, VPU ve WNIC hâlâ yalnızca
+  öykünücüde ve RTL'de 0 dönüyor — öykünücünün boş aygıt davranışıyla
+  aynı olduğu için bekleyen görevler iki gerçeklemde de aynı anda uyanıyor.
 - **Mikro-Flow bir alt kümedir:** `cell`/`yield`, dört işlem, tek harfli
   değişkenler, parantez yok. İlk `yield` programı bitirir.
 - **Özyineleme `--taban-pencere` altında reddedilir:** sıfır dökülme sözü
@@ -403,7 +446,7 @@ testleri pencere açmaz.
 ## 7. Kapanış
 
 Projenin karakteri tek bir cümlede toplanabilir: **donanımın söylediği,
-şartnamenin söylediğinden önce gelir.** 203 kararın en az yirmisi, bir
+şartnamenin söylediğinden önce gelir.** 221 kararın en az yirmisi, bir
 belgenin iddia ettiği şeyin ölçüldüğünde tutmadığını gösterip yerine ölçülebilir
 bir alternatif koyuyor. Sıfır dökülme sözü de, W^X garantisi de, özerk açılışın
 "ana bilgisayar hiç dokunmadı" iddiası da bu yüzden test edilebilir birer olgu

@@ -1,9 +1,9 @@
-durum   : Durdu(348547)
-komut   : 348375
+durum   : Durdu(353829)
+komut   : 353655
 dokulme : 520
 dolma   : 520
 uart    : 29 bayt
 ---
-yog:208461
-uyk:24889
-bag:174
+yog:212206
+uyk:26220
+bag:176

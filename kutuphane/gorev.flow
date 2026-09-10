@@ -40,7 +40,15 @@
 --   +120     ONCELIK_TABAN   dogumda verilen kalici sinif (0..3)
 --   +121     ONCELIK_ETKIN   yaslandirmadan sonraki anlik oncelik (0..3)
 --   +122     AC_KALMA_DILIMI HAZIR'ken CPU alamadan gecen ardisik dongu
---   +123..127 rezerve
+--   +123     POSTA_BAS     okunacak zarfin indeksi (0..7)
+--   +124     POSTA_SON     yazilacak zarfin indeksi (0..7)
+--   +125     POSTA_SAYISI  bekleyen zarf sayisi (0..8)
+--   +126     ARENA_TABAN   gorevin dinamik bolgesinin basi (nobetci)
+--   +127     ARENA_TAVAN   asilamayacak ust sinir (nobetci)
+--
+-- Nobetciler `kutuphane/bellek.flow` tarafindan doldurulur; 0 iken sinir
+-- kurulmamis sayilir. Blok bu ikisiyle tamamen doldu -- 128 sozcugun hepsi
+-- kullanimda.
 --
 -- ONCELIK SINIFLARI (kucuk sayi = yuksek oncelik)
 --   0 Kritik/Etkilesim  masaustu cekirdegi (PID 0)
@@ -70,6 +78,9 @@
 --   4 BLOKLU_AG      WNIC yanitini bekliyor
 --   5 UYKU           ENGEL_ARG komut kadar askida
 --   6 ZOMBI          en dis cerceveden dondu (vektor 5), temizlik bekliyor
+--   7 BLOKLU_GIRDI   girdi olayini ya da tavan sureyi bekliyor
+--   8 BLOKLU_IPC_AL  posta kutusuna zarf gelmesini bekliyor
+--   9 BLOKLU_IPC_VER hedef posta kutusunda yer acilmasini bekliyor
 --
 -- Ikili model (hazir/bitti) yetmiyordu: aygit bekleyen bir gorev 20000
 -- komutluk zaman dilimini yoklama dongusunde harciyordu. Cizelgeleyici artik
@@ -97,13 +108,14 @@
 --   cek[5] = 0x0205  ekranin sahibi olan PID
 --   cek[6] = 0x0206  son gecisteki komut sayaci (0xFE03) degeri
 --   cek[7] = 0x0207  son gecisteki dokulme sayaci (0xFE0A) degeri
---   cek[8] = 0x0208  mesaj kuyrugunun adresi (bkz. kutuphane/mesaj.flow)
---   cek[9] = 0x0209  mesaj kuyrugunun kapasitesi
+--   cek[8] = 0x0208  rezerve (eski glif halkasindan bosaldi)
+--   cek[9] = 0x0209  rezerve
 --   cek[10] = 0x020A son zaman diliminde gecen komut sayisi (uyku muhasebesi)
 --   cek[11] = 0x020B gorev tablosunun bitis adresi (tablo + sayi * 128)
 --   cek[12] = 0x020C bekleyen (BLOKLU veya UYKU) gorev sayisi
 --   cek[13] = 0x020D taramada bulunan en kucuk ONCELIK_ETKIN
 --   cek[14] = 0x020E secilen gorev blogunun adresi (0 = bulunamadi)
+--   cek[15] = 0x020F posta kutusu alaninin tabani (bkz. kutuphane/ipc.flow)
 --
 -- Secim durumu kuresellerde cunku `cizelge_sec` uc yerelden fazlasini
 -- tasiyamiyor: dorduncu yerel pencere zirvesini sekizin ustune cikariyor ve
@@ -128,8 +140,6 @@
 --   uretir. Olcum: masa.flow ve --taban-pencere 4 ile derlenen konuklar sifir
 --   dokulmeyle calisir, yani sinir pratikte uzaktir.
 
-include "kutuphane/mesaj.flow"
-
 -- PID'in gorev blogunun adresi.
 flow gorev_blogu(cell pid) -> (cell a) =>
     0x200 ~> cell cek
@@ -141,10 +151,12 @@ flow gorev_blogu(cell pid) -> (cell a) =>
 -- PID 0 cagiranin kendisidir; bagalami zaten islemcide durdugu icin TCB'si
 -- ilk kesmede dolar. Yalnizca DURUM'u (KOSUYOR) ve iki isaretcisi kurulur.
 --
--- PID 0 aynı zamanda **bos gorevdir**: bloklanamaz ve hicbir zaman HAZIR
--- olmaktan cikmaz. Cizelgeleyicinin "hicbir gorev kosamiyor" hali bu yuzden
--- olusmaz; hepsi bekliyorsa sira PID 0'a doner ve o girdiyi yoklayip ekrani
--- tazeler. `gorev_blokla` PID 0 icin sessizce etkisizdir.
+-- PID 0 **bos gorevdir**: `gorev_blokla` onun icin sessizce etkisizdir ve
+-- cizelgeleyicinin "hicbir gorev kosamiyor" hali olusmaz.
+--
+-- Tek istisna `gorev_girdi_bekle`dir. Kural oradan da bozulmuyor, kosula
+-- baglaniyor: PID 0 ancak sistemde kosabilir baska bir gorev varken uykuya
+-- girer. Yoksa cagri sessizce etkisizdir ve dongu donmeye devam eder.
 flow gorev_baslat(cell tablo, cell sayi) =>
     0x200 ~> cell cek
     tablo ~> cek[0]
@@ -159,6 +171,7 @@ flow gorev_baslat(cell tablo, cell sayi) =>
     0 ~> cek[12]
     4 ~> cek[13]
     0 ~> cek[14]
+    0 ~> cek[15]
     0 ~> cell i
     loop i < (sayi << 7) =>
         0 ~> tablo[i]
@@ -368,9 +381,82 @@ flow gorev_blokla(cell durum, cell arg) =>
     [: end :]
 [: end :]
 
+-- Bekleyen bir gorevi dogrudan HAZIR yapar.
+--
+-- Cizelgeleyicinin periyodik taramasini beklemeyen uyandirma yollari icin:
+-- IPC'de zarf birakan gonderici, aliciyi birkac komut icinde uyandirir.
+-- Bekleyen sayacini da dusurur -- `cek[12]` degismezinin tek diger yeri
+-- `cizelge_uyandir`dir (bkz. oradaki not).
+flow gorev_uyandir(cell b) =>
+    0x200 ~> cell cek
+    1 ~> b[112]
+    0 ~> b[118]
+    (cek[12] - 1) ~> cek[12]
+[: end :]
+
 -- Kosan gorevi verilen komut butcesi kadar uyutur.
 flow gorev_uyut(cell komut) =>
     gorev_blokla(5, komut)
+[: end :]
+
+-- PID 0'in disindaki kosabilir gorev sayisi.
+flow gorev_hazir_sayisi() -> (cell n) =>
+    0x200 ~> cell cek
+    cek[0] ~> cell b
+    0 ~> cell adet
+    0 ~> cell i
+    loop i < cek[1] =>
+        guard i == 0 else =>
+            guard (b[112] != 1) & (b[112] != 2) else =>
+                adet + 1 ~> adet
+            [: end :]
+        [: end :]
+        (b + 128) ~> b
+        i + 1 ~> i
+    [: end :]
+    yield (adet)
+[: end :]
+
+-- Kosan gorevi askiya alir; PID 0 icin kosula baglidir.
+--
+-- GUVENLIK INVARIANTI. PID 0 ancak kosabilir baska bir gorev varsa uyur;
+-- yoksa cagri etkisizdir. Boylece "hicbir gorev kosamiyor, cizelgeleyicinin
+-- KDON ile donecegi yer yok" hali olusmaz. Diger gorevler icin kosul aranmaz:
+-- onlarin uyumasi zaten PID 0'i bos gorev olarak birakir.
+--
+-- `gorev_blokla`dan farki tam olarak budur: o PID 0 icin kosulsuz etkisizdir
+-- (genel API'nin guvenlik ozelligi), bu ise kosullu izin verir. Olay uykusu
+-- ve IPC beklemesi bu yolu kullanir.
+flow gorev_kosullu_blokla(cell durum, cell arg) =>
+    0x200 ~> cell cek
+    guard (cek[2] == 0) & (gorev_hazir_sayisi() == 0) else =>
+        (cek[0] + (cek[2] << 7)) ~> cell b
+        durum ~> b[112]
+        arg ~> b[118]
+        0 ~> b[119]
+        (cek[12] + 1) ~> cek[12]
+        gorev_birak()
+    [: end :]
+[: end :]
+
+-- Kosan gorevi girdi olayina ya da tavan sureye kadar uykuya alir.
+--
+-- Masaustunun olay dongusu icin: girdi yokken kare cizmeye devam etmek
+-- yerine CPU'yu konuk gorevlere birakir. Uyanma kosulu **veya**dir --
+-- klavye/fare olayi ya da tavan surenin dolmasi. Tavan sure, girdi hic
+-- gelmese bile imlecin yanip sonmesini ve animasyonlarin donmasini engeller.
+flow gorev_girdi_bekle(cell tavan) =>
+    gorev_kosullu_blokla(7, tavan)
+[: end :]
+
+-- Gorevi uyandiran olay: bit 0 klavye, bit 1 fare, 4 = tavan sure doldu.
+--
+-- SARTNAMEDEN SAPMA: sartname 1 klavye / 2 fare / 3 zaman asimi diyordu ama
+-- "ikisi birden" ile "zaman asimi" ayni degeri aliyordu. Bit maskesi + 4
+-- kayipsiz ve ilk iki deger sartnameyle ayni.
+flow gorev_girdi_kodu(cell pid) -> (cell k) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[119])
 [: end :]
 
 -- Kosan gorevi disk aktarimi bitene kadar askiya alir.
@@ -387,9 +473,24 @@ flow gorev_ag_bekle(cell hedef) =>
 --
 -- Her baglam gecisinde bir kez kosar. Uc bekleme turu de burada cozulur:
 --
---   UYKU        ENGEL_ARG'dan gecen dilim suresi dusulur (cek[10])
---   BLOKLU_DISK DISK_DURUM (0xFE13) mesgul biti indi mi
---   BLOKLU_AG   WNIC_DURUM (0xFE21) TAMAM ya da HATA biti kalkti mi
+--   UYKU         ENGEL_ARG'dan gecen dilim suresi dusulur (cek[10])
+--   BLOKLU_DISK  DISK_DURUM (0xFE13) mesgul biti indi mi
+--   BLOKLU_AG    WNIC_DURUM (0xFE21) TAMAM ya da HATA biti kalkti mi
+--   BLOKLU_GIRDI GIRDI_DURUM (0xFE44) bir olay var mi, ya da tavan doldu mu
+--   BLOKLU_IPC_AL  yalnizca zaman asimi; zarf gelince gonderici uyandirir
+--   BLOKLU_IPC_VER burada islenmez; yer acilinca alici uyandirir
+--
+-- GIRDI_DURUM YIKICI OKUNUR. Bit 1 (fare degisti) okundukca temizlenir --
+-- "son yoklamadan beri" anlami tasir. Cizelgeleyici bu yuzden onu **tek**
+-- yerde ve yalnizca girdi bekleyen bir gorev varken okur; okudugu degeri de
+-- atmaz, gorevin BEKLEME_KODU'na yazar. Sozlesme sudur: girdi bekleyen bir
+-- gorev fare kenarini cizelgeleyiciden ogrenir, `0xFE44`'u kendisi yoklamaz.
+-- Fare **konumu** (0xFE40..0xFE42) seviye sinyalidir, ondan etkilenmez.
+--
+-- Sartname bu tarama icin `0xFE43` ve `0xFE40` adreslerini veriyordu. Ikisi
+-- de yanlis: `0xFE43` klavye kuyrugunun kendisidir ve okumak bir tusu
+-- **dusurur** -- cizelgeleyici kullanicinin tuslarini yerdi. `0xFE40` ise
+-- farenin X konumu. Dogru yazmac ikisi icin de `0xFE44`.
 --
 -- Aygit durum kodu BEKLEME_KODU'na (+119) kopyalanir: gorev uyandiginda
 -- yoklama yapmadan sonucu ogrenir.
@@ -441,6 +542,28 @@ flow cizelge_uyandir() =>
                     guard b[120] < 1 else =>
                         1 ~> b[121]
                     [: end :]
+                [: end :]
+            [: end :]
+            guard b[112] != 8 else =>
+                (b[118] - cek[10]) ~> b[118]
+                guard b[118] > 0 else =>
+                    0 ~> b[118]
+                    1 ~> b[112]
+                    (cek[12] - 1) ~> cek[12]
+                [: end :]
+            [: end :]
+            guard b[112] != 7 else =>
+                (b[118] - cek[10]) ~> b[118]
+                -- Tek okuma: deger dogrudan BEKLEME_KODU'na yazilir, cunku
+                -- ikinci bir okuma fare kenarini kaybederdi.
+                (@io[0xFE44] & 3) ~> b[119]
+                guard (b[119] == 0) & (b[118] > 0) else =>
+                    guard b[119] != 0 else =>
+                        4 ~> b[119]
+                    [: end :]
+                    0 ~> b[118]
+                    1 ~> b[112]
+                    (cek[12] - 1) ~> cek[12]
                 [: end :]
             [: end :]
             -- Blok adresi carpma yerine toplama ile yurur: `cek[0] + i * 128`
@@ -570,6 +693,11 @@ kesme 5 =>
     guard cek[1] == 0 else =>
         (cek[0] + (cek[2] << 7)) ~> cell b
         6 ~> b[112]
+        -- Cop toplama: gorevin dinamik alani tabana geri cekilir. Bump-pointer
+        -- modelinde parcalanma yok, maliyet O(1).
+        guard b[126] == 0 else =>
+            b[126] ~> b[114]
+        [: end :]
         gorev_sayacini_isle(b)
         guard cek[12] == 0 else =>
             cizelge_uyandir()

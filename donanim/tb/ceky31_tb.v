@@ -21,7 +21,9 @@ module ceky31_tb;
         .SAAT_HZ(SAAT_HZ), .BAUD(BAUD),
         .GIRIS(31'h4000_0000),
         .VERI_BITI(17), .KOD_BITI_SAY(14), .BEKLEME(0)
-    ) u (.clk(clk), .rst_n(rst_n), .uart_tx_pin(tx), .led(led));
+    ) u (.clk(clk), .rst_n(rst_n), .uart_tx_pin(tx), .led(led),
+         .klavye_bas(1'b0), .klavye_glif(7'd0),
+         .fare_x_i(16'd0), .fare_y_i(16'd0), .fare_dugme_i(2'd0));
 
     always #5 clk = ~clk;    // 100 MHz simulasyon saati (bolen yine BOLEN)
 

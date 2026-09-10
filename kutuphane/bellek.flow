@@ -1,0 +1,181 @@
+-- bellek.flow -- gorev basina arena dilimleri ve sinirli tahsis.
+--
+-- Islemcide MPU/MMU yok: butun gorevler tek bir @data uzamini paylasiyor ve
+-- donanim hicbir erisimi engellemiyor. Yalitim bu yuzden **yerlesimle**
+-- saglaniyor: her goreve ayrik bir adres araligi verilir, TCB'nin son iki
+-- hucresi de o araligin nobetcisi olur.
+--
+-- VERI BOLGESI HARITASI
+--   0x0204          __cerceve_ptr (derleyicinin sistem sozcugu)
+--   0x0300          __arena_ptr   (derleyicinin sistem sozcugu)
+--   0x0301..0x2FFF  uretilen veri bolumu
+--   0x3000..0x3FFF  PID 0'in cerceve yigini (derleyicinin CERCEVE_TABANI'si)
+--   0x4000..0x6FFF  PID 0 arenasi -- 12288 sozcuk
+--   0x7000..0xDFFF  PID 1..7 dilimleri -- gorev basina tam 4096 sozcuk
+--   0xE000..0xEFFF  rezerve sistem tamponu
+--   0xF000..0xFDFF  donanimsal dokulme yigini
+--   0xFE00..0xFFFF  MMIO
+--
+-- Dilim tabani `0x7000 + ((pid - 1) << 12)` ile bulunur: carpma ve bolme yok.
+--
+-- SARTNAMEDEN SAPMA: sartname PID 0'a 0x2000..0x6FFF veriyordu. 0x3000..0x3FFF
+-- derleyicinin cerceve yigini (`CERCEVE_TABANI`) ve 0x4000 da onun arena
+-- baslangici (`ARENA_BASLANGICI`); PID 0'in arenasi bu yuzden 0x4000'den
+-- basliyor. 0x2000..0x2FFF bos birakildi.
+--
+-- KONUK DILIMININ ICI
+--   taban + 0x000 .. + 0x3FF   cerceve yigini (1024 sozcuk)
+--   taban + 0x400 .. + 0xFFF   arena (3072 sozcuk)
+--
+--   Cerceve yigini **nobetcisiz**dir: prolog derleyici tarafindan uretiliyor
+--   ve araya bir denetim sokulamiyor. Tasarsa arenaya yurur. 1024 sozcuk
+--   olcumden geldi -- konuklarin cerceve zinciri yuzlerce sozcuk mertebesinde.
+--
+-- ZORLAYICI DEGIL, SOZLESME. Derleyicinin `alloc` deyimi arena imlecini
+-- **satir ici** artiriyor (bkz. src/dil/kod_uretec.rs, `alloc_uret`) ve
+-- nobetciye bakmiyor. Sinir denetimi bu yuzden `arena_ayir` kullanan
+-- programlar icin gecerli. `alloc`'u da denetlemek kod uretecini degistirmeyi
+-- ve tasma halinde ne yapilacagina karar vermeyi ister -- `alloc` bir deyim
+-- oldugu icin hata donduremez, ancak tuzak uretebilir. VPU kilidiyle ayni
+-- durum: donanimda ayricalik yokken kural kural olarak kalir.
+
+include "kutuphane/gorev.flow"
+
+-- Gorevin dilim tabani. PID 0 derleyicinin arena baslangicini kullanir.
+flow arena_dilim_tabani(cell pid) -> (cell a) =>
+    guard pid != 0 else =>
+        yield (0x4000)
+    [: end :]
+    yield (0x7000 + ((pid - 1) << 12))
+[: end :]
+
+-- Gorevin dilim tavani (dahil degil).
+flow arena_dilim_tavani(cell pid) -> (cell a) =>
+    guard pid != 0 else =>
+        yield (0x7000)
+    [: end :]
+    yield (0x7000 + (pid << 12))
+[: end :]
+
+-- Konuk gorevin cerceve yigini: dilimin ilk 1024 sozcugu.
+flow arena_konuk_cerceve(cell pid) -> (cell a) =>
+    arena_dilim_tabani(pid) ~> (cell t)
+    yield (t)
+[: end :]
+
+-- Konuk gorevin arenasi: dilimin kalani.
+flow arena_konuk_arena(cell pid) -> (cell a) =>
+    arena_dilim_tabani(pid) ~> (cell t)
+    yield (t + 0x400)
+[: end :]
+
+-- Gorevin nobetcilerini standart haritadan doldurur.
+--
+-- `gorev_kur` blogun tamamini sifirladigi icin bu cagri ondan **sonra**
+-- gelmeli.
+flow arena_sinirlarini_kur(cell pid) =>
+    gorev_blogu(pid) ~> (cell b)
+    guard pid != 0 else =>
+        0x4000 ~> b[126]
+        0x7000 ~> b[127]
+        yield ()
+    [: end :]
+    arena_dilim_tabani(pid) ~> (cell t)
+    (t + 0x400) ~> b[126]
+    (t + 0x1000) ~> b[127]
+[: end :]
+
+-- Gorevin arenasini sifirlar.
+--
+-- Yeni dogan gorev dilimini temiz devralsin diye: onceki sakininin verisi
+-- okunabilir kalmasin. Maliyet dilim boyu kadar; konuk icin 3072 sozcuk.
+flow arena_temizle(cell pid) =>
+    gorev_blogu(pid) ~> (cell b)
+    b[126] ~> cell p
+    0 ~> cell i
+    loop (p + i) < b[127] =>
+        0 ~> p[i]
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Gorevin arena tabani (nobetci).
+flow arena_tabani(cell pid) -> (cell a) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[126])
+[: end :]
+
+-- Gorevin arena tavani (nobetci); 0 ise sinir kurulmamis.
+flow arena_tavani(cell pid) -> (cell a) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[127])
+[: end :]
+
+-- Sinir denetimli tahsis. Yer yoksa 0 doner.
+--
+-- Nobetci 0 iken sinir yok sayilir: `bellek.flow` iceren bir program cekirdek
+-- olmadan (kabuk altinda) da kosabilmeli.
+flow arena_ayir(cell sozcuk) -> (cell p) =>
+    0x200 ~> cell cek
+    (cek[0] + (cek[2] << 7)) ~> cell b
+    cek[256] ~> cell eski
+    guard (b[127] == 0) | ((eski + sozcuk) <= b[127]) else =>
+        yield (0)
+    [: end :]
+    (eski + sozcuk) ~> cek[256]
+    yield (eski)
+[: end :]
+
+-- O anki tahsis imlecini dondurur (isaret).
+--
+-- `arena_geri` ile birlikte kullanilir: gecici tahsisleri toplu birakmanin
+-- guvenli yolu. `arena_sifirla` tabana kadar iner ve **onceki canli
+-- tahsisleri de** serbest birakir; uzun omurlu yapilari arenada tutan bir
+-- gorev (ornegin masaustu, calisma alanini oradan aliyor) onu cagirmamali.
+flow arena_isaret() -> (cell m) =>
+    yield (@data[0x300])
+[: end :]
+
+-- Imleci verilen isarete geri ceker.
+--
+-- Isaret aralik disindaysa hicbir sey yapmaz: ileri gitmek tahsis degildir,
+-- taban altina inmek de baska bir gorevin alanini serbest birakmak olurdu.
+flow arena_geri(cell m) =>
+    0x200 ~> cell cek
+    (cek[0] + (cek[2] << 7)) ~> cell b
+    guard (m > cek[256]) | (m < b[126]) else =>
+        m ~> cek[256]
+    [: end :]
+[: end :]
+
+-- Gorevin butun dinamik alanini tek adimda birakir.
+--
+-- Bump-pointer modelinde parcalanma yoktur: imleci tabana cekmek her seyi
+-- serbest birakir, maliyeti O(1). Dikkat: **her seyi** -- cagrilmadan once
+-- yapilmis tahsisler de gecersizlesir. Gecici bir blogu birakmak icin
+-- `arena_isaret`/`arena_geri` cifti var.
+flow arena_sifirla() =>
+    0x200 ~> cell cek
+    (cek[0] + (cek[2] << 7)) ~> cell b
+    guard b[126] == 0 else =>
+        b[126] ~> cek[256]
+    [: end :]
+[: end :]
+
+-- Kalan serbest sozcuk sayisi; sinir kurulmamissa -1.
+flow arena_kalan() -> (cell n) =>
+    0x200 ~> cell cek
+    (cek[0] + (cek[2] << 7)) ~> cell b
+    guard b[127] != 0 else =>
+        yield (0 - 1)
+    [: end :]
+    yield (b[127] - cek[256])
+[: end :]
+
+-- Standart harita ile gorev dogurur: dilimi ayirir, nobetcileri kurar,
+-- arenayi temizler.
+flow gorev_dogur(cell pid, cell giris) =>
+    gorev_kur(pid, giris, arena_konuk_cerceve(pid), arena_konuk_arena(pid))
+    arena_sinirlarini_kur(pid)
+    arena_temizle(pid)
+[: end :]

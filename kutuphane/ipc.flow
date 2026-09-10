@@ -1,0 +1,259 @@
+-- ipc.flow -- gorevler arasi zarf tabanli mesajlasma (posta kutusu).
+--
+-- Onceki `mesaj.flow` tek yonlu bir glif halkasiydi: konuk yazar, masaustu
+-- okur. Adres yok, tip yok, geri baski yok. Bu kutuphane onun yerini alir.
+--
+-- ZARF (8 SOZCUK)
+--   +0  KAYNAK_PID   gonderen gorev
+--   +1  HEDEF_PID    alici gorev
+--   +2  MESAJ_TIPI   1 metin, 2 komut, 3 veri, 4 blok
+--   +3  YUK_BOYU     zarftaki gecerli yuk sozcugu sayisi (0..4)
+--   +4..+7 YUK       dogrudan veri alani
+--
+-- Sekiz sozcuk kasitli: ikinin kuvveti oldugu icin indeksleme carpma degil
+-- kaydirma (`<< 3`), ve zarfin tamami tek seferde pencereye sigar. Kisa
+-- mesajlar -- glif paketleri, koordinatlar, sayilar -- isaretci kullanmadan
+-- dogrudan yukte tasinir.
+--
+-- POSTA KUTUSU
+--   Her gorev icin 8 zarflik dairesel kuyruk = 64 sozcuk. Kuyruk basliklari
+--   TCB'nin rezerve son alanlarindadir:
+--     +123 POSTA_BAS    okunacak zarfin indeksi (0..7)
+--     +124 POSTA_SON    yazilacak zarfin indeksi (0..7)
+--     +125 POSTA_SAYISI bekleyen zarf sayisi (0..8)
+--
+--   Zarf adresi = TABAN + (pid << 6) + (indeks << 3). Carpma yok, bolme yok.
+--
+-- BLOKLAMA
+--   Durum 8 BLOKLU_IPC_AL   kuyruk bos, mesaj bekleniyor
+--   Durum 9 BLOKLU_IPC_VER  hedef kuyruk dolu, yer bekleniyor (geri baski)
+--
+--   Uyandirma cizelgeleyiciden gecmez: `ipc_gonder` hedefi, `ipc_al` da
+--   bekleyen gondericiyi dogrudan HAZIR yapar (`gorev_uyandir`). Boylece
+--   gecikme bir zaman dilimi degil, birkac komuttur. Cizelgeleyicinin tek isi
+--   `BLOKLU_IPC_AL` icin zaman asimini isletmek.
+--
+-- SARTNAMEDEN SAPMA: kaynak PID filtresi yok. Sartname `ipc_al`'a bir filtre
+-- veriyordu ama FIFO halkadan sirasiz eleman cikarmak farkli bir veri yapisi
+-- ister. Posta kutusu zaten gorev basina ayri ve her zarf KAYNAK_PID tasiyor;
+-- ayiklamayi alici yapabiliyor.
+--
+-- KILITLENME UYARISI: `ipc_gonder_bekle` zaman asimsizdir. Iki gorev
+-- birbirinin dolu kuyruguna bloklanarak yazarsa ikisi de uyanmaz. Bloklamayan
+-- `ipc_gonder` bu yuzden varsayilan yoldur.
+
+include "kutuphane/gorev.flow"
+
+-- Mesaj tipleri.
+flow ipc_metin() -> (cell t) =>
+    yield (1)
+[: end :]
+
+flow ipc_komut() -> (cell t) =>
+    yield (2)
+[: end :]
+
+flow ipc_veri() -> (cell t) =>
+    yield (3)
+[: end :]
+
+flow ipc_blok() -> (cell t) =>
+    yield (4)
+[: end :]
+
+-- Posta kutusu alanini kurar. Cagiran `sayi << 6` sozcuk ayirmis olmali.
+flow ipc_kur(cell taban) =>
+    0x200 ~> cell cek
+    taban ~> cek[15]
+    cek[0] ~> cell b
+    0 ~> cell i
+    loop i < cek[1] =>
+        0 ~> b[123]
+        0 ~> b[124]
+        0 ~> b[125]
+        (b + 128) ~> b
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Sekiz sozcugu duz satir halinde kopyalar.
+--
+-- Dongu kurulmuyor: sayac bir yuva daha tutar ve dongu govdesi zaten sekiz
+-- satir. Duz satir hem daha sig hem daha hizli.
+flow ipc_kopyala(cell kaynak, cell hedef) =>
+    kaynak[0] ~> hedef[0]
+    kaynak[1] ~> hedef[1]
+    kaynak[2] ~> hedef[2]
+    kaynak[3] ~> hedef[3]
+    kaynak[4] ~> hedef[4]
+    kaynak[5] ~> hedef[5]
+    kaynak[6] ~> hedef[6]
+    kaynak[7] ~> hedef[7]
+[: end :]
+
+-- Gorevin posta kutusundaki bekleyen zarf sayisi.
+flow ipc_sayisi(cell pid) -> (cell n) =>
+    gorev_blogu(pid) ~> (cell b)
+    yield (b[125])
+[: end :]
+
+-- Zarfi hedefin posta kutusuna birakir.
+--
+--   0 kuyruk dolu -- cagiran yeniden denemeli
+--   1 birakildi
+--   2 posta kutusu kurulu degil, zarf dusuruldu -- yeniden denemek anlamsiz
+--
+-- Ucuncu deger kasitli: `ipc.flow` iceren bir konuk cekirdek olmadan da
+-- (kabuk altinda) kosabilmeli. Posta kutusu tabani sifirken yazmak dogrudan
+-- vektor tablosunu ezerdi.
+--
+-- KAYNAK_PID ve HEDEF_PID cagiran adina doldurulur; zarfin o iki sozcugunu
+-- kurmak gerekmez.
+flow ipc_gonder(cell hedef, cell zarf) -> (cell tamam) =>
+    0x200 ~> cell cek
+    guard cek[15] != 0 else =>
+        yield (2)
+    [: end :]
+    (cek[0] + (hedef << 7)) ~> cell b
+    guard b[125] < 8 else =>
+        yield (0)
+    [: end :]
+    cek[2] ~> zarf[0]
+    hedef ~> zarf[1]
+    ipc_kopyala(zarf, cek[15] + (hedef << 6) + (b[124] << 3))
+    ((b[124] + 1) & 7) ~> b[124]
+    (b[125] + 1) ~> b[125]
+    -- Alici mesaj bekliyorsa cizelgeleyiciyi beklemeden uyandir.
+    guard b[112] != 8 else =>
+        gorev_uyandir(b)
+    [: end :]
+    yield (1)
+[: end :]
+
+-- Zarfi birakir; kuyruk doluysa yer acilana kadar bloklanir.
+--
+-- Zaman asimi yoktur: kilitlenme riski icin modul basligina bak. Kuyrugu
+-- bosaltacak kimse yoksa dongu cikmaz -- PID 0 icin kosullu bloklama da
+-- bunu cozmez, cunku o durumda zaten kosabilir gorev yoktur.
+flow ipc_gonder_bekle(cell hedef, cell zarf) =>
+    ipc_gonder(hedef, zarf) ~> (cell tamam)
+    loop tamam == 0 =>
+        gorev_kosullu_blokla(9, hedef)
+        ipc_gonder(hedef, zarf) ~> tamam
+    [: end :]
+[: end :]
+
+-- Kendi posta kutusundan bir zarf alir. Kuyruk bossa 0 doner.
+flow ipc_al(cell zarf) -> (cell var) =>
+    0x200 ~> cell cek
+    guard cek[15] != 0 else =>
+        yield (0)
+    [: end :]
+    (cek[0] + (cek[2] << 7)) ~> cell b
+    guard b[125] != 0 else =>
+        yield (0)
+    [: end :]
+    ipc_kopyala(cek[15] + (cek[2] << 6) + (b[123] << 3), zarf)
+    ((b[123] + 1) & 7) ~> b[123]
+    (b[125] - 1) ~> b[125]
+    -- Yer acildi: bu kuyruga yazmak icin bekleyen varsa uyandir.
+    ipc_gondericiyi_uyandir(cek[2])
+    yield (1)
+[: end :]
+
+-- Verilen kuyruga yazmak uzere bloklanmis gorevleri HAZIR yapar.
+--
+-- `gorev_blokla(9, hedef)` ENGEL_ARG'a hedef PID'i yaziyor; tarama onu
+-- karsilastiriyor. Ayri bir akis cunku `ipc_al` zaten bes yerelle calisiyor.
+flow ipc_gondericiyi_uyandir(cell hedef) =>
+    0x200 ~> cell cek
+    cek[0] ~> cell b
+    0 ~> cell i
+    loop i < cek[1] =>
+        guard (b[112] != 9) | (b[118] != hedef) else =>
+            gorev_uyandir(b)
+        [: end :]
+        (b + 128) ~> b
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Zarf gelene ya da tavan sure dolana kadar bekler; zarf yoksa 0 doner.
+--
+-- Tavan 0 ise hic bloklanmaz (yoklama). Negatif deger sonsuz bekleme demek
+-- degildir: cizelgeleyicinin uyku muhasebesi negatif butceyi hemen dolmus
+-- sayar, dolayisiyla sonsuz bekleme yerine `loop` ile tekrar denemek gerekir.
+flow ipc_al_bekle(cell zarf, cell tavan) -> (cell var) =>
+    ipc_al(zarf) ~> (cell v)
+    guard v == 0 else =>
+        yield (1)
+    [: end :]
+    guard tavan != 0 else =>
+        yield (0)
+    [: end :]
+    gorev_kosullu_blokla(8, tavan)
+    ipc_al(zarf) ~> v
+    yield (v)
+[: end :]
+
+-- Dort glifi tek IPC_METIN zarfi olarak yollar.
+--
+-- Geri baskili: hedef kuyruk doluysa yer acilana kadar bloklanir. Metin
+-- akisinin sessizce delinmesi, bir satirin ortasindan kaybolmasi demek
+-- olurdu. Posta kutusu hic kurulu degilse zarf dusurulur ve dongu kurulmaz.
+flow ipc_metin_gonder(cell hedef, cell zarf, pack p) =>
+    1 ~> zarf[2]
+    1 ~> zarf[3]
+    (p as cell) ~> zarf[4]
+    ipc_gonder_bekle(hedef, zarf)
+[: end :]
+
+-- Sabit basamakli bir sayiyi IPC_METIN zarflari olarak yollar.
+--
+-- Her zarf dort glif tasir; sayinin basamaklari dortlu paketlere bolunur.
+flow ipc_sayi_gonder(cell hedef, cell zarf, cell v, cell basamak) =>
+    1 ~> zarf[2]
+    1 ~> zarf[3]
+    ipc_bolen(basamak) ~> (cell bolen)
+    loop bolen > 0 =>
+        ipc_hane_paketi(v, bolen) ~> zarf[4]
+        ipc_gonder_bekle(hedef, zarf)
+        (bolen / 10000) ~> bolen
+    [: end :]
+[: end :]
+
+-- `basamak` haneli bir sayinin en yuksek hanesinin bolen degeri.
+flow ipc_bolen(cell basamak) -> (cell b) =>
+    1 ~> cell bolen
+    0 ~> cell i
+    loop i < (basamak - 1) =>
+        (bolen * 10) ~> bolen
+        i + 1 ~> i
+    [: end :]
+    yield (bolen)
+[: end :]
+
+-- Tek hane; bolen 0 ise glif de 0 (bos) doner.
+flow ipc_hane(cell v, cell d) -> (cell g) =>
+    guard d != 0 else =>
+        yield (0)
+    [: end :]
+    yield (48 + ((v / d) % 10))
+[: end :]
+
+-- `bolen`den baslayan dort haneyi tek pakete koyar.
+--
+-- Dongu yerine dort cagri: dongu sayaci ve bolen ilerletici iki yuva daha
+-- tutuyordu ve akis dokulme sinirini asiyordu (9 yuva). Boyle 7'de kaliyor.
+flow ipc_hane_paketi(cell v, cell bolen) -> (cell p) =>
+    0 ~> cell paket
+    ipc_hane(v, bolen) ~> (cell g)
+    (paket | g) ~> paket
+    ipc_hane(v, bolen / 10) ~> g
+    (paket | (g << 7)) ~> paket
+    ipc_hane(v, bolen / 100) ~> g
+    (paket | (g << 14)) ~> paket
+    ipc_hane(v, bolen / 1000) ~> g
+    (paket | (g << 21)) ~> paket
+    yield (paket)
+[: end :]

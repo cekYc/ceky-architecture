@@ -12,7 +12,13 @@
 --
 -- `kos` ile yuklenen program **ayri bir gorev** olarak baslatilir (PID 1) ve
 -- zamanlayici kesmesi masaustuyle arasinda gidip gelir: masaustu kare cizmeye
--- devam ederken konuk arka planda ilerler. Isbirlikci surumde denetim konuk
+-- devam ederken konuk arka planda ilerler.
+--
+-- Masaustu oncelik sinifi 0'dadir (kritik/etkilesim) ve render dongusu hic
+-- bitmez; bu ikisi bir araya gelince konuk sekiz dilimden birini aliyordu.
+-- Her karenin sonunda `gorev_girdi_bekle` cagriliyor: girdi olayina ya da
+-- 40000 komuta kadar CPU konuga birakiliyor. Kosan konuk yokken cagri
+-- etkisiz. Isbirlikci surumde denetim konuk
 -- donene kadar masaustunden cikardi; simdi konugun bittigini ana dongu
 -- yoklayarak ogrenir (bkz. `kos_bitisini_yokla`).
 --
@@ -88,8 +94,9 @@
 --   ws[297..301] ag istegi icin sonlandirilmis URL tamponu
 --   ws[302]      CekyFS C-FAT onbellek durumu (0 bos, yuklu sektor + 1)
 --   ws[303..558] gorev tablosu: 2 gorev x 128 sozcuk (bkz. kutuphane/gorev.flow)
---   ws[559..592] konuk mesaj kuyrugu: 2 baslik + 32 glif (kutuphane/mesaj.flow)
---   ws[593]      konuk ciktisinin yazildigi sutun
+--   ws[559..566] IPC zarf tamponu (8 sozcuk, bkz. kutuphane/ipc.flow)
+--   ws[567]      konuk ciktisinin yazildigi sutun
+--   ws[568..695] posta kutulari: 2 gorev x 64 sozcuk
 --
 -- Gorev tablosu ayri bir `alloc` degil, calisma alaninin kuyrugudur: ikinci
 -- bir taban adresi cizelgeleyiciye sabit bir adresten verilmek zorunda ve
@@ -107,7 +114,8 @@
 include "kutuphane/grafik.flow"
 include "kutuphane/ag.flow"
 include "kutuphane/cekyfs.flow"
-include "kutuphane/gorev.flow"
+include "kutuphane/bellek.flow"
+include "kutuphane/ipc.flow"
 
 -- ===========================================================================
 -- A. Calisma alani erisimi
@@ -351,21 +359,6 @@ flow komut_renk(cell ws, cell o) =>
 -- D2. Disk ve altprogram yukleme
 -- ===========================================================================
 
--- Konuk gorevin cerceve yigininin ve arenasinin tabani.
---
--- Cerceve tamponlarinin (0x1_0000..0x3_57FF) hemen ustunde, masaustunun kendi
--- cerceve yigini (0x3000) ve arenasi (0x4000) ile cakismayan bir bolge. Iki
--- gorev ayni `__cerceve_ptr` degerini paylasamaz: cizelgeleyici hucreyi gorev
--- basina degistirir, ama bolgeler ust uste binerse iki gorevin etkinlestirme
--- cerceveleri birbirini ezer.
-flow konuk_cerceve_tabani() -> (cell a) =>
-    yield (0x36000)
-[: end :]
-
-flow konuk_arena_tabani() -> (cell a) =>
-    yield (0x37000)
-[: end :]
-
 -- Konugu ayri bir gorev (PID 1) olarak baslatir ve on alimi acar.
 --
 -- Isbirlikci surumde burada `kod_cagir` vardi ve denetim konuk donene kadar
@@ -377,8 +370,12 @@ flow konuk_arena_tabani() -> (cell a) =>
 -- Zaman dilimi 20000 komut: olculen baglam gecisi bedeli 208 komut, yani
 -- ~%1 ek yuk. Daha kisa bir dilim masaustunun kare cizimini gereksiz yere
 -- boler, daha uzugu konugun ilerlemesini gorunur kilmaz.
+-- `gorev_dogur` standart bellek haritasini uygular: PID 1'in dilimi
+-- 0x7000..0x7FFF, ilk 1024 sozcugu cerceve yigini, kalani arena. Nobetciler
+-- (TCB +126/+127) da orada kurulur ve arena sifirlanir -- konuk onceki
+-- sakininin verisini okuyamaz.
 flow gorevi_baslat(cell giris) =>
-    gorev_kur(1, 0x40000000 | giris, konuk_cerceve_tabani(), konuk_arena_tabani())
+    gorev_dogur(1, 0x40000000 | giris)
     gorev_on_alim_ac(20000)
 [: end :]
 
@@ -503,28 +500,47 @@ flow komut_kos(cell ws, cell o) =>
 -- yalnizca masaustunun elindedir; konuk buraya glif birakir, cizen odur.
 flow konuk_glifi_yaz(cell ws, cell g) =>
     ws[133] ~> cell o
-    guard (g != 10) & (ws[593] < 20) else =>
+    guard (g != 10) & (ws[567] < 20) else =>
         konsol_kaydir(ws, o)
         satir_temizle(ws, o + 27)
-        0 ~> ws[593]
+        0 ~> ws[567]
     [: end :]
     guard g == 10 else =>
-        satir_glif_kur(ws, o + 27, ws[593], g)
-        (ws[593] + 1) ~> ws[593]
+        satir_glif_kur(ws, o + 27, ws[567], g)
+        (ws[567] + 1) ~> ws[567]
     [: end :]
 [: end :]
 
--- Kuyrukta biriken glifleri konsola dokerr. Kare basina en fazla 24 glif:
--- konuk hizli yazarken masaustunun kare hizi dusmesin.
+-- IPC_METIN zarfindaki dort glifi konsola doker.
+--
+-- Sifir glif atlanir: `ipc_hane_paketi` eksik haneleri sifirla dolduruyor ve
+-- kisa paketlerin kuyrugu da sifir.
+flow konuk_zarfini_isle(cell ws) =>
+    ws[559 + 4] ~> cell yuk
+    0 ~> cell i
+    loop i < 4 =>
+        ((yuk >> (i * 7)) & 0x7F) ~> cell g
+        guard g == 0 else =>
+            konuk_glifi_yaz(ws, g)
+        [: end :]
+        i + 1 ~> i
+    [: end :]
+[: end :]
+
+-- Posta kutusunda biriken zarflari konsola doker.
+--
+-- Kare basina en fazla alti zarf (24 glif): konuk hizli yazarken masaustunun
+-- kare hizi dusmesin. Yalnizca IPC_METIN islenir; diger tipler simdilik
+-- dusurulur.
 flow konuk_ciktisini_al(cell ws) =>
     0 ~> cell n
-    loop n < 24 =>
-        mesaj_oku() ~> (cell g)
-        guard g >= 0 else =>
-            24 ~> n
+    loop n < 6 =>
+        ipc_al(ws + 559) ~> (cell v)
+        guard v != 0 else =>
+            6 ~> n
         [: end :]
-        guard g < 0 else =>
-            konuk_glifi_yaz(ws, g)
+        guard (v == 0) | (ws[559 + 2] != 1) else =>
+            konuk_zarfini_isle(ws)
         [: end :]
         n + 1 ~> n
     [: end :]
@@ -1556,7 +1572,7 @@ flow kareyi_ciz(cell ws) =>
 [: end :]
 
 entry main =>
-    alloc ws[594] in @data
+    alloc ws[696] in @data
     vpu_ac()
     masa_baslat(ws)
 
@@ -1567,8 +1583,8 @@ entry main =>
     -- masaustunun tek basina davranisi bit birebir eskisiyle ayni kalir ve
     -- cizelgeleyicinin bedeli hic odenmez.
     gorev_baslat(ws + 303, 2)
-    mesaj_kuyrugu_kur(ws + 559, 32)
-    0 ~> ws[593]
+    ipc_kur(ws + 568)
+    0 ~> ws[567]
 
     -- Sonlu kare: penceresiz kosuda da deterministik olarak sonlanir.
     --
@@ -1591,6 +1607,26 @@ entry main =>
         konuk_ciktisini_al(ws)
         kos_bitisini_yokla(ws)
         kareyi_ciz(ws)
+        -- Kare cizildi: bir sonraki girdi olayina ya da 400000 komuta kadar
+        -- CPU'yu konuga birak. Kosan konuk yokken cagri etkisizdir (bkz.
+        -- gorev_girdi_bekle guvenlik invarianti), dolayisiyla masaustu tek
+        -- basinayken davranis bit birebir eskisiyle ayni kalir.
+        --
+        -- TAVAN NEDEN 400000? Girdi geldiginde uyanma zaten aninda; tavan
+        -- yalnizca **hicbir sey olmazken** ne kadar beklenecegini soyler,
+        -- yani bedeli tepkisellik degil animasyon hizidir. Bir kare cizimi
+        -- ~160000 komut tuttugu icin konugun payi tavan/(tavan+160000)
+        -- oraninda cikiyor -- olculen egri:
+        --
+        --    40000 -> %24     120000 -> %42
+        --   400000 -> %64    1200000 -> %80
+        --
+        -- Sartnamenin onerdigi 40000 %24'te kaliyor; %90 icin bos karelerin
+        -- hic cizilmemesi (kirli bayrak) gerekir, o da masaustunun tamamini
+        -- elden gecirmek demek. 400000, konuk kosarken kare hizini ~2,5 kat
+        -- dusurup konuga CPU'nun ucte ikisini veriyor ve mesaj kuyrugu
+        -- (32 glif) tasmadan bosaltiliyor.
+        gorev_girdi_bekle(400000)
         kare + 1 ~> kare
     [: end :]
 [: end :]

@@ -26,6 +26,26 @@
 // Zamanlayici durdurulunca (`ETKIN` dusunce) biriken IRQ0 mandali da
 // dusurulur: yoksa "zamanlayiciyi kapattim" diyen yordam bir kesme daha
 // alirdi.
+//
+// GIRDI BLOGU (0xFE40..0xFE44)
+//
+// Fare konumu ve dugmeleri seviye sinyalidir; klavye 16 gliflik bir FIFO.
+// Iki okuma yikicidir ve ikisi de **yalnizca islem tamamlandiginda** etki
+// eder, istek geldiginde degil:
+//
+//   0xFE43 KLAVYE_KOD   en eski glifi kuyruktan dusurur (bos ise 0 doner)
+//   0xFE44 GIRDI_DURUM  bit 1 (fare degisti) mandalini temizler
+//
+// Ayrim bekleme cevrimlerinde onemli: `BEKLEME > 0` iken istek birkac cevrim
+// yuksek kalir; temizlik istek kenarina baglansaydi mandal vaktinden once
+// dusurulur ve olay kaybolurdu. Ikisi de `hazir` uretilen cevrimde yapiliyor.
+//
+// 0xFE44 bit 0 (klavye hazir) **seviye** duyarlidir: 0xFE44 okumak tusu
+// dusurmez, yalnizca 0xFE43 dusurur.
+//
+// Ayni cevrimde hem okuma temizligi hem yeni bir fare olayi olursa olay
+// kazanir: kenar algilama temizligin ardina yazildi. Bir olayi iki kez
+// bildirmek, hic bildirmemekten iyidir.
 
 `default_nettype none
 
@@ -65,7 +85,14 @@ module bellek #(
     output reg         baglam_yukle,       // 0xFE08 yazildi (bir cevrim)
     output reg  [30:0] baglam_tcb,
     input  wire [30:0] kesme_sk,           // cekirdegin cerceve penceresi
-    input  wire [30:0] kesme_bayrak
+    input  wire [30:0] kesme_bayrak,
+
+    // --- Girdi aygitlari -----------------------------------------------------
+    input  wire        klavye_bas,         // bir cevrim: glifi kuyruga it
+    input  wire [6:0]  klavye_glif,
+    input  wire [15:0] fare_x_i,
+    input  wire [15:0] fare_y_i,
+    input  wire [1:0]  fare_dugme_i
 );
 
     localparam MMIO_TABAN = 31'h0000_FE00;
@@ -91,6 +118,21 @@ module bellek #(
     assign irq0_istek       = irq0_mandal;
     assign tam_tahliye_izni = zam_kontrol[2];
 
+    // --- Girdi aygitlari -----------------------------------------------------
+    localparam KLAVYE_BOYU = 16;
+
+    reg [6:0]  klavye_fifo [0:KLAVYE_BOYU-1];
+    reg [3:0]  klavye_bas_i, klavye_son_i;
+    reg [4:0]  klavye_adet;
+    reg [15:0] fare_x, fare_y;
+    reg [1:0]  fare_dugme;
+    reg        fare_mandal;
+
+    wire klavye_dolu = (klavye_adet == KLAVYE_BOYU);
+    wire klavye_var  = (klavye_adet != 5'd0);
+    wire fare_oynadi = (fare_x_i != fare_x) || (fare_y_i != fare_y) ||
+                       (fare_dugme_i != fare_dugme);
+
     // Bir komut bitti ve zamanlayici sayiyor mu.
     wire zam_tik = komut_bitti && zam_kontrol[0] && (zam_periyot != 31'd0);
     // Oykunucu once bir dusurur, sonra sifira bakar: 0 ve 1 ayni sonucu verir.
@@ -107,6 +149,13 @@ module bellek #(
     integer bekle;
     integer i;
 
+    // MMIO okumasinin **tamamlandigi** cevrim: yikici etkiler buraya baglanir.
+    wire mmio_okuma_bitti = istek && !hazir && !(bekle < BEKLEME) &&
+                            mmio_mu && !getir && !yaz;
+    wire klavye_cek    = mmio_okuma_bitti && (adres == 31'h0000_FE43) && klavye_var;
+    wire girdi_okundu  = mmio_okuma_bitti && (adres == 31'h0000_FE44);
+    wire klavye_it     = klavye_bas && !klavye_dolu;
+
     always @(posedge clk) begin
         if (rst) begin
             hazir <= 1'b0; hata <= 3'd0; bekle <= 0;
@@ -116,6 +165,9 @@ module bellek #(
             zam_kontrol <= 31'd0; zam_periyot <= 31'd0; zam_sayac <= 31'd0;
             irq0_mandal <= 1'b0;
             baglam_kaydet <= 1'b0; baglam_yukle <= 1'b0; baglam_tcb <= 31'd0;
+            klavye_bas_i <= 4'd0; klavye_son_i <= 4'd0; klavye_adet <= 5'd0;
+            fare_x <= 16'd0; fare_y <= 16'd0; fare_dugme <= 2'd0;
+            fare_mandal <= 1'b0;
         end else begin
             hazir               <= 1'b0;
             uart_yaz            <= 1'b0;
@@ -131,6 +183,27 @@ module bellek #(
             end
             if (zam_dolu && zam_kontrol[1]) irq0_mandal <= 1'b1;
             if (irq0_onay)                  irq0_mandal <= 1'b0;
+
+            // --- Girdi: FIFO ve fare mandali ---------------------------------
+            // Sayac tek yerden guncellenir; ayni cevrimde hem itme hem cekme
+            // olabilir.
+            if (klavye_it && !klavye_cek)      klavye_adet <= klavye_adet + 5'd1;
+            else if (!klavye_it && klavye_cek) klavye_adet <= klavye_adet - 5'd1;
+            if (klavye_it) begin
+                klavye_fifo[klavye_son_i] <= klavye_glif;
+                klavye_son_i <= klavye_son_i + 4'd1;
+            end
+            if (klavye_cek) klavye_bas_i <= klavye_bas_i + 4'd1;
+
+            // Once okuma temizler, sonra kenar algilanir: ayni cevrimde
+            // gelen olay kaybolmaz.
+            if (girdi_okundu) fare_mandal <= 1'b0;
+            if (fare_oynadi) begin
+                fare_x      <= fare_x_i;
+                fare_y      <= fare_y_i;
+                fare_dugme  <= fare_dugme_i;
+                fare_mandal <= 1'b1;
+            end
             // cikis_istek darbe degil, mandal: bir kez kuruldu mu yuksek kalir.
 
             if (istek && !hazir) begin
@@ -187,6 +260,17 @@ module bellek #(
                                 31'h0000_FE51: oku_veri <= zam_periyot;
                                 31'h0000_FE0E: oku_veri <= kesme_sk;
                                 31'h0000_FE0F: oku_veri <= kesme_bayrak;
+                                31'h0000_FE40: oku_veri <= {15'd0, fare_x};
+                                31'h0000_FE41: oku_veri <= {15'd0, fare_y};
+                                31'h0000_FE42: oku_veri <= {29'd0, fare_dugme};
+                                // Yikici okuma: glif kuyruktan duser (bkz.
+                                // `klavye_cek`). Kuyruk bossa 0 -- oykunucu
+                                // de boyle yapiyor.
+                                31'h0000_FE43: oku_veri <= klavye_var
+                                    ? {24'd0, klavye_fifo[klavye_bas_i]}
+                                    : 31'd0;
+                                31'h0000_FE44: oku_veri <=
+                                    {29'd0, fare_mandal, klavye_var};
                                 default: oku_veri <= 31'd0;
                             endcase
                         end
@@ -214,6 +298,7 @@ module bellek #(
         for (i = 0; i < (1<<VERI_BITI); i = i + 1) veri_ram[i] = 31'd0;
         for (i = 0; i < (1<<KOD_BITI_SAY); i = i + 1) kod_ram[i] = 31'd0;
         for (i = 0; i < ROM_BOYU; i = i + 1) rom[i] = 31'd0;
+        for (i = 0; i < KLAVYE_BOYU; i = i + 1) klavye_fifo[i] = 7'd0;
 `ifdef KOD_DOSYA
         $readmemh(`KOD_DOSYA, kod_ram);
 `endif

@@ -295,10 +295,10 @@ fn ozerk_masaustu_diskten_altprogram_kosturur() {
     for glif in "kos COLLATZ\n".bytes() {
         cpu.klavye_tus_bas(glif as u32);
     }
-    // Konuk oncelik sinifi 2'de, masaustu 0'da: yaslandirma konugu sekiz
-    // donguden birinde siraya getiriyor ve `collatz_opt` kendi basina 2,13
-    // milyon komut suruyor.
-    for _ in 0..24_000_000 {
+    // `collatz_opt` kendi basina 2,13 milyon komut suruyor; masaustu her
+    // karenin sonunda olay uykusuna girdigi icin konuk duvar saatinin
+    // ~%67'sini aliyor.
+    for _ in 0..6_000_000 {
         if !cpu.calisiyor {
             break;
         }
@@ -306,9 +306,9 @@ fn ozerk_masaustu_diskten_altprogram_kosturur() {
     }
 
     // Konugun cercevesi: en uzun Collatz zinciri 1..500 icin 143'tur. Konuk
-    // ayri bir gorev olarak kostugu icin `alloc`'u masaustunun arenasindan
-    // degil kendi arenasindan (`masa.flow`: konuk_arena_tabani) yer alir.
-    let f = cpu.ram_oku(0x3_7000).expect("konuk cercevesi");
+    // ayri bir gorev olarak kostugu icin `alloc`'u kendi arena diliminden
+    // (0x7000 + 0x400) yer alir; bkz. kutuphane/bellek.flow.
+    let f = cpu.ram_oku(0x7400).expect("konuk cercevesi");
     assert_eq!(f, 143, "altprogram gercekten kosmus olmali");
     assert!(cpu.calisiyor, "masaustu dongusu devam etmeli");
 }

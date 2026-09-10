@@ -1,0 +1,8 @@
+durum   : Durdu(8710695)
+komut   : 8706346
+dokulme : 616
+dolma   : 616
+uart    : 12 bayt
+---
+k_1:4
+k_2:4

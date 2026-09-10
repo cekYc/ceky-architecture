@@ -1,11 +1,11 @@
 -- gorev_selam.flow -- ciktisini masaustunun terminaline yazan konuk.
 --
--- `selam.flow` ile ayni isi yapar ama sonucu UART'a degil, mesaj kuyruguna
--- birakir: ekrani cizen tek surec masaustu cekirdegidir, konuk ona ne
--- yazilacagini soyler.
+-- `selam.flow` ile ayni isi yapar ama sonucu UART'a degil, masaustunun posta
+-- kutusuna birakir: ekrani cizen tek surec masaustu cekirdegidir, konuk ona
+-- IPC_METIN zarfiyla ne yazilacagini soyler.
 --
--- Kuyruk kurulu degilse (kabuk altinda, masaustu olmadan kosarken)
--- `mesaj_yaz` sessizce dusurur; program yine de dogru biter.
+-- Posta kutusu kurulu degilse (kabuk altinda, masaustu olmadan kosarken)
+-- zarflar bos bir adrese gider ve program yine de dogru biter.
 --
 --   ceky derle-flow ornekler/gorev_selam.flow -o gorev_selam.bin \
 --       --kod-adres 0x4000 --altprogram
@@ -15,14 +15,15 @@
 -- buluyor. Bayrak "cagiranin tabanda tuttugu yuva sayisi" demekti; gorev
 -- girisinde o sayi sifirdir.
 
-include "kutuphane/mesaj.flow"
+include "kutuphane/ipc.flow"
 
 entry main =>
-    mesaj_paket("GORE" as pack)
-    mesaj_paket("V 1:" as pack)
-    mesaj_paket(" SEL" as pack)
-    mesaj_paket("AM" as pack)
-    mesaj_yaz(10)
+    alloc z[8] in @data
+    ipc_metin_gonder(0, z, "GORE" as pack)
+    ipc_metin_gonder(0, z, "V 1:" as pack)
+    ipc_metin_gonder(0, z, " SEL" as pack)
+    ipc_metin_gonder(0, z, "AM" as pack)
+    ipc_metin_gonder(0, z, 10 as pack)
 
     -- Bir sure calis ki masaustu arada birkac kare cizebilsin ve on alimin
     -- gercekten oldugu gorulsun.
@@ -33,8 +34,8 @@ entry main =>
         i + 1 ~> i
     [: end :]
 
-    mesaj_paket("TOPL" as pack)
-    mesaj_paket("AM " as pack)
-    mesaj_sayi(t, 8)
-    mesaj_yaz(10)
+    ipc_metin_gonder(0, z, "TOPL" as pack)
+    ipc_metin_gonder(0, z, "AM " as pack)
+    ipc_sayi_gonder(0, z, t, 8)
+    ipc_metin_gonder(0, z, 10 as pack)
 [: end :]

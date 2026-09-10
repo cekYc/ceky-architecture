@@ -175,6 +175,11 @@ fn program_goruntulerini_uret() {
         // atlanmasi. RTL'de WNIC yok, DISK_DURUM 0 doner -- oykunucudeki bos
         // aygit davranisiyla ayni.
         ("uyuyan_gorev", &["ornekler/uyuyan_gorev.flow"]),
+        // Olay uykusunun gercek girdiyle uyanmasi. Altin kosu yalnizca
+        // goruntuleri uretmek icin; oykunucude girdi surulmedigi icin program
+        // tavan suresini bekler ve `beklenen.txt` karsilastirmasi yapilmaz --
+        // dogrulama `tb/girdi_uyku_tb.v` icindedir.
+        ("girdi_uyku", &["donanim/tb/girdi_uyku.flow"]),
     ];
     for (ad, yollar) in programlar {
         program_uret(ad, yollar);

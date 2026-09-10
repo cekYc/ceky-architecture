@@ -6,6 +6,13 @@
 #   2. RTL kosturulur, sonuc tb/<ad>_rtl.txt'e altin modelin biciminde yazilir
 #   3. tb/<ad>_beklenen.txt ile birebir karsilastirilir
 #
+# Iki testbench bu kalibin disindadir ve altin model karsilastirmasi yapmaz:
+#   girdi_tb      -- 0xFE40..0xFE44 semantigi (cekirdeksiz, bellek.v surulur)
+#   girdi_uyku_tb -- olay uykusunun pinden gelen girdiyle uyanmasi. Oykunucude
+#                    girdi surulmedigi icin ayni ikili orada tavan sureyle
+#                    (8 706 346 komut) uyanir; RTL'de 18 343 komutta biter.
+#                    Olculen sey bu fark: testbench komut sayisini denetler.
+#
 # Goruntuler ve beklenen ciktilar oykunucudan uretilir:
 #   cargo test --lib program_goruntulerini_uret -- --ignored --nocapture
 #
@@ -49,6 +56,21 @@ for AD in tam_akis divmod dokulme demo coklu_gorev kesme uyuyan_gorev; do
         HATA=1
     fi
 done
+
+# --- Girdi yazmaclari: yikici okuma semantigi -------------------------------
+iverilog -g2012 -DBEKLEME=$BEK -o /tmp/ceky_girdi.out bellek.v tb/girdi_tb.v
+printf '%-10s ' "girdi"
+vvp /tmp/ceky_girdi.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_girdi.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
+
+# --- Olay uykusu: gorev gercek girdiyle uyaniyor mu -------------------------
+# Altin model karsilastirmasi yok: oykunucude girdi surulmedigi icin program
+# orada tavan suresini bekler. Dogrulama davranissaldir -- program tavan
+# suresinin yuzde birinden az komutla bitiyorsa uyanma olaydan gelmistir.
+iverilog -g2012 -DBEKLEME=$BEK -DAZAMI_CEVRIM=20000000     -o /tmp/ceky_girdi_uyku.out $KAYNAK tb/girdi_uyku_tb.v
+printf '%-10s ' "olay uykusu"
+vvp /tmp/ceky_girdi_uyku.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_girdi_uyku.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
 
 # --- Kesme birimi: pin seviyesinde on alim dogrulamasi ----------------------
 # Cikti esitligi "dogru sonuc" der; bu testbench "dogru yoldan" der: vektor

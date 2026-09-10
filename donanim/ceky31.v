@@ -23,7 +23,16 @@ module ceky31 #(
     input  wire clk,
     input  wire rst_n,
     output wire uart_tx_pin,
-    output wire [1:0] led          // [0] calisiyor, [1] tuzak
+    output wire [1:0] led,         // [0] calisiyor, [1] tuzak
+
+    // --- Girdi aygitlari -----------------------------------------------------
+    // Kart uzerinde bir klavye/fare denetleyicisi yok; bu hatlar disaridan
+    // (PS/2 ya da USB kopruleri, ya da simulasyonda testbench) surulur.
+    input  wire        klavye_bas,
+    input  wire [6:0]  klavye_glif,
+    input  wire [15:0] fare_x_i,
+    input  wire [15:0] fare_y_i,
+    input  wire [1:0]  fare_dugme_i
 );
 
     wire rst = ~rst_n;
@@ -94,7 +103,9 @@ module ceky31 #(
         .irq0_istek(irq0_istek), .tam_tahliye_izni(tam_tahliye_izni),
         .baglam_kaydet(baglam_kaydet), .baglam_yukle(baglam_yukle),
         .baglam_tcb(baglam_tcb),
-        .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari)
+        .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari),
+        .klavye_bas(klavye_bas), .klavye_glif(klavye_glif),
+        .fare_x_i(fare_x_i), .fare_y_i(fare_y_i), .fare_dugme_i(fare_dugme_i)
     );
 
     uart_tx #(.BOLEN(SAAT_HZ / BAUD)) u_uart (

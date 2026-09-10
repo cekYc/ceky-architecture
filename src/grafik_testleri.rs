@@ -942,13 +942,15 @@ fn mesajli_disk() -> DiskAygiti {
     DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali")
 }
 
-/// Konuk, ekrana kendisi yazmaz: kuyruğa bırakır, masaüstü çizer.
+/// Konuk, ekrana kendisi yazmaz: PID 0'ın posta kutusuna zarf bırakır.
 ///
-/// Şartname §5'in "ekranı donanım düzeyinde çizen tek süreç PID 0'dır"
-/// kuralının uçtan uca kanıtı. Konuk hiçbir VPU yazmacına dokunmaz; yine de
-/// yazdığı metin terminal penceresinde belirir.
+/// "Ekranı donanım düzeyinde çizen tek süreç PID 0'dır" kuralının uçtan uca
+/// kanıtı. Konuk hiçbir VPU yazmacına dokunmaz; yine de yazdığı metin terminal
+/// penceresinde belirir. Konuk on zarf yolluyor ve posta kutusu sekiz alıyor,
+/// dolayısıyla geri baskı yolu (durum 9) da bu testte koşuyor — metin
+/// delinmeden geliyor.
 #[test]
-fn masa_konuk_ciktisini_mesaj_kuyrugundan_konsola_doker() {
+fn masa_konuk_ciktisini_posta_kutusundan_konsola_doker() {
     let cpu = masa_kos_diskli(
         &[
             tus_adimi("kos SELAMG\n", KOS_ADIMI),
@@ -998,19 +1000,20 @@ const KOS_ADIMI: u64 = 8_000_000;
 
 /// Konuğun **bitmesini** bekleyen koşuların adım bütçesi.
 ///
-/// Masaüstü çekirdeği öncelik sınıfı 0'dadır (kritik/etkileşim) ve konuk
-/// varsayılan sınıf 2'dedir; yaşlandırma konuğu sekiz döngüde bir sıraya
-/// getirir. `collatz_opt` kendi başına 2,13 milyon komut sürüyor, dolayısıyla
-/// duvar saati olarak ~17 milyon komut gerekiyor. İşbirlikçi sürümde bu sayı
-/// ~4,3 milyondu; fark, render döngüsünü kritik sınıfa koymanın doğrudan
-/// bedelidir (bkz. README, *Öncelik sınıfları*).
-const KOS_BITIS_ADIMI: u64 = 24_000_000;
-
-/// Konuk görevin arenasının tabanı (`masa.flow`: `konuk_arena_tabani`).
+/// `collatz_opt` kendi başına 2,13 milyon komut sürüyor. Masaüstü her karenin
+/// sonunda `gorev_girdi_bekle(400000)` ile CPU'yu bırakıyor, dolayısıyla konuk
+/// duvar saatinin ~%67'sini alıyor ve ~3,2 milyon komutta bitiyor.
 ///
-/// Her görevin kendi `__arena_ptr` değeri vardır; konuğun `alloc`'u
-/// masaüstünün arenasından değil buradan yer alır.
-const KONUK_ARENA: u32 = 0x3_7000;
+/// Ölçülen tarih: işbirlikçi sürümde ~4,3 M; öncelik sınıfları gelince (render
+/// döngüsü sınıf 0'da, konuk sınıf 2'de) ~17 M; olay uykusuyla ~3,2 M.
+const KOS_BITIS_ADIMI: u64 = 6_000_000;
+
+/// Konuk görevin arenasının tabanı.
+///
+/// Standart bellek haritasında PID 1'in dilimi `0x7000..0x7FFF`; ilk 1024
+/// sözcük çerçeve yığını, arena `+0x400`'den başlıyor
+/// (bkz. `kutuphane/bellek.flow`).
+const KONUK_ARENA: u32 = 0x7400;
 
 #[test]
 fn masa_kos_bilinmeyen_programi_bildirir() {

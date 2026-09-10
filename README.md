@@ -27,7 +27,7 @@ bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 493 birim testi + 1 doküman testi
+cargo test                            # 507 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -68,7 +68,8 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `kutuphane/ag.flow` | WNIC sürücüsü: `ag_istek_get`, durum kodu, glif okuma |
 | `kutuphane/cekyfs.flow` | CekyFS sürücüsü: süperblok, C-FAT zinciri, dizin arama |
 | `kutuphane/gorev.flow` | Ön alımlı çekirdek: PCB tablosu, çizelgeleyici, görev başına muhasebe |
-| `kutuphane/mesaj.flow` | Görevler arası glif kuyruğu (konuk → masaüstü konsolu) |
+| `kutuphane/ipc.flow` | Zarf tabanlı posta kutusu: adresli, tipli, geri baskılı IPC |
+| `kutuphane/bellek.flow` | Görev başına arena dilimleri ve sınır denetimli tahsis |
 | `src/kabuk_testleri.rs` | `sh.flow` kabuğunun uçtan uca testleri |
 | `ornekler/mini_os.ceky` | Zaman dilimli iki görevli mini çekirdek |
 | `ornekler/yukleyici_os.ceky` | Diskten program yükleyen çekirdek |
@@ -82,7 +83,7 @@ cargo run --bin ceky -- derle-flow ornekler/tam_akis.flow  # .flow -> .bin
 | `ornekler/masa.flow` | Pencereli masaüstü: sürükleme, odak, mini terminal, `kos`, canlı kod düzenleyici |
 | `ornekler/ag_getir.flow` | WNIC ile yerel bir HTTP sunucusundan gövde çeker |
 | `ornekler/coklu_gorev.flow` | Ön alımlı çizelgelemenin kendi başına gösterimi (üç görev) |
-| `ornekler/gorev_selam.flow` | Çıktısını mesaj kuyruğuyla masaüstü konsoluna yazan konuk |
+| `ornekler/gorev_selam.flow` | Çıktısını IPC zarflarıyla masaüstü konsoluna yazan konuk |
 | `ornekler/uyuyan_gorev.flow` | Gönüllü askıya alma: uyuyan görev zaman dilimi harcamıyor |
 | `src/ornek_program.rs` | Doğrulama programlarının makine kodu |
 | `src/main.rs` | Emülatör gösterim sürücüsü |
@@ -513,6 +514,13 @@ kalanı yazılımındır:
 | `+120` | `ONCELIK_TABAN` — doğumda verilen kalıcı sınıf (0..3) |
 | `+121` | `ONCELIK_ETKIN` — yaşlandırmadan sonraki anlık öncelik |
 | `+122` | `AC_KALMA_DILIMI` — CPU alamadan geçen ardışık döngü |
+| `+123` | `POSTA_BAS` — okunacak zarfın indeksi (0..7) |
+| `+124` | `POSTA_SON` — yazılacak zarfın indeksi (0..7) |
+| `+125` | `POSTA_SAYISI` — bekleyen zarf sayısı (0..8) |
+| `+126` | `ARENA_TABAN` — görevin dinamik bölgesinin başı (nöbetçi) |
+| `+127` | `ARENA_TAVAN` — aşılamayacak üst sınır (nöbetçi) |
+
+128 sözcüklük blok bu ikisiyle tamamen doldu.
 
 Blok 120 sözcükten **128**'e çıktı. Şartname öncelik alanlarını `+114..+116`'ya
 koyuyordu ama o üç hücre `__arena_ptr`, giriş adresi ve komut sayacı
@@ -541,6 +549,9 @@ zaman dilimini bir yoklama döngüsünde harcıyordu. Yedi duruma ayrıldı:
 | 4 | `BLOKLU_AG` | WNIC yanıtını bekliyor |
 | 5 | `UYKU` | `ENGEL_ARG` komut kadar askıda |
 | 6 | `ZOMBI` | En dış çerçeveden döndü, temizlik bekliyor |
+| 7 | `BLOKLU_GIRDI` | Girdi olayını ya da tavan süreyi bekliyor |
+| 8 | `BLOKLU_IPC_AL` | Posta kutusuna zarf gelmesini bekliyor |
+| 9 | `BLOKLU_IPC_VER` | Hedef posta kutusunda yer açılmasını bekliyor |
 
 Çizelgeleyici yalnızca `HAZIR` görevleri sıraya alır; diğerleri tek koşul
 sınamasıyla atlanır. Koşan görev arama başında `HAZIR`'a döndürülür, böylece
@@ -583,6 +594,113 @@ sonrasından başlıyor, dolayısıyla eşit öncelikliler arasında sıra dön�
 | `gorev_onceligi(pid)` | Anlık (yaşlandırılmış) öncelik |
 | `gorev_aclik_dilimi(pid)` | CPU alamadan geçen ardışık döngü |
 
+### Arena dilimleri (`kutuphane/bellek.flow`)
+
+İşlemcide MPU/MMU yok: bütün görevler tek bir `@data` uzamını paylaşıyor ve
+donanım hiçbir erişimi engellemiyor. Yalıtım bu yüzden **yerleşimle** sağlanıyor
+— her göreve ayrık bir adres aralığı, TCB'nin son iki hücresi de o aralığın
+nöbetçisi.
+
+| Aralık | Sahip |
+| --- | --- |
+| `0x0204` / `0x0300` | `__cerceve_ptr` / `__arena_ptr` sistem sözcükleri |
+| `0x0301..0x2FFF` | Üretilen veri bölümü |
+| `0x3000..0x3FFF` | PID 0'ın çerçeve yığını (`CERCEVE_TABANI`) |
+| `0x4000..0x6FFF` | PID 0 arenası — 12 288 sözcük |
+| `0x7000..0xDFFF` | PID 1..7 dilimleri — görev başına tam 4 096 sözcük |
+| `0xE000..0xEFFF` | Rezerve sistem tamponu |
+| `0xF000..0xFDFF` | Donanımsal dökülme yığını |
+| `0xFE00..0xFFFF` | MMIO |
+
+Dilim tabanı `0x7000 + ((pid - 1) << 12)` ile bulunur; çarpma ve bölme yok.
+Konuk diliminin ilk 1024 sözcüğü çerçeve yığını, kalan 3072'si arena.
+
+**Şartnameden sapma:** şartname PID 0'a `0x2000..0x6FFF` veriyordu.
+`0x3000..0x3FFF` derleyicinin çerçeve yığını ve `0x4000` da onun arena
+başlangıcı; PID 0'ın arenası bu yüzden `0x4000`'den başlıyor.
+
+| Akış | İşlev |
+| --- | --- |
+| `gorev_dogur(pid, giris)` | Standart dilimi uygular, nöbetçileri kurar, arenayı temizler |
+| `arena_ayir(sozcuk)` | Sınır denetimli tahsis; yer yoksa 0 |
+| `arena_isaret()` / `arena_geri(m)` | Geçici tahsisleri toplu bırakma |
+| `arena_sifirla()` | Bütün dinamik alanı `O(1)` geri verir |
+| `arena_kalan()` | Kalan sözcük; sınır kurulmamışsa −1 |
+
+**İki sınır denetlenmiyor ve bunu bilmek gerekiyor.**
+
+Birincisi çerçeve yığını: prolog derleyici tarafından üretiliyor ve araya bir
+denetim sokulamıyor. Taşarsa arenaya yürür. 1024 sözcük ölçümden geldi.
+
+İkincisi `alloc` deyimi: arena imlecini **satır içi** artırıyor
+(`src/dil/kod_uretec.rs`, `alloc_uret`) ve nöbetçiye bakmıyor. Sınır denetimi
+bu yüzden `arena_ayir` kullanan programlar için geçerli — VPU kilidiyle aynı
+durum, donanımda ayrıcalık yokken kural kural olarak kalıyor. `alloc`'u da
+denetlemek kod üretecini değiştirmeyi **ve** taşmada ne yapılacağına karar
+vermeyi ister: `alloc` bir deyim olduğu için hata döndüremez, ancak tuzak
+üretebilir — ve çok görevli bir sistemde tek bir görevin taşması yüzünden
+makineyi durdurmak yanlış olurdu.
+
+**Çöp toplama:** görev vektör 5 ile zombiye düştüğünde çekirdek `TCB[+114]`'ü
+`TCB[+126]` seviyesine geri çekiyor. Bump-pointer modelinde parçalanma yok,
+maliyet `O(1)`.
+
+### Zarf tabanlı IPC (`kutuphane/ipc.flow`)
+
+Önceki `mesaj.flow` tek yönlü bir glif halkasıydı: konuk yazar, masaüstü okur.
+Adres yok, tip yok, geri baskı yok. Yerini posta kutusu aldı ve eski modül
+kaldırıldı — iki paralel IPC mekanizması tutmak, ikisini de yarım bırakmak
+olurdu.
+
+**Zarf sekiz sözcüktür** ve bu kasıtlı: ikinin kuvveti olduğu için indeksleme
+çarpma değil kaydırma (`<< 3`), ve zarfın tamamı tek seferde pencereye sığar.
+
+| Ofset | Alan |
+| --- | --- |
+| `+0` | `KAYNAK_PID` — gönderen (çekirdek doldurur) |
+| `+1` | `HEDEF_PID` — alıcı (çekirdek doldurur) |
+| `+2` | `MESAJ_TIPI` — 1 metin, 2 komut, 3 veri, 4 blok |
+| `+3` | `YUK_BOYU` — geçerli yük sözcüğü sayısı (0..4) |
+| `+4..+7` | `YUK` — doğrudan veri alanı |
+
+Kısa mesajlar — glif paketleri, koordinatlar, sayılar — işaretçi kullanmadan
+doğrudan yükte taşınır. Her görev için 8 zarflık dairesel kuyruk (64 sözcük)
+ayrılır; zarf adresi `TABAN + (pid << 6) + (indeks << 3)`, çarpma ve bölme yok.
+
+| Akış | İşlev |
+| --- | --- |
+| `ipc_kur(taban)` | Posta kutusu alanını kurar (`sayi << 6` sözcük) |
+| `ipc_gonder(hedef, zarf)` | 0 kuyruk dolu, 1 bırakıldı, 2 posta kutusu yok |
+| `ipc_gonder_bekle(hedef, zarf)` | Yer açılana kadar bloklanır (geri baskı) |
+| `ipc_al(zarf)` | Kendi kutusundan bir zarf; boşsa 0 |
+| `ipc_al_bekle(zarf, tavan)` | Zarf gelene ya da tavan dolana kadar bekler |
+| `ipc_metin_gonder(hedef, zarf, pack)` | Dört glifi `IPC_METIN` olarak yollar |
+| `ipc_sayi_gonder(hedef, zarf, v, basamak)` | Sayıyı dörtlü glif paketlerine böler |
+
+**Uyandırma çizelgeleyiciden geçmez.** `ipc_gonder` alıcıyı, `ipc_al` da
+bekleyen göndericiyi doğrudan `HAZIR` yapar. Gecikme bir zaman dilimi değil,
+birkaç komut. Çizelgeleyicinin tek işi `BLOKLU_IPC_AL` için zaman aşımını
+işletmek — `BLOKLU_IPC_VER` taramaya hiç girmez.
+
+**Posta kutusu kurulu değilken gönderim 2 döner ve zarf düşürülür.** Koruma
+şart: taban 0 üzerinden yazmak doğrudan vektör tablosunu ezerdi ve `ipc.flow`
+içeren bir konuğun çekirdek olmadan (kabuk altında) koşabilmesi gerekiyor.
+
+**Şartnameden sapma: kaynak PID filtresi yok.** Şartname `ipc_al`'a bir filtre
+veriyordu ama FIFO halkadan sırasız eleman çıkarmak farklı bir veri yapısı
+ister. Posta kutusu zaten görev başına ayrı ve her zarf `KAYNAK_PID` taşıyor;
+ayıklamayı alıcı yapabiliyor.
+
+**Kilitlenme uyarısı:** `ipc_gonder_bekle` zaman aşımsızdır. İki görev
+birbirinin dolu kuyruğuna bloklanarak yazarsa ikisi de uyanmaz. Bloklamayan
+`ipc_gonder` bu yüzden temel yoldur; metin akışında ise geri baskı bilinçli
+seçim — bir satırın ortasından glif kaybetmek sessiz bir bozulma olurdu.
+
+Masaüstü entegrasyonu: konuklar `PID 0`'a `IPC_METIN` zarfı atar, olay döngüsü
+her karede posta kutusunu yoklar ve metni terminal penceresine yazar. Konuk
+hiçbir VPU yazmacına dokunmaz. `ornekler/gorev_selam.flow` on zarf yolluyor ve
+kutu sekiz alıyor, dolayısıyla geri baskı yolu o testte de koşuyor.
+
 ### Gönüllü çekilme ve askıya alma
 
 | Akış | İşlev |
@@ -592,6 +710,10 @@ sonrasından başlıyor, dolayısıyla eşit öncelikliler arasında sıra dön�
 | `gorev_disk_bekle(lba)` | `BLOKLU_DISK` |
 | `gorev_ag_bekle(hedef)` | `BLOKLU_AG` |
 | `gorev_bekleme_kodu(pid)` | Uyandıran aygıtın durum kodu |
+| `gorev_girdi_bekle(tavan)` | `BLOKLU_GIRDI`, girdi olayına ya da tavana kadar |
+| `gorev_girdi_kodu(pid)` | Uyandıran olay: bit 0 klavye, bit 1 fare, 4 tavan |
+| `gorev_hazir_sayisi()` | PID 0 dışındaki koşabilir görev sayısı |
+| `gorev_kosullu_blokla(durum, arg)` | PID 0'ı ancak koşabilir görev varsa askıya alır |
 
 Erken bağlam geçişi için ayrı bir "çizelgele" komutu yok: `gorev_birak`
 zamanlayıcı sayacını (`0xFE52`) 1'e çeker ve bir sonraki komutta IRQ0 kalkar.
@@ -607,9 +729,24 @@ sonucu öğrenir.
 `gorev_blokla` artırır, uyandıran her yol azaltır. Sayaç sıfırken çizelgeleyici
 döngüyü kurmaz bile.
 
-**Boş görev PID 0'dır** ve bloklanamaz — `gorev_blokla` onun için sessizce
-etkisizdir. Böylece "çalıştırılabilir hiçbir görev yok" hâli oluşamaz;
-masaüstü çekirdeği beklerken zaten girdiyi yokluyor ve ekranı tazeliyor.
+**Boş görev PID 0'dır** ve `gorev_blokla` onun için sessizce etkisizdir.
+Böylece "çalıştırılabilir hiçbir görev yok" hâli oluşamaz.
+
+Tek istisna `gorev_girdi_bekle`dir ve kural orada da bozulmaz, koşula bağlanır:
+PID 0 ancak sistemde koşabilir başka bir görev varken uykuya girer, yoksa çağrı
+etkisizdir. Uyanma koşulu **veya**dır — klavye/fare olayı ya da tavan sürenin
+dolması.
+
+`GIRDI_DURUM` (`0xFE44`) yıkıcı okunur: bit 1 (fare değişti) okundukça
+temizlenir. Çizelgeleyici onu tek yerde ve yalnızca girdi bekleyen bir görev
+varken okur, okuduğu değeri de atmaz — görevin `BEKLEME_KODU`'na yazar.
+Sözleşme: girdi bekleyen görev fare kenarını çizelgeleyiciden öğrenir, `0xFE44`'ü
+kendisi yoklamaz. Fare **konumu** (`0xFE40..0xFE42`) seviye sinyalidir,
+etkilenmez.
+
+Şartname bu tarama için `0xFE43` ve `0xFE40` adreslerini veriyordu; ikisi de
+yanlış. `0xFE43` klavye kuyruğunun kendisidir ve okumak bir tuşu **düşürür** —
+çizelgeleyici kullanıcının tuşlarını yerdi. `0xFE40` ise farenin X konumu.
 
 `IRQ4` (vektör 20) erken uyandırma hattıdır: WNIC işi bitirdiğinde bir sonraki
 `IRQ0`'ı beklemeden `BLOKLU_AG` görevi `HAZIR` yapılır. İki sapma var —
@@ -678,21 +815,39 @@ Yaşlandırmanın kendisi ayrı ölçülüyor: gözetmen koşu boyunca gördüğ
 0'a terfi ile seçilme aynı tarama geçişinde oluyor ve sınıf 0 dışarıdan hiç
 gözlemlenemiyor.
 
-### Masaüstünde bunun bedeli
+### Masaüstünde bunun bedeli ve olay uykusu
 
 `gorev_baslat` PID 0'ı sınıf 0'a koyar (şartname: kritik/etkileşim) ve
 `gorev_kur` konukları sınıf 2'ye. Masaüstünün render döngüsü hiç bitmediği
-için konuk sekiz döngüden birini alıyor:
+için konuk sekiz döngüden birini alıyordu. Çözüm, döngünün her karenin sonunda
+`gorev_girdi_bekle(400000)` çağırması:
 
-| | İşbirlikçi | Round-robin | Öncelikli |
-| --- | --- | --- | --- |
-| `kos COLLATZ` duvar saati | ~2,1 M | ~4,3 M | **~17 M** komut |
+| | İşbirlikçi | Round-robin | Öncelikli | Olay uykusu |
+| --- | --- | --- | --- | --- |
+| `kos COLLATZ` duvar saati | ~2,1 M | ~4,3 M | ~17 M | **~3,2 M** komut |
 
-Konuğun kendi işi değişmiyor (2,13 M komut); değişen, ona düşen paydır. Render
-döngüsünü kritik sınıfa koymanın doğrudan bedeli budur ve tek çağrıyla
-değişir — `gorev_oncelik_kur(0, 2)` eski dengeyi geri getirir. Yoklama yapan
-bir gözetmen için doğru sınıf zaten 3'tür; `ornekler/coklu_gorev.flow` ve
-`ornekler/uyuyan_gorev.flow` kendi PID 0'larını böyle çekiyor.
+Konuğun kendi işi hiç değişmiyor (2,13 M komut); değişen, ona düşen pay.
+
+**Tavan süre neden 400 000?** Girdi geldiğinde uyanma zaten anında; tavan
+yalnızca hiçbir şey olmazken ne kadar bekleneceğini söyler, yani bedeli
+tepkisellik değil animasyon hızıdır. Bir kare çizimi ~160 000 komut tuttuğu
+için konuğun payı `tavan / (tavan + 160000)` oranında çıkıyor — ölçülen eğri:
+
+| Tavan | 40 000 | 120 000 | 400 000 | 1 200 000 |
+| --- | --- | --- | --- | --- |
+| Konuğun payı | %24 | %42 | %64 | %80 |
+
+Şartnamenin önerdiği 40 000 %24'te kalıyor ve beklediği %90-95'e ulaşmıyor;
+o oran için boş karelerin **hiç çizilmemesi** (kirli bayrak) gerekir. Onu
+uygulamadım: masaüstünün her durum değişikliğini işaretlemesi gerekir ve
+otuzdan fazla piksel testi bu yolun üstünde duruyor. 400 000, konuk koşarken
+kare hızını ~2,5 kat düşürüp konuğa CPU'nun üçte ikisini veriyor ve mesaj
+kuyruğu (32 glif) taşmadan boşaltılıyor.
+
+Politika yine de tek çağrıyla değişir — `gorev_oncelik_kur(0, 2)` eski dengeyi
+geri getirir. Yoklama yapan bir gözetmen için doğru sınıf zaten 3'tür;
+`ornekler/coklu_gorev.flow` ve `ornekler/uyuyan_gorev.flow` kendi PID 0'larını
+böyle çekiyor.
 
 ### Uyku gerçekten dilim kazandırıyor mu?
 
@@ -748,19 +903,8 @@ işbirlikçi sürümde döküldüğü hâlde artık hiç dökülmüyor.
 İşlemcide kullanıcı/denetçi ayrımı yok, dolayısıyla bir konuğun VPU
 yazmaçlarına yazması **engellenemez**. Sözleşme bu yüzden zorlayıcı değil
 kurumsaldır: ekranı donanım düzeyinde çizen tek süreç masaüstü çekirdeğidir
-(PID 0), başkası söylemek istediğini `kutuphane/mesaj.flow` kuyruğuna bırakır.
-
-```
-+0        yazma indeksi
-+1        okuma indeksi
-+2..      glifler (halka)
-```
-
-Halkanın adresi ve kapasitesi çekirdek küresellerinde (`0x0208`, `0x0209`)
-durur, böylece konuk kendi çalışma alanında bir işaretçi taşımadan yazabilir.
-Adres 0 iken kuyruk kurulu değildir ve yazmalar sessizce düşürülür — aynı konuk
-masaüstü olmadan da koşabilmeli. Dolu kuyrukta beklemek de yasak: konuk
-beklerken masaüstü de bekleyemez, iki görev birbirini kilitlerdi.
+(PID 0), başkası söylemek istediğini PID 0'ın posta kutusuna `IPC_METIN`
+zarfıyla bırakır (bkz. [Zarf tabanlı IPC](#zarf-tabanlı-ipc-kutuphaneipcflow)).
 
 `ornekler/gorev_selam.flow` bunu kullanır ve hiçbir VPU yazmacına dokunmadan
 terminal penceresine yazar.
@@ -769,8 +913,8 @@ terminal penceresine yazar.
 
 Çekirdek yalnızca öykünücüde değil, `donanim/` altındaki Verilog uygulamasında
 da koşuyor. `cekirdek.v`'ye kesme birimi eklendi (IE, IRQ0 gönderimi, `KDON`,
-`SISTEM`, vektör 5, bağlam serileştirme), `bellek.v`'ye zamanlayıcı bloğu ve
-kesme çerçevesi penceresi. `coklu_gorev` programı RTL'de **174 528 komut**
+`SISTEM`, vektör 5, bağlam serileştirme), `bellek.v`'ye zamanlayıcı bloğu,
+kesme çerçevesi penceresi ve girdi bloğu (`0xFE40..0xFE44`). `coklu_gorev` programı RTL'de **174 476 komut**
 yürütüp 141 baytı altın modelle bit-tam aynı basıyor — paylaşılan günlükteki
 yarış deliğine kadar.
 
@@ -779,11 +923,21 @@ geliyor:
 
 - **Zamanlayıcı çevrim değil komut sayar.** Aynı program iki gerçeklemede
   farklı çevrim sayısında koşar; çevrim tabanlı bir sayaç farklı komutta
-  keserdi. 3 çevrimlik bellek gecikmesiyle `coklu_gorev` 1 069 327 yerine
-  1 633 648 çevrim sürüyor ama aynı 174 528 komutu yürütüyor.
+  keserdi. 3 çevrimlik bellek gecikmesiyle `coklu_gorev` 1 069 022 yerine
+  1 633 190 çevrim sürüyor ama aynı 174 476 komutu yürütüyor.
 - **Dökülme ve dönüş yığını kopyalanmaz, taşınır.** 256 dönüş + 3 584 dökülme
   sözcüğü için gölge yazmaç yok; tahliyede taban gösterge kayar, `KDON`'da geri
   konur. Kesme yordamı kesilen görevin verisinin üstüne değil ardına yazar.
+
+Klavye ve fare de RTL'de: fare konumu seviye, klavye 16 gliflik bir FIFO ve
+`0xFE44` ikisinin durumunu tek yazmaçta toplar. Yıkıcı iki okuma — `0xFE43`
+glifi düşürür, `0xFE44` fare mandalını temizler — istek kenarına değil
+`hazir` üretilen çevrime bağlı; yoksa bellek gecikmesi olayı vaktinden önce
+yerdi. Sonuç: `GOREV_BLOKLU_GIRDI` durumundaki bir görev artık RTL'de de
+gerçek girdiyle uyanıyor. `donanim/tb/girdi_uyku.flow` öykünücüde tavan
+süreyle **8 706 346** komutta uyanırken RTL'de pinden gelen olayla **18 343**
+komutta bitiyor — 475 katlık fark, uyanmanın zaman aşımından gelmediğinin
+kanıtı.
 
 Ayrıntı ve bilinen sınırlar: [donanim/OKUBENI.md](donanim/OKUBENI.md).
 
@@ -3384,7 +3538,8 @@ dökülme sayacı koşu sonunda **0**'dır.
      ayrımı yok; bir konuğun VPU yazmaçlarına yazması engellenemez. Zorlayıcı
      koruma için komut kümesine ayrıcalık seviyesi eklemek gerekirdi — ayrı
      ve büyük bir iş. Sözleşme bu yüzden kural olarak yazıldı: ekranı çizen
-     tek süreç PID 0'dır, başkası `kutuphane/mesaj.flow` kuyruğuna bırakır.
+     tek süreç PID 0'dır, başkası posta kutusuna zarf bırakır (o sürümde
+     `kutuphane/mesaj.flow` halkası, karar 209'dan sonra `kutuphane/ipc.flow`).
      Kuyruk dolu olduğunda beklemek de yasak: konuk beklerken masaüstü de
      bekleyemez.
 
@@ -3398,15 +3553,15 @@ dökülme sayacı koşu sonunda **0**'dır.
      gerekçesi "`.flow` programları kesme kullanmaz" idi ve ön alım o
      gerekçeyi düşürdü. Birim sonradan eklendi: `IE`, IRQ0 gönderimi,
      zamanlayıcı bloğu, tam tahliye, `KDON`, `SISTEM`, vektör 5 ve bağlam
-     serileştirme. `coklu_gorev` artık RTL'de de koşuyor — 174 528 komut,
+     serileştirme. `coklu_gorev` artık RTL'de de koşuyor — 174 476 komut,
      141 bayt, altın modelle bit-tam aynı (kararlar 182-188).
 
 182. **RTL zamanlayıcısı çevrim değil komut sayıyor.** Çevrim tabanlı bir
      sayaç eşdeğerliği imkânsız kılardı: aynı program öykünücüde ve RTL'de
      farklı çevrim sayısında koşar, dolayısıyla farklı komutta kesilirdi.
      `komut_bitti` darbesi çekirdekten gelir. Ölçüm bunu doğruluyor: 3
-     çevrimlik bellek gecikmesiyle `coklu_gorev` 1 069 327 yerine 1 633 648
-     çevrim sürüyor ama **aynı 174 528 komutu** yürütüyor ve aynı baytları
+     çevrimlik bellek gecikmesiyle `coklu_gorev` 1 069 022 yerine 1 633 190
+     çevrim sürüyor ama **aynı 174 476 komutu** yürütüyor ve aynı baytları
      basıyor.
 
 183. **RTL'de dökülme ve dönüş yığını kopyalanmıyor, taşınıyor.** Öykünücünün
@@ -3555,6 +3710,168 @@ dökülme sayacı koşu sonunda **0**'dır.
      bilinçli: politika tek çağrıyla değişir (`gorev_oncelik_kur(0, 2)`) ve
      yoklama yapan gözetmenler için doğru sınıf zaten 3'tür — iki örnek
      programda kendi PID 0'ları böyle çekiliyor.
+
+204. **PID 0'ın bloklanamaması kuralı kaldırılmadı, koşula bağlandı.**
+     Kural (karar 196) çalıştırılabilir hiçbir görev kalmamasını önlüyordu.
+     `gorev_girdi_bekle` aynı güvenceyi koruyor: PID 0 ancak sistemde
+     koşabilir başka bir görev varken uykuya giriyor, yoksa çağrı sessizce
+     etkisiz. `gorev_blokla` ise değişmedi — genel API'nin güvenlik özelliği
+     bozulmadan kaldı.
+
+205. **Şartnamenin verdiği iki girdi adresi yanlıştı.** Tarama için `0xFE43`
+     ve `0xFE40` deniyordu. `0xFE43` klavye kuyruğunun kendisidir ve okumak
+     bir tuşu **düşürür**: çizelgeleyici kullanıcının tuşlarını yerdi.
+     `0xFE40` ise farenin X konumu, bir durum yazmacı değil. İkisi için de
+     doğru yazmaç `0xFE44` (`GIRDI_DURUM`). Test bunu ayrıca sınıyor: uyanma
+     sonrası tuş hâlâ kuyrukta.
+
+206. **`GIRDI_DURUM` yıkıcı okunduğu için tek yerden okunuyor.** Bit 1 (fare
+     değişti) okundukça temizlenir — "son yoklamadan beri" anlamı taşır.
+     Çizelgeleyici onu yalnızca girdi bekleyen bir görev varken okuyor ve
+     okuduğu değeri atmıyor, görevin `BEKLEME_KODU`'na yazıyor. Sözleşme:
+     girdi bekleyen görev fare kenarını çizelgeleyiciden öğrenir. Fare konumu
+     seviye sinyali olduğu için etkilenmiyor ve `masa.flow` zaten konumu
+     okuyor.
+
+207. **`BEKLEME_KODU` bit maskesi oldu.** Şartname 1 klavye / 2 fare /
+     3 zaman aşımı diyordu ama "ikisi birden" ile "zaman aşımı" aynı değeri
+     alıyordu. Bit 0 klavye, bit 1 fare, 4 tavan süre: kayıpsız ve ilk iki
+     değer şartnameyle aynı.
+
+208. **Şartnamenin %90-95 hedefi tavan süreyle tutmuyor.** Konuğun payı
+     `tavan / (tavan + kare_maliyeti)` oranında çıkıyor ve bir kare çizimi
+     ~160 000 komut tutuyor; şartnamenin önerdiği 40 000 tavan %24 veriyor.
+     Ölçülen eğri: 40 000 → %24, 120 000 → %42, 400 000 → %64,
+     1 200 000 → %80. %90 için boş karelerin hiç çizilmemesi (kirli bayrak)
+     gerekir — masaüstünün her durum değişikliğini işaretlemesi ve otuzdan
+     fazla piksel testinin yeniden dengelenmesi demek; uygulanmadı. Seçilen
+     değer 400 000: `kos COLLATZ` duvar saati ~17 milyondan ~3,2 milyona
+     iniyor, kare hızı konuk koşarken ~2,5 kat düşüyor ve 32 gliflik mesaj
+     kuyruğu taşmadan boşaltılıyor.
+
+209. **`mesaj.flow` silindi, yerini `ipc.flow` aldı.** Eski glif halkası tek
+     yönlü, adressiz ve tipsizdi; posta kutusu onun üstünü örtmüyor,
+     kapsıyor. İki paralel IPC mekanizmasını yan yana tutmak ikisini de yarım
+     bırakmak olurdu. `masa.flow` ve `ornekler/gorev_selam.flow` yeni yola
+     taşındı.
+
+210. **Zarf sekiz sözcük ve bu ölçü tesadüf değil.** İkinin kuvveti olduğu
+     için posta kutusu indekslemesi çarpma değil kaydırma (`<< 3`), kutu
+     tabanı da `pid << 6`. Sekiz sözcük ayrıca tek seferde pencereye sığar,
+     dolayısıyla kopyalama düz satır (unrolled) yazılabiliyor — döngü sayacı
+     bir yuva daha tutardı.
+
+211. **Uyandırma çizelgeleyiciden geçmiyor.** `ipc_gonder` alıcıyı, `ipc_al`
+     da bekleyen göndericiyi doğrudan `HAZIR` yapıyor. Periyodik taramaya
+     bırakılsaydı gecikme bir zaman dilimi olurdu; böyle birkaç komut.
+     Çizelgeleyicinin tek işi `BLOKLU_IPC_AL` için zaman aşımını işletmek;
+     `BLOKLU_IPC_VER` taramaya hiç girmiyor.
+
+212. **Posta kutusu kurulu değilken gönderim zarfı düşürüyor.** İlk sürümde
+     `ipc_gonder` tabanı denetlemiyordu: `ipc.flow` içeren bir konuk çekirdek
+     olmadan (kabuk altında) koşarsa `cek[15]` sıfır kalıyor ve zarf doğrudan
+     **vektör tablosuna** yazılıyordu. Dönüş değeri bu yüzden üç durumlu:
+     0 kuyruk dolu (yeniden dene), 1 bırakıldı, 2 posta kutusu yok (deneme).
+     Ayrı bir test vektör tablosunun bozulmadığını sınıyor.
+
+213. **Kaynak PID filtresi uygulanmadı.** Şartname `ipc_al`'a bir filtre
+     veriyordu ama FIFO halkadan sırasız eleman çıkarmak farklı bir veri
+     yapısı ister — halka artık halka olmaz. Posta kutusu zaten görev başına
+     ayrı ve her zarf `KAYNAK_PID` taşıyor; ayıklamayı alıcı yapabiliyor.
+
+214. **Metin gönderimi geri baskılı, ham gönderim değil.** `ipc_metin_gonder`
+     kuyruk doluyken bloklanıyor: bir satırın ortasından glif kaybetmek
+     sessiz bir bozulma olurdu. Bu `ornekler/gorev_selam.flow`'da gerçekten
+     tetikleniyor — konuk on zarf yolluyor, kutu sekiz alıyor. Bloklamayan
+     `ipc_gonder` yine de temel yol; `ipc_gonder_bekle` zaman aşımsız olduğu
+     için iki görev birbirinin dolu kuyruğuna yazarsa kilitlenir.
+
+215. **PID 0'ın koşullu bloklanması ortaklaştırıldı.** Olay uykusu (karar
+     204) bunu kendi içinde yapıyordu; IPC beklemesi de aynı kurala ihtiyaç
+     duyunca `gorev_kosullu_blokla` çıkarıldı. `gorev_blokla` değişmedi —
+     genel API'nin "PID 0 hiç bloklanmaz" güvencesi duruyor, koşullu izin
+     ayrı bir kapıdan veriliyor.
+
+216. **PID 0'ın arenası `0x2000`'den değil `0x4000`'den başlıyor.** Şartname
+     ona `0x2000..0x6FFF` veriyordu ama `0x3000..0x3FFF` derleyicinin çerçeve
+     yığını (`CERCEVE_TABANI`) ve `0x4000` da onun arena başlangıcı
+     (`ARENA_BASLANGICI`). Aralık bu yüzden `0x4000..0x6FFF`; `0x2000..0x2FFF`
+     boş bırakıldı. Konuk dilimleri şartnamedeki gibi `0x7000`'den başlıyor.
+
+217. **Konuk dilimi ikiye bölündü: çerçeve yığını + arena.** Şartname
+     yalnızca arenayı konumlandırıyordu ama çerçeve yığınının da bir yeri
+     olmalı; önceki sürümde çerçeve tamponlarının üstündeydi (`0x36000`).
+     Dilimin ilk 1024 sözcüğü çerçeve, kalan 3072'si arena oldu — dilim
+     böylece kendi kendine yeter. Konuk artık `0x7000..0x7FFF` içinde
+     tamamen kapalı.
+
+218. **Çerçeve yığını nöbetçisiz.** Prolog derleyici tarafından üretiliyor
+     ve araya bir denetim sokulamıyor; taşarsa arenaya yürür. 1024 sözcük
+     ölçümden geldi. Denetlemek prolog üretimini değiştirmeyi ister ve o da
+     her programın her çağrısına maliyet bindirir.
+
+219. **`alloc` denetlenmedi, `arena_ayir` denetleniyor.** Derleyicinin `alloc`
+     deyimi arena imlecini satır içi artırıyor ve nöbetçiye bakmıyor; sınır
+     denetimi bu yüzden kütüphaneyi kullanan programlar için geçerli.
+     `alloc`'u denetlemek iki karar daha gerektirirdi: kod üretecini
+     değiştirmek ve taşmada ne yapılacağını seçmek. `alloc` bir deyim olduğu
+     için hata döndüremez, ancak tuzak üretebilir — çok görevli bir sistemde
+     tek görevin taşması yüzünden makineyi durdurmak yanlış olurdu. VPU
+     kilidiyle aynı durum: donanımda ayrıcalık yokken kural kural kalıyor.
+
+220. **`arena_sifirla` tabana kadar iniyor ve bu bir tuzak.** Test yazarken
+     çıktı: masaüstü çalışma alanını arenadan alıyor, dolayısıyla sıfırlama
+     onu da geçersizleştiriyor. Sınır denetimini geçen ama canlı veriyi yok
+     eden bir API iyi API değil; `arena_isaret`/`arena_geri` çifti eklendi.
+     `arena_sifirla` yerinde kaldı ama uyarısıyla birlikte, ve test artık
+     ikisinin farkını açıkça ölçüyor.
+
+221. **Yeni doğan görev dilimini sıfırlanmış devralıyor.** Önceki sakininin
+     verisi okunabilir kalmasın diye; maliyet konuk için 3072 sözcük. Yalıtım
+     iddiasının ikinci yarısı bu — birincisi ayrık aralık, ikincisi geçmişin
+     silinmesi. Test dilime çöp bırakıp `gorev_dogur` sonrası temizliğini
+     sınıyor.
+
+222. **Yıkıcı okuma istek kenarına değil `hazir` çevrimine bağlandı.**
+     `bellek.v` isteği `BEKLEME` çevrim boyunca yüksek tutar; `0xFE43`'ün
+     kuyruğu düşürmesini ya da `0xFE44`'ün fare mandalını temizlemesini istek
+     kenarına bağlasaydık, veri henüz çekirdeğe ulaşmadan olay yenirdi ve
+     `./sina.sh 3` ile `./sina.sh` farklı davranırdı. `girdi_tb.v` bu yüzden
+     her iki gecikmede de koşuyor: geçmesi, yıkıcı etkinin gerçekten işlemin
+     tamamlandığı çevrime bağlı olduğunun kanıtı.
+
+223. **Klavye biti seviye, fare biti kenar — çünkü soru farklı.**
+     `0xFE44` bit 0 "kuyrukta glif var mı" diye sorar; bunun cevabı durum,
+     dolayısıyla `0xFE44` okumak tuşu düşürmez — yalnızca `0xFE43` düşürür.
+     Bit 1 ise "fare son bakıştan beri oynadı mı" diye sorar; bunun cevabı
+     olay, dolayısıyla okunduğunda tükenir. Konumun kendisi (`0xFE40`/`0xFE41`)
+     yine seviyedir: mandal tükense de son konum okunabilir. Üç farklı
+     semantik tek yazmaçta, çünkü üç farklı soru var; öykünücü de aynen
+     böyle yapıyor.
+
+224. **Aynı çevrimde okuma ile olay çarpışırsa olay kazanır.** `bellek.v`
+     içinde temizlik kenar algılamanın önüne yazıldı, dolayısıyla o çevrimde
+     gelen fare hareketi mandalı yeniden kaldırır. Bir olayı iki kez
+     bildirmek çizelgeleyiciyi bir kez fazladan uyandırır ve o kadar; hiç
+     bildirmemek görevi tavan süresi boyunca uyutur. Kayıpsızlık, tekillikten
+     önemli.
+
+225. **Testbench'in uyarıcısı çevrim sayısına değil, `0xFE44` okumasına
+     bağlı.** Fareyi sabit bir çevrimde oynatsaydık test iki yönden kırılırdı:
+     `BEKLEME` değişince zamanlama kayardı, ve olay görev henüz uyumadan
+     gelirse "uyandırma" iddiası boşa çıkardı — program yine biterdi, ama
+     sınanan şey olmazdı. `girdi_uyku_tb.v` çizelgeleyicinin `0xFE44`'ü
+     yoklamasını bekliyor; o yoklama yalnızca girdi bekleyen bir görev varken
+     oluştuğu için uyarıcı tanım gereği doğru anda geliyor.
+
+226. **`girdi_uyku` altın modelle karşılaştırılmıyor; ölçülen şey süre.**
+     Öykünücüde girdi sürülmüyor, dolayısıyla program orada tavan süreyle
+     — **8 706 346** komutta — uyanıyor; RTL'de olay pinden geldiği için aynı
+     ikili **18 343** komutta bitiyor. İki sayının eşit olmaması hatanın değil,
+     testin ta kendisi: `girdi_uyku_beklenen.txt` üretildi ama karşılaştırmaya
+     sokulmuyor, testbench bunun yerine `dongu < 100000` denetliyor. 475
+     katlık farkı zaman aşımı yolu üretemez, dolayısıyla geçen test
+     "uyanma olaydan geldi" demektir.
 
 ## Yığın penceresi
 
