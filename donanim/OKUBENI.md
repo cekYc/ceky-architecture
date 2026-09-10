@@ -106,6 +106,7 @@ kesme      RTL: komut 16084, dokulme 293, dolma 293, uart 72, cevrim 96747, tuza
            -> altin modelle BIREBIR ayni
 uyuyan_gorev RTL: komut 353655, dokulme 520, dolma 520, uart 29, cevrim 2164856, tuzak 0
            -> altin modelle BIREBIR ayni
+kod alani  kod_alani_tb: TAMAM -- kod siniri parametreye bagli (bekleme 0)
 tuzak      tuzak_tb: TAMAM -- ariza vektoru pin seviyesinde dogrulandi
 girdi      girdi_tb: TAMAM -- girdi yazmaclari (bekleme 0)
 olay uykusu girdi_uyku_tb: TAMAM -- olay uykusu girdiyle uyaniyor (bekleme 0)
@@ -313,7 +314,7 @@ ceky31 #(
     .BAUD(115_200),
     .GIRIS(31'h4000_0000),     // 0x4000_FF80 verilirse SD karttan acilir
     .VERI_BITI(17),            // 128 K sozcuk veri
-    .KOD_BITI_SAY(14),         // 16 K sozcuk kod
+    .KOD_BITI_SAY(15),         // 32 K sozcuk kod
     .DISK_SEKTOR_SAYISI(512)   // DISK_KAPASITE degeri
 )
 ```
@@ -329,10 +330,52 @@ revizyonuna göre değiştiği için depoda tutulmuyor.
 SPI hızı `SAAT_HZ`'den türetilir: ilklendirme ~397 kHz (şartname 100..400 kHz
 ister), sonrasında yarım periyot bir çevrime iner ve hat 13,5 MHz'e çıkar.
 
+### Kod alanı 32 K sözcük
+
+`KOD_BITI_SAY` 14'ten 15'e çıkarıldı. Gerekçe masaüstünün kod haritasıdır:
+
+```
+0x0000  masaüstü çekirdeği (15 224 sözcük)
+0x4000  diskten gelen konuklar          <- 16384: eski sınırın tam üstünde
+0x5000  mikro-derleyicinin canlı kodu   <- 20480: eski sınırın dışında
+0xFF80  maske ROM
+```
+
+14 bitte kod bölgesi 0..16383 idi, yani `kos <AD>` ile yüklenen bir konuk da
+düzenleyicinin ürettiği canlı kod da RTL'de daha ilk erişimde aralık dışı
+tuzağı üretirdi. Öykünücü bunu görmüyordu: orada kod bölgesi 65 536 sözcük
+(`VARSAYILAN_KOD_BOYU`). 15 bit ikisini de içine alıyor ve iki gerçeklem aynı
+haritayı taşıyor. `kod_alani_tb.v` bunu iki `bellek` örneğini (14 ve 15 bit)
+yan yana koşturup ölçüyor — sınırın parametreye bağlı olduğunu, sabit bir
+sayıya değil, doğrudan gösterir.
+
+Maske ROM'un yeri değişmedi. `0x4000_FF80` her iki boyda da kod alanının
+dışındadır ama `rom_mu` adres çözücüde sınır denetiminden **önce** gelir;
+adresi öykünücüdeki `ROM_TABANI` ile ortak olduğu için zaten taşınamaz.
+
+### Sentez ve BSRAM
+
 **Sentez bu ortamda denenmedi** — Gowin EDA kurulu değil. Kaynak kullanımı,
 yerleşim ve zamanlama kapanışı (`SAAT_HZ` gerçekten tutuyor mu) araç raporundan
 okunmalıdır. `bolucu.v` 31 çevrimlik olduğu için kritik yol büyük olasılıkla
 çarpmadadır; Gowin bunu DSP kaskadına eşler.
+
+**Depodaki parametreler bir simülasyon yapılandırmasıdır, sentez hedefi
+değil.** Aritmetik açık:
+
+| Bölge | Sözcük | Bit |
+| --- | ---: | ---: |
+| Kod (`KOD_BITI_SAY = 15`) | 32 768 | 992 Kibit |
+| Veri (`VERI_BITI = 17`) | 131 072 | 3 968 Kibit |
+| **Toplam** | | **4 960 Kibit** |
+
+Tang Nano 9K'nın (GW1NR-9) toplam BSRAM'i 468 Kibit'tir (26 × 18 Kibit), yani
+gereken alanın onda biri. Bu, kod alanının büyütülmesiyle ortaya çıkmış yeni
+bir sorun değil: 14 bitteyken bile kod tek başına 496 Kibit tutuyordu ve veri
+bölgesi zaten sekiz kat aşıyordu. Karta gerçekten inilecekse iki yol var —
+bölgeleri programın gerçek boyuna indirmek (`masa.flow` için 15 K sözcük kod +
+kullandığı kadar veri) ya da yürütmeyi harici PSRAM'e taşımak. `BEKLEME`
+parametresi ikincisinin gecikmesini zaten benzetiyor.
 
 ## Sonraki adımlar
 

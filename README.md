@@ -4000,6 +4000,27 @@ dökülme sayacı koşu sonunda **0**'dır.
      doğrula. Düzleştirilmiş yapı yine de korundu — daha okunur, ve dört
      `kesme` gövdesi artık aynı dört çağrıyı sıralıyor.
 
+237. **Kod alanı sıkışması RAM boyunda değil, yerleşimdeydi.** `masa.flow`
+     15 224 sözcüğe çıkınca "kod belleği %93 dolu" gibi görünüyordu, ama
+     masaüstünün sınırı `KOD_BITI_SAY`'ın verdiği 16 384 değil, kendi kod
+     haritasındaki `0x4000` (diskten gelen konukların yükleme tabanı). Çekirdek
+     ona 1160 sözcük kala duruyor. Parametreyi 15'e çıkarmak bu payı
+     büyütmez — asıl kazandırdığı başka bir şey: `0x4000` ve `0x5000` (canlı
+     kod) 14 bitte kod bölgesinin **dışındaydı**, yani `kos <AD>` ile yüklenen
+     bir konuk RTL'de daha ilk erişimde aralık dışı tuzağı üretirdi. Öykünücü
+     bunu görmüyordu çünkü orada kod bölgesi 65 536 sözcük. Sessiz bir
+     ayrışmaydı; `kod_alani_tb.v` artık iki `bellek` örneğini yan yana
+     koşturup sınırın gerçekten parametreye bağlı olduğunu ölçüyor.
+
+238. **`bellek.v`'nin varsayılanı zaten 15'ten büyüktü.** Şartname "parametreyi
+     14'ten 15'e çıkar" diyordu; `bellek.v`'de o değer 16'ydı (65 536 sözcük,
+     öykünücüyle aynı) ve 14 yalnızca üst modüldeydi. Modül varsayılanını 15'e
+     çekmek bir genişletme değil daraltma olurdu, üstelik her örnekleme
+     parametreyi zaten açıkça veriyor. Değişiklik bu yüzden `ceky31.v` ile onu
+     yansıtan iki testbench'le sınırlı kaldı; sekiz altın program `bellek`'i
+     doğrudan 16 bitle örneklediği için komut ve dökülme sayıları tanım gereği
+     değişmedi.
+
 ## Yığın penceresi
 
 `pencere` 8 elemanlı dairesel tampondur: `Y0 = pencere[tos_ptr]`,

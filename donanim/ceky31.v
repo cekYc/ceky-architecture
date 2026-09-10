@@ -8,6 +8,26 @@
 // bakmaz. Bu durumda `bellek.v` icindeki `rom` dizisinin dolu olmasi gerekir
 // -- sentezde gomulur, simulasyonda testbench yukler.
 //
+// KOD ALANI 32768 SOZCUK
+//
+// `KOD_BITI_SAY` 14 iken kod bolgesi 16384 sozcuktu ve masaustunun kod
+// haritasinin **ustu disarida kaliyordu**:
+//
+//   0x0000  masaustu cekirdegi (15224 sozcuk)
+//   0x4000  diskten gelen konuklar     <- 16384: sinirin tam ustunde
+//   0x5000  mikro-derleyicinin canli kodu (20480)
+//   0xFF80  maske ROM (ayri kod cozucu, sinir denetiminden once suzulur)
+//
+// Yani `kos <AD>` ile yuklenen bir konuk ya da duzenleyicinin urettigi canli
+// kod, RTL'de daha ilk erisimde aralik disi tuzagi uretirdi. Oykunucu bunu
+// gormuyordu cunku orada kod bolgesi 65536 sozcuk (`VARSAYILAN_KOD_BOYU`).
+// 15 bit ikisini de icine aliyor ve iki gerceklem ayni haritayi tasiyor.
+//
+// Maske ROM'un yeri degismedi: 0x4000_FF80 kod alaninin disinda kalir ama
+// `rom_mu` kod cozucude sinir denetiminden **once** gelir, dolayisiyla ROM
+// her iki boyda da okunur. Adresi oykunucudaki `ROM_TABANI` ile ortak
+// oldugundan tasinamaz da.
+//
 // UART geri baski: konsol yazmasi seri verici mesgulken cekirdek duraklatilir.
 // Oykunucuda KONSOL_YAZ her zaman aninda biter; RTL'de bitmez, bu yuzden
 // duraklatma agina bir kaynak daha eklenir. Sonuc yine bit-tam ayni kalir,
@@ -20,7 +40,7 @@ module ceky31 #(
     parameter        BAUD      = 115_200,
     parameter [30:0] GIRIS     = 31'h4000_0000,
     parameter        VERI_BITI = 17,
-    parameter        KOD_BITI_SAY = 14,
+    parameter        KOD_BITI_SAY = 15,   // 32768 sozcuk (bkz. baslik)
     parameter        BEKLEME   = 0,
     parameter        DISK_SEKTOR_SAYISI = 512
 ) (

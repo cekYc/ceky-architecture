@@ -36,7 +36,7 @@ module onyukleme_tb;
     ceky31 #(
         .SAAT_HZ(SAAT_HZ), .BAUD(BAUD),
         .GIRIS(31'h4000_FF80),            // maske ROM tabani
-        .VERI_BITI(17), .KOD_BITI_SAY(14), .BEKLEME(`BEKLEME),
+        .VERI_BITI(17), .KOD_BITI_SAY(15), .BEKLEME(`BEKLEME),
         .DISK_SEKTOR_SAYISI(64)
     ) u (
         .clk(clk), .rst_n(rst_n), .uart_tx_pin(tx), .led(led),

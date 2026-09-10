@@ -749,10 +749,15 @@ flow konsol_komut_calistir(cell ws, cell o) =>
 
 -- Uretilen kodun tabani (kod ofseti).
 --
--- Kod bolgesi haritasi:  0x0000 masaustu cekirdegi (9600 sozcuk)
+-- Kod bolgesi haritasi:  0x0000 masaustu cekirdegi (15224 sozcuk)
 --                        0x4000 diskten gelen konuklar (--kod-adres 0x4000)
 --                        0x5000 canli kod (bu alan, 64 sozcuk sinirli)
 --                        0xFF80 maske ROM (donanimda yazilamaz)
+--
+-- Cekirdek 0x4000'e 1160 sozcuk kala duruyor; sinir RAM boyu degil bu
+-- yerlesim. RTL tarafinda kod alani 32768 sozcuk (`ceky31.v`
+-- KOD_BITI_SAY = 15), dolayisiyla 0x4000 ve 0x5000 artik iki gerceklemde de
+-- adreslenebilir.
 flow mikro_kod_tabani() -> (cell a) =>
     yield (0x5000)
 [: end :]

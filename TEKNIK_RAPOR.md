@@ -15,11 +15,11 @@ olarak duruyor.
 
 | Ölçüt | Değer |
 | --- | ---: |
-| Karar kaydı (ADR) | 236 |
+| Karar kaydı (ADR) | 238 |
 | Rust kaynağı | 22 064 satır (39 dosya) |
 | `.flow` kaynağı | 4 541 satır |
 | `.ceky` montaj örnekleri | 508 satır |
-| Verilog (RTL + testbench) | 4 813 satır |
+| Verilog (RTL + testbench) | 5 005 satır |
 | Test | 517 birim/entegrasyon + 1 doküman testi |
 | Bağımlılıksız çekirdek | `--no-default-features`: 487 test, sıfır bağımlılık |
 | Komut kümesi | 32 opcode |
@@ -427,6 +427,10 @@ testleri pencere açmaz.
   yordamının kendisi arıza üretirse (örneğin bozuk bir görev tablosu okursa)
   makine `KESME_TASMA` ile durur. Çekirdek panik yolu da bilinçli olarak
   budur — PID 0'ın arızası kurtarılabilir değildir.
+- **RTL parametreleri simülasyon içindir, sentez için değil.** Kod (32 768
+  sözcük) ve veri (131 072 sözcük) bölgeleri birlikte 4 960 Kibit BSRAM ister;
+  Tang Nano 9K'da 468 Kibit vardır. Karta inmek bölgeleri programın gerçek
+  boyuna indirmeyi ya da harici PSRAM'i gerektirir.
 - **Yığın boşalması (`StackUnderflow`) vektörsüzdür.** Beş tuzak sınıfının
   dördü vektöre gider; pencere boşalması ve kesme yığını hataları hâlâ
   doğrudan `DUR` üretir. Bunlar bir görevin değil, üreten kodun hatasıdır ve

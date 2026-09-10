@@ -8,6 +8,7 @@
 #
 # Iki testbench bu kalibin disindadir ve altin model karsilastirmasi yapmaz:
 #   girdi_tb      -- 0xFE40..0xFE44 semantigi (cekirdeksiz, bellek.v surulur)
+#   kod_alani_tb  -- kod bolgesi siniri KOD_BITI_SAY ile olcekleniyor mu
 #   tuzak_tb      -- ariza vektorleri: konuk budandi mi ve dogru yoldan mi
 #   sd_spi_tb     -- SPI ilklendirme ve blok okuma (davranissal kart modeli)
 #   disk_tb       -- sektor esleme, sozcuk cozme, DMA yolu ve MESGUL sozlesmesi
@@ -61,6 +62,12 @@ for AD in tam_akis divmod dokulme demo coklu_gorev kesme uyuyan_gorev tuzak_gore
         HATA=1
     fi
 done
+
+# --- Kod alani siniri: parametreye bagli mi --------------------------------
+iverilog -g2012 -DBEKLEME=$BEK -o /tmp/ceky_kod_alani.out bellek.v tb/kod_alani_tb.v
+printf '%-10s ' "kod alani"
+vvp /tmp/ceky_kod_alani.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_kod_alani.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
 
 # --- Girdi yazmaclari: yikici okuma semantigi -------------------------------
 iverilog -g2012 -DBEKLEME=$BEK -o /tmp/ceky_girdi.out bellek.v tb/girdi_tb.v
