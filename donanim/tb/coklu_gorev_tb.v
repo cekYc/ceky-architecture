@@ -41,6 +41,7 @@ module coklu_gorev_tb;
     wire        irq0_istek, irq0_onay, tam_tahliye_izni;
     wire        baglam_kaydet, baglam_yukle, komut_bitti;
     wire [30:0] baglam_tcb, kesme_sk_disari, kesme_bayrak_disari, kesme_sayaci;
+    wire [30:0] tuzak_sk_disari;
 
     wire        uart_yaz;
     wire [7:0]  uart_veri;
@@ -63,6 +64,7 @@ module coklu_gorev_tb;
         .komut_bitti(komut_bitti), .kesme_sayaci(kesme_sayaci),
         .kesme_sk_disari(kesme_sk_disari),
         .kesme_bayrak_disari(kesme_bayrak_disari),
+        .tuzak_sk(tuzak_sk_disari),
         .calisiyor(calisiyor), .sk(sk), .dongu(dongu),
         .sayac_dokulme(sayac_dokulme), .sayac_dolma(sayac_dolma),
         .derinlik(derinlik), .tuzak_kod(tuzak_kod), .tuzak(tuzak)
@@ -83,8 +85,17 @@ module coklu_gorev_tb;
         .baglam_kaydet(baglam_kaydet), .baglam_yukle(baglam_yukle),
         .baglam_tcb(baglam_tcb),
         .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari),
+        .tuzak_sk(tuzak_sk_disari),
         .klavye_bas(1'b0), .klavye_glif(7'd0),
-        .fare_x_i(16'd0), .fare_y_i(16'd0), .fare_dugme_i(2'd0)
+        .fare_x_i(16'd0), .fare_y_i(16'd0), .fare_dugme_i(2'd0),
+        // Disk denetleyicisi bu testte yok: yazmaclar 0 okunur, DMA hic istek
+        // vermez. Oykunucuda disk takili degilken gorulen durum budur.
+        .disk_yaz(), .disk_adres(), .disk_veri(),
+        .disk_sektor(31'd0), .disk_hedef(31'd0),
+        .disk_durum(31'd0), .disk_kapasite(31'd0),
+        .dma_istek(1'b0), .dma_yaz_mi(1'b0),
+        .dma_adres(31'd0), .dma_veri(31'd0),
+        .dma_hazir(), .dma_hata()
     );
 
     always #5 clk = ~clk;

@@ -71,6 +71,7 @@
 --   ws[138]      ESKI_FARE_TIK
 --   ws[139]      son kosunun SAYAC_KOMUT degeri
 --   ws[140]      son kosunun SAYAC_DOKULME degeri
+--   ws[132]      son kosun olum kodu: 0 normal bitis, 0x101..0x104 ariza
 --   ws[133]      bekleyen eylemin pencere ofseti
 --   ws[141]      bekleyen eylem: 0 yok, 1 "kos <AD>", 2 derle-ve-kos
 --   ws[142]      mikro-derleyici: ayristirilan satir
@@ -116,6 +117,7 @@ include "kutuphane/ag.flow"
 include "kutuphane/cekyfs.flow"
 include "kutuphane/bellek.flow"
 include "kutuphane/ipc.flow"
+include "kutuphane/tuzak.flow"
 
 -- ===========================================================================
 -- A. Calisma alani erisimi
@@ -374,7 +376,9 @@ flow komut_renk(cell ws, cell o) =>
 -- 0x7000..0x7FFF, ilk 1024 sozcugu cerceve yigini, kalani arena. Nobetciler
 -- (TCB +126/+127) da orada kurulur ve arena sifirlanir -- konuk onceki
 -- sakininin verisini okuyamaz.
-flow gorevi_baslat(cell giris) =>
+flow gorevi_baslat(cell ws, cell giris) =>
+    -- Onceki kosun olum kodu yeni kosuya sizmasin.
+    0 ~> ws[132]
     gorev_dogur(1, 0x40000000 | giris)
     gorev_on_alim_ac(20000)
 [: end :]
@@ -402,9 +406,19 @@ flow sonucu_yaz(cell ws, cell o) =>
         ("TAMA" as pack) as cell ~> ws[o + 27]
         ("M D:" as pack) as cell ~> ws[o + 28]
     [: end :]
+    -- Konuk donanimsal bir arizayla oldüyse ozet satiri bunu soyler; hata
+    -- kodunun son hanesi ariza sinifidir (1 bolme, 2 yigin, 3 bellek,
+    -- 4 komut -- bkz. kutuphane/tuzak.flow).
+    guard ws[132] == 0 else =>
+        ("OLDU" as pack) as cell ~> ws[o + 27]
+        (" H:" as pack) as cell ~> ws[o + 28]
+    [: end :]
     ("  K:" as pack) as cell ~> ws[o + 30]
     satira_sayi_yaz(ws, o + 27, 8, ws[140] % 10000, 4)
     satira_sayi_yaz(ws, o + 27, 16, (ws[139] / 1000) % 10000, 4)
+    guard ws[132] == 0 else =>
+        satira_sayi_yaz(ws, o + 27, 8, ws[132] % 10000, 4)
+    [: end :]
 [: end :]
 
 -- "HATA" ile baslayan bir hata satiri yazar.
@@ -488,7 +502,7 @@ flow komut_kos(cell ws, cell o) =>
 
     -- 5. Konugu gorev olarak baslat ve don. Ozet satirini ana dongu, konuk
     -- bittiginde yazar (bkz. kos_bitisini_yokla).
-    gorevi_baslat(yukleme + giris)
+    gorevi_baslat(ws, yukleme + giris)
     satir_temizle(ws, o + 27)
     ("KOSU" as pack) as cell ~> ws[o + 27]
     ("YOR." as pack) as cell ~> ws[o + 28]
@@ -530,8 +544,10 @@ flow konuk_zarfini_isle(cell ws) =>
 -- Posta kutusunda biriken zarflari konsola doker.
 --
 -- Kare basina en fazla alti zarf (24 glif): konuk hizli yazarken masaustunun
--- kare hizi dusmesin. Yalnizca IPC_METIN islenir; diger tipler simdilik
--- dusurulur.
+-- kare hizi dusmesin. Yalnizca IPC_METIN islenir; diger tipler dusurulur --
+-- tuzak yaliticisinin gonderdigi IPC_VERI zarfi da buraya duser ve yutulur.
+-- Olum sebebi ekrana ozet satirindan gelir (`sonucu_yaz`), zarftan degil:
+-- zarf TCB silindikten sonra da okunabilsin diye tutuluyor.
 flow konuk_ciktisini_al(cell ws) =>
     0 ~> cell n
     loop n < 6 =>
@@ -561,6 +577,8 @@ flow kos_bitisini_yokla(cell ws) =>
         konuk_ciktisini_al(ws)
         gorev_komut_sayisi(1) ~> ws[139]
         gorev_dokulme_sayisi(1) ~> ws[140]
+        -- Olum sebebi blok silinmeden once alinir: `gorev_sil` TCB'yi bosaltir.
+        gorev_bekleme_kodu(1) ~> ws[132]
         gorev_sil(1)
         sonucu_yaz(ws, ws[133])
     [: end :]

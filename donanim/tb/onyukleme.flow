@@ -1,0 +1,42 @@
+-- onyukleme.flow -- maske ROM'un SD karttan yukledigi sinama programi.
+--
+-- `donanim/tb/onyukleme_tb.v` bu programi diske koyar ve makineyi ROM'dan
+-- serbest birakir. Ana bilgisayarin bellege hicbir mudahalesi yoktur: kod ve
+-- veri bolgelerini dolduran tek sey gercek SPI cevrimleriyle gelen DMA
+-- aktarimlaridir.
+--
+-- Cikti iki parcadir ve ikisi de kasitlidir:
+--
+--   * Sabit metin -- kod sozcuklerinin bozulmadan geldigini gosterir; tek bir
+--     bit kaysa ya cikti bozulur ya da makine tuzaga duser.
+--   * Hesaplanan toplam (0..99 = 4950) -- yalnizca ilk birkac sozcugun degil,
+--     dongu govdesinin de dogru yuklendigini gosterir.
+--
+-- Veri bolumu de diskten gelir: `alloc` bir arena isaretcisi ister ve o
+-- sozcuk sifir kalirsa program ilk tahsiste coker.
+
+include "kutuphane/stdlib.flow"
+
+entry main =>
+    alloc t[4] in @data
+
+    print_pack("SD:" as pack)
+
+    0 ~> cell toplam
+    0 ~> cell i
+    loop i < 100 =>
+        toplam + i ~> toplam
+        i + 1 ~> i
+    [: end :]
+    print_int(toplam)
+    print_nl()
+
+    -- Yuklenen verinin yazilabilir oldugunu da gosterelim.
+    7 ~> t[0]
+    t[0] * 6 ~> t[1]
+    print_pack("x:" as pack)
+    print_int(t[1])
+    print_nl()
+
+    @io[0xFE04] <~ 0
+[: end :]

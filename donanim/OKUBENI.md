@@ -17,8 +17,13 @@ Tasarım sözleşmesi ve plandaki çelişkilerin çözümü:
 | `uart_tx.v` | ✅ | 8N1, seri hat testbench'te çözülüyor |
 | `ceky31.v` | ✅ | Uçtan uca: pinden çıkan bayt dizisi |
 | Kesme birimi | ✅ | Ön alımlı çekirdek RTL'de koşuyor (aşağıda) |
+| Arıza vektörleri | ✅ | Arıza görevi öldürüyor, makineyi değil |
 | Girdi (`0xFE40..44`) | ✅ | Yıkıcı okuma birim testi + olay uykusu zinciri |
-| Disk / VPU / ağ | ⛔ | RTL'e taşınmadı |
+| `sd_spi.v` | ✅ | İlklendirme + CMD17, davranışsal kart modeline karşı |
+| `disk_denetleyici.v` | ✅ | Sektör eşleme, DMA, `MESGUL` sözleşmesi |
+| Diskten önyükleme | ✅ | Maske ROM makineyi SD karttan açıyor |
+| Disk yazma (CMD24) | ⛔ | Yalnızca okuma taşındı |
+| VPU / ağ | ⛔ | RTL'e taşınmadı |
 | Boru hattı | ⛔ | Çok çevrimli FSM (gerekçe: `cekirdek.v` başlığı) |
 
 ## Kesme birimi ve ön alımlı çizelgeleme
@@ -101,9 +106,13 @@ kesme      RTL: komut 16084, dokulme 293, dolma 293, uart 72, cevrim 96747, tuza
            -> altin modelle BIREBIR ayni
 uyuyan_gorev RTL: komut 353655, dokulme 520, dolma 520, uart 29, cevrim 2164856, tuzak 0
            -> altin modelle BIREBIR ayni
+tuzak      tuzak_tb: TAMAM -- ariza vektoru pin seviyesinde dogrulandi
 girdi      girdi_tb: TAMAM -- girdi yazmaclari (bekleme 0)
 olay uykusu girdi_uyku_tb: TAMAM -- olay uykusu girdiyle uyaniyor (bekleme 0)
 on alim    coklu_gorev_tb: TAMAM -- on alim pin seviyesinde dogrulandi
+spi        sd_spi_tb: TAMAM -- SPI ilklendirme ve blok okuma
+disk       disk_tb: TAMAM -- disk denetleyicisi ve DMA (bekleme 0)
+onyukleme  onyukleme_tb: TAMAM -- SD karttan onyukleme (bekleme 0)
 ceky31     ceky31_tb: TAMAM -- pinden cikan metin dogru
 === TAMAM: butun programlar altin modelle ayni ===
 ```
@@ -183,6 +192,106 @@ aşımından değil, olaydan gelmiştir.
 RTL'de WNIC yok ve `DISK_DURUM` 0 döner — öykünücüdeki boş aygıt
 davranışıyla aynı, dolayısıyla iki gerçeklem aynı anda uyanıyor.
 
+## SD kart, DMA ve diskten önyükleme
+
+`sd_spi.v` kartın SPI kipini yürütür, `disk_denetleyici.v` CekyFS sektörünü SD
+bloğuna çevirir ve sonucu DMA ile RAM'e döker. `bellek.v` artık ikinci bir
+istemci taşıyor: DMA çekirdekle aynı portu paylaşır ve önceliklidir.
+
+**1 SD bloğu = 2 CekyFS sektörü.** Sektör 64 sözcük = 256 bayt, SDHC bloğu 512
+bayt. `SD_blok = LBA >> 1`, `yarım = LBA & 1`; bloğun tamamı okunur, istenmeyen
+yarısı atılır. Karttan kısmi blok okumanın yolu yok — CMD17 daima 512 bayt
+getirir.
+
+**Sözcük çözme baytta değil donanımda.** İmajdaki her sözcük 4 bayt küçük
+uçludur ve 31 bite kırpılır; RTL bunu bir kaydırma yazmacıyla yapar ve
+öykünücünün `imajdan` işlemiyle aynı sonucu verir. `disk_tb.v` bunu özellikle
+sınar: desen imajının 31. sözcüğünde ham değerin bit 31'i kuruludur ve
+kırpılmış gelmelidir.
+
+### Atomik aktarımın sonu
+
+Öykünücüde disk okuması `DISK_KOMUT` yazmasının **içinde** biter ve
+`DISK_DURUM` hiçbir zaman 1 gözlenmez. Silikonda bir sektör ~8500 çevrim
+sürüyor. İki yer bu varsayıma yaslanıyordu ve ikisi de düzeltildi:
+
+- **Maske ROM** komuttan sonra doğrudan tampona bakıyordu. Artık her komutun
+  ardından `DISK_DURUM`'un `MESGUL` bitini yokluyor (üç komut: `AL`,
+  `TOPLA_S -1`, `SIFSA`). Öykünücüde döngü ilk turda çıktığı için davranış
+  değişmedi; IPL 76 → 88 sözcük oldu (sınır 128).
+- **`kutuphane/cekyfs.flow`** içindeki `fs_sektor_oku` komutu verip hemen
+  dönüyordu. Artık bekliyor; sayaç olarak ölü `lba` parametresini yeniden
+  kullanıyor, böylece pencere bütçesi büyümüyor.
+
+### Açılışta kart henüz yok
+
+Öykünücüde disk `ceky baslat` anında takılıdır; silikonda kart ~44 000
+çevrimlik bir el sıkışmasından geçer ve işlemci o sırada çoktan koşar.
+Kapasiteyi o pencerede 0 okuyan ROM "disk yok" deyip duruyordu. Çözüm
+kapasiteyi uydurmak değil, doğruyu söylemek: **ilklendirme süren bir aygıt
+meşguldür**, `DISK_DURUM` o pencerede 1 döner. ROM'un zaten sahip olduğu
+yoklama kalıbı böylece kartın hazır olmasını da bekler. Kart gerçekten yoksa
+SPI zaman aşımına girer, meşgul düşer, kapasite 0 okunur ve ROM `DISK_YOK`
+dalına gider — öncekiyle aynı sonuç.
+
+### Geri baskı iki yönlüdür
+
+Sözcük tamamlandığında denetleyici DMA ister; yazılana kadar SPI hattı **bayt
+sınırında** dondurulur (`sd_duraklat`). SD karta "biraz bekle" demenin başka
+yolu yok ve bir bayt kaybetmek sektörü bozardı. Ters yönde de çalışır: DMA
+belleği kullandığı çevrimde çekirdeğe `hazir` verilmez. `sd_spi_tb.v` ilkini
+500 çevrimlik zorla duraklatmayla, `disk_tb.v` ikincisini 3 çevrimlik bellek
+gecikmesi altında sınar.
+
+### Uçtan uca: `onyukleme_tb.v`
+
+Bu, zinciri birleştiren tek testtir. `kod_ram` ve `veri_ram` sıfırla başlar,
+yalnızca `rom` doludur ve `GIRIS` maske ROM'un tabanını gösterir; kod ve veri
+bölgelerini dolduran her sözcük gerçek SPI çevrimleriyle gelir. Programın
+bastığı metin, öykünücünün aynı imajla bastığı metinle karşılaştırılır:
+
+| Ölçüm | Öykünücü | RTL (bekleme 0) | RTL (bekleme 3) |
+| --- | ---: | ---: | ---: |
+| Çıktı | `SD:4950\nx:42\n` | aynı | aynı |
+| Komut | 2 912 | 47 066 | 29 978 |
+| Çevrim | — | 323 448 | 330 787 |
+
+Komut sayısı karşılaştırılmaz ve karşılaştırılamaz: ROM'un yoklama döngüleri
+öykünücüde ilk turda çıkar, RTL'de kartı bekleyerek döner. Bekleme 3'te sayının
+**düşmesi** de bundandır — yoklama döngüsü yavaşladığı için aynı aktarım
+süresinde daha az tur atıyor. Ölçülen şey çıktının ta kendisi: diskten gelen
+458 kod + 253 veri sözcüğünden biri bile bozuk gelse program ya tuzak üretir ya
+da başka bir şey basar.
+
+## Arıza vektörleri
+
+`cekirdek.v` dört arıza sınıfını artık `DUR` yerine vektöre gönderiyor:
+geçersiz komut (1), bellek ihlali (2), sıfıra bölme (3), yığın taşması (4).
+Vektör kurulu değilse `S_KESME_VEK_BEK` eski davranışı sürdürür — `vek_tuzak`
+ile makine durur. Yani tuzak yordamı olmayan programlar için hiçbir şey
+değişmedi ve `sina.sh`'nin bit-tam eşitliği bozulmadı.
+
+İki ayrıntı IRQ0 yolundan ayrılıyor:
+
+* `tahliye_yapilacak` artık `(vek_irq || vek_ariza) && tam_tahliye_izni`.
+  IRQ0 komut sınırında gelir ve derinliği öngörülebilir; arıza **herhangi** bir
+  derinlikte patlar. `tuzak_gorev.flow` konuğu dört yuva doluyken bilerek
+  patlatıyor.
+* Yeni bir yazmaç: `tuzak_sk` (0xFE0D) arızayı üreten komutun adresini taşır.
+  `0xFE0E` ile karıştırılmamalı — orası `KDON`'un döneceği adrestir ve arıza
+  yordamı için bir komut ileridedir.
+
+`tuzak_tb.v` çıktı eşitliğinin ötesine geçer: vektör 3 hücresinin **dolaylı**
+okunduğunu (adres pininde 3), vektör 5'in hiç tetiklenmediğini, yordamın
+derinlik 0'da uyandığını, `tuzak` pininin bir kez bile kalkmadığını ve
+`TUZAK_SK` ile çerçevenin `KESME_SK`'sinin farklı olduğunu ölçer. Ölçülen
+değerler:
+
+```
+tuzak_tb: komut 119806, vektor3 1, vektor5 0, ariza 1, uart 47
+          TUZAK_SK 40000f40, cerceve SK 40000f41, tuzak pini 0
+```
+
 **Sınanmayan hata yolları.** Şunlar uygulandı ama hiçbir program onlardan
 geçmiyor: `SISTEM` (vektör 32; `.flow` dilinde karşılığı yok), iç içe kesme
 tuzağı, çerçevesiz `KDON` tuzağı, `BAGLAM_KAYDET`'in yedekleme alanı taşma
@@ -202,15 +311,23 @@ belleğe gömülür; Gowin EDA bunu BRAM ilk değeri olarak işler.
 ceky31 #(
     .SAAT_HZ(27_000_000),      // Tang Nano 9K kristali
     .BAUD(115_200),
-    .GIRIS(31'h4000_0000),
+    .GIRIS(31'h4000_0000),     // 0x4000_FF80 verilirse SD karttan acilir
     .VERI_BITI(17),            // 128 K sozcuk veri
-    .KOD_BITI_SAY(14)          // 16 K sozcuk kod
+    .KOD_BITI_SAY(14),         // 16 K sozcuk kod
+    .DISK_SEKTOR_SAYISI(512)   // DISK_KAPASITE degeri
 )
 ```
 
+`GIRIS` maske ROM'un tabanını (`0x4000_FF80`) gösterirse makine gömülü
+görüntüye hiç bakmaz, MicroSD yuvasındaki CekyFS imajından açılır. Bu durumda
+`bellek.v` içindeki `rom` dizisinin de sentezde dolu olması gerekir.
+
 Pin atamaları için bir `.cst` dosyası gerekir (`clk`, `rst_n`,
-`uart_tx_pin`, `led[1:0]`); kart revizyonuna göre değiştiği için depoda
-tutulmuyor.
+`uart_tx_pin`, `led[1:0]`, `sd_cs_n`, `sd_sck`, `sd_mosi`, `sd_miso`); kart
+revizyonuna göre değiştiği için depoda tutulmuyor.
+
+SPI hızı `SAAT_HZ`'den türetilir: ilklendirme ~397 kHz (şartname 100..400 kHz
+ister), sonrasında yarım periyot bir çevrime iner ve hat 13,5 MHz'e çıkar.
 
 **Sentez bu ortamda denenmedi** — Gowin EDA kurulu değil. Kaynak kullanımı,
 yerleşim ve zamanlama kapanışı (`SAAT_HZ` gerçekten tutuyor mu) araç raporundan
@@ -224,7 +341,11 @@ okunmalıdır. `bolucu.v` 31 çevrimlik olduğu için kritik yol büyük olasıl
    serileştirmek ister — `BAGLAM_KAYDET` altyapısı zaten orada.
 2. **Boru hattı.** Çok çevrimli FSM'nin üstüne 3 aşama. Aynı `sina.sh` altında
    yapılabilir: bit-tam eşitlik zaten kilitli, boru hattı onu bozmamalı.
-3. **Disk + maske ROM.** Diskten önyükleme (`ceky baslat`) RTL'e taşınırsa
-   `SIFIRLAMA_SK` gerçekten ROM'u gösterebilir.
-4. **VPU.** Çerçeve tamponu ve HDMI/LCD sürücüsü; `masa.flow` o zaman gerçek
+3. **Disk yazma (CMD24).** Okuma taşındı, yazma taşınmadı: `DISK_KOMUT = 2`
+   RTL'de `DISK_HATA` döner. Aynı DMA yolu ters yönde çalışır; eksik olan
+   CMD24 ve veri yanıt jetonudur.
+4. **Kapasiteyi karttan oku.** `DISK_KAPASITE` bugün bir parametredir; gerçek
+   değer CMD9 ile CSD yazmacından gelir. Maske ROM bu yazmaca yalnızca "disk
+   var mı" diye baktığı için açılış bundan etkilenmiyor.
+5. **VPU.** Çerçeve tamponu ve HDMI/LCD sürücüsü; `masa.flow` o zaman gerçek
    ekranda koşar.

@@ -241,6 +241,7 @@ pencere, yapılandırılan RAM boyutundan bağımsız olarak daima eşlenmiştir
 | `0xFE09` | `SAYAC_KOMUT` | son sıfırlamadan beri yürütülen komut sayısı | sayacı sıfırlar |
 | `0xFE0A` | `SAYAC_DOKULME` | pencereden RAM'e itilen sözcük sayısı | sayacı sıfırlar |
 | `0xFE0B` | `SAYAC_DOLMA` | RAM'den pencereye çekilen sözcük sayısı | sayacı sıfırlar |
+| `0xFE0D` | `TUZAK_SK` | son arızayı üreten komutun adresi | etkisiz |
 | `0xFE0E` | `KESME_SK` | kesilen görevin `SK`'si (çerçeve yoksa 0) | etkisiz |
 | `0xFE0F` | `KESME_BAYRAK` | bit 0 önceki IE, bit 1 tahliye edildi, bit 8+ kesilen derinlik | etkisiz |
 | `0xFE10` | `DISK_SEKTOR` | hedef sektör (LBA) | hedef sektörü seçer |
@@ -378,6 +379,28 @@ UART_ISR:
 ```
 
 `ornekler/kesme_yanki.ceky` bunun tam çalışan hâlidir.
+
+### Arıza vektörleri: donanım hatası görevi öldürür, makineyi değil
+
+Dört donanımsal arıza sınıfı kendi vektörüne gider: geçersiz komut (1), bellek
+ihlali (2), sıfıra bölme (3), yığın taşması (4). Vektör kurulu değilse eski
+davranış sürer — makine durur; tek başına koşan bir program için doğru olan da
+budur. `kutuphane/tuzak.flow` dâhil edildiğinde ise arıza **görevi** öldürür:
+TCB `ZOMBI` işaretlenir, hata kodu `BEKLEME_KODU`'na yazılır, ölüm ilmuhaberi
+PID 0'ın posta kutusuna düşer ve çizelgeleyici sıradaki göreve geçer. Öykünücü
+ile RTL bunu aynı komut sınırında yapar (`donanim/tb/tuzak_gorev.flow`,
+bit-tam).
+
+İki ayrıntı bu tasarımı taşıyor:
+
+* **Patlama adresi ayrı bir yazmaçta.** `KESME_SK` (0xFE0E) `KDON`'un döneceği
+  adrestir; teşhis adresini oraya yazmak arızalı komutu sonsuza kadar tekrar
+  ettirirdi. `TUZAK_SK` (0xFE0D) bu yüzden ayrı: hangi komutun patladığını
+  söyler, akışa karışmaz.
+* **Arızada pencere tahliye edilir.** IRQ0 komut sınırında gelir ve derinliği
+  öngörülebilir; arıza sekiz yuvası da dolu bir görevde patlayabilir. Tahliye
+  olmasa yordam daha ilk yerel değişkeninde dökülmeye başlardı. `ZAMANLAYICI`
+  denetiminin `TAHLIYE` biti ikisini birden yönetiyor.
 
 ### Bağlam ve `KDON`
 
@@ -938,6 +961,24 @@ gerçek girdiyle uyanıyor. `donanim/tb/girdi_uyku.flow` öykünücüde tavan
 süreyle **8 706 346** komutta uyanırken RTL'de pinden gelen olayla **18 343**
 komutta bitiyor — 475 katlık fark, uyanmanın zaman aşımından gelmediğinin
 kanıtı.
+
+Disk de RTL'de: `sd_spi.v` MicroSD kartın SPI kipini yürütür (CMD0, CMD8,
+CMD55/ACMD41, sonra CMD17), `disk_denetleyici.v` bir CekyFS sektörünü SD
+bloğuna çevirir (`SD_blok = LBA >> 1`, çünkü 512 baytlık blok tam iki 256
+baytlık sektör taşır) ve gelen baytları sözcüğe çözüp DMA ile RAM'e döker. DMA
+çekirdekle aynı bellek portunu paylaşır ve önceliklidir; geri baskı iki
+yönlüdür — DMA beklerken SPI hattı bayt sınırında dondurulur, DMA belleği
+kullandığı çevrimde de çekirdek duraklar.
+
+Bunun bir bedeli var: öykünücüde disk okuması `DISK_KOMUT` yazmasının içinde
+biter, silikonda bir sektör ~8500 çevrim sürer. Maske ROM ile
+`kutuphane/cekyfs.flow` bu farkı `DISK_DURUM`'un meşgul bitini yoklayarak
+kapatıyor — öykünücüde döngü ilk turda çıktığı için davranış değişmedi.
+
+Sonuç, makinenin **gerçek SPI çevrimleriyle SD karttan açılması**:
+`donanim/tb/onyukleme_tb.v` içinde `kod_ram` ve `veri_ram` sıfırla başlar,
+yalnızca maske ROM doludur, ve diskten gelen 458 kod + 253 veri sözcüğüyle
+program öykünücüyle **aynı metni** basar.
 
 Ayrıntı ve bilinen sınırlar: [donanim/OKUBENI.md](donanim/OKUBENI.md).
 
@@ -3872,6 +3913,92 @@ dökülme sayacı koşu sonunda **0**'dır.
      sokulmuyor, testbench bunun yerine `dongu < 100000` denetliyor. 475
      katlık farkı zaman aşımı yolu üretemez, dolayısıyla geçen test
      "uyanma olaydan geldi" demektir.
+
+227. **Bayt motoru durum geçişinde fazladan bir bayt daha başlatıyordu.**
+     "Meşgul değilsen yeni bayt başlat" koşulu, bir baytın bittiği çevrimde de
+     doğruydu; o çevrimde durum makinesi sayaçlarını henüz güncellememişti.
+     Çoğu durumda zararsızdı (fazladan gönderilen bayt da 0xFF oluyordu),
+     ama işlem sonunda felaketti: CS yükseldikten sonra başlayan bayt, CS bir
+     sonraki komut için düştüğünde hâlâ hatta oluyor ve kartın bit hizasını
+     kaydırıyordu. Kart o noktadan sonra hiçbir komutu tanımıyor. Koşullara
+     `!bayt_bitti` eklendi — bayt sınırında bir çevrimlik boşluk, bu sınıfın
+     tamamını kapatıyor. Hata yalnızca 3 çevrimlik bellek gecikmesinde ortaya
+     çıkmıştı: 0 çevrimde komut, hizayı bozacak pencere kapanmadan geliyordu.
+
+228. **Atomik disk okuması bir öykünücü özelliğiydi, mimari özellik değil.**
+     `DISK_KOMUT` yazması öykünücüde aktarımı bitirir; SD kartta bir sektör
+     ~8500 çevrim sürer. Maske ROM ile `fs_sektor_oku` bu varsayıma
+     yaslanıyordu ve ikisi de artık `DISK_DURUM`'un meşgul bitini yokluyor.
+     Öykünücüde bedeli üç komuttur (döngü ilk turda çıkar), silikonda ise
+     doğruluğun kendisi. Çizelgeleyicinin `GOREV_BLOKLU_DISK` durumu ve
+     `masa.flow`'un disk denetimi zaten bu dünyaya göre yazılmıştı — eksik
+     olan tek katman sürücüydü.
+
+229. **İlklendirme süren aygıt meşguldür; kapasitesi 0 değildir.** Kart el
+     sıkışması ~44 000 çevrim sürüyor ve işlemci o sırada çoktan koşuyor;
+     `DISK_KAPASITE`'yi o pencerede okuyan ROM "disk yok" deyip duruyordu.
+     Kapasiteyi erkenden uydurmak yalan olurdu. Bunun yerine `DISK_DURUM` o
+     pencerede `MESGUL` döner: ROM'un zaten eklenen yoklama kalıbı kartın
+     hazır olmasını da bekler, kart gerçekten yoksa SPI zaman aşımına girer ve
+     eski `DISK_YOK` yoluna dönülür. Tek mekanizma iki sorunu çözüyor.
+
+230. **İptal olan aktarımın baytları bir sonrakine akıyordu.** DMA koruma
+     ihlaliyle durduğunda SD kart bunu bilmez; bloğun kalan baytlarını
+     göndermeye devam eder. Sayaçlar sıfırlanıp yeni komut kabul edilince o
+     baytlar yeni aktarımın sözcüklerine giriyor ve sektörü bir sözcük
+     kaydırıyordu. `aktif` bayrağı eklendi: bayt yalnızca isteği verilmiş ve
+     hâlâ süren bir aktarıma aitse toplanır. Testte bu, "hatadan sonra
+     kurtarılmalı" adımının ilk sözcüğünün yanlış çıkmasıyla yakalandı.
+
+231. **DMA ihlali RTL'de tuzak değil `DISK_HATA`.** Öykünücü aktarımı komutun
+     içinde yaptığı için suçlu komut bellidir ve CPU'yu tuzağa düşürebilir;
+     DMA motorunun çekirdeğe hata hattı yok. Bunun bir bedeli var ve saklamak
+     yerine yazıyoruz: öykünücü aralığın tamamını önce doğrular ve kısmi
+     aktarım yapmaz, RTL ise ihlale kadar yazdıklarını yazmış olur. İkisi de
+     `DISK_HATA` bildirir, ama RAM'in durumu aynı değildir.
+
+232. **Arıza vektörleri zaten vardı; eksik olan öldürecek çekirdekti.**
+     `istisna_vektoru` beş tuzak sınıfını vektöre yönlendireli çok oldu, ama
+     hiçbir program vektör 1..4'ü kurmuyordu, dolayısıyla her arıza `DUR`'la
+     bitiyordu. İş bu yüzden "donanıma tuzak gönderimi eklemek" değil, üç
+     ayrı boşluğu kapatmak oldu: RTL'de gönderim (orada gerçekten `DUR`
+     vardı), arızada tam tahliye, ve `kutuphane/tuzak.flow`. Şartnamenin
+     istediği vektör numaraları (1 bölme, 3 bellek) var olanların bir
+     permütasyonuydu; aynı dört sınıf olduğu için numaralar korundu —
+     değiştirmek gözlenebilir hiçbir şey kazandırmadan iki gerçeklemi birden
+     kırardı.
+
+233. **Patlama adresi `KESME_SK`'ye yazılamaz.** Şartname adresi 0xFE0E'ye
+     koyduruyordu. Orası `KDON`'un döneceği adrestir: test bunu hemen gösterdi
+     — arızalı komutun adresi oraya konunca `KDON` o komuta geri döndü ve
+     yordam hatayı düzeltemediği için makine sonsuz tuzak döngüsüne girdi.
+     Çekirdek yordamı görevi öldürdüğü için oraya hiç dönmez, ama vektör 1..4
+     çekirdeğe ait değil: kullanıcı yordamı da kurabilir. Donanım bu yüzden
+     ikinci bir yazmaç yayımlıyor (`TUZAK_SK`, 0xFE0D) ve iki alanın her biri
+     tek bir anlam taşıyor.
+
+234. **Tuzak yordamı da tam tahliye ister.** Ön alımda tahliyenin gerekçesi
+     "çizelgeleyici boş pencerede uyansın"dı ve IRQ0'a bağlanmıştı. Arıza için
+     gerekçe daha güçlü: IRQ0 komut sınırında gelir, arıza ise **herhangi** bir
+     derinlikte patlar. `tuzak_gorev.flow` konuğu dört yuva doluyken bilerek
+     patlatıyor ve `tuzak_tb.v` yordamın derinlik 0'da uyandığını pin
+     seviyesinde ölçüyor.
+
+235. **Ölüm ilmuhaberi metin değil, yapılandırılmış zarf.** Şartname
+     "PID 2: SIFIRA BOLME @ 0x40001234" gibi bir `IPC_METIN` istiyordu. Zarfın
+     yükü dört sözcük = 16 gliftir; o metin 32 karakter. Zarf bu yüzden
+     `IPC_VERI` (tip 3) olarak gidiyor ve iki sözcük taşıyor: hata kodu ve
+     patlama adresi. Metni PID 0 üretiyor — masaüstünün özet satırı artık
+     "OLDU H:257" yazıyor. Sayı taşımak zarfın zaten en iyi yaptığı iş.
+
+236. **Ölçüm yanlış ikiliyle yapılınca 149 sözcük hayalet dökülme gösterdi.**
+     Tuzak yordamının bütçesini ölçerken `target/release/ceky` güncel değildi:
+     tahliye ve `TUZAK_SK` o ikilide yoktu, dolayısıyla yordam dolu pencerede
+     uyanıyor ve dökülüyordu. Yapıyı üç kez yeniden düzenledikten sonra
+     yeniden derleyince gerçek sayı çıktı: arızasız yola göre **1 sözcük**.
+     Ders ölçüm hijyeni: bir sayı beklenmedik çıktığında önce ölçüm aletini
+     doğrula. Düzleştirilmiş yapı yine de korundu — daha okunur, ve dört
+     `kesme` gövdesi artık aynı dört çağrıyı sıralıyor.
 
 ## Yığın penceresi
 

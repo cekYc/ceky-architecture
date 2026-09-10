@@ -19,6 +19,7 @@
 //! | `0xFE09` | `SAYAC_KOMUT` | son sıfırlamadan beri yürütülen komut sayısı | sayacı sıfırlar |
 //! | `0xFE0A` | `SAYAC_DOKULME` | pencereden RAM'e dökülen sözcük sayısı | sayacı sıfırlar |
 //! | `0xFE0B` | `SAYAC_DOLMA` | RAM'den pencereye çekilen sözcük sayısı | sayacı sıfırlar |
+//! | `0xFE0D` | `TUZAK_SK` | son arızayı üreten komutun adresi | etkisiz |
 //! | `0xFE0E` | `KESME_SK` | kesilen görevin `SK`'si (çerçeve yoksa 0) | etkisiz |
 //! | `0xFE0F` | `KESME_BAYRAK` | bit 0 önceki IE, bit 1 tahliye edildi, bit 8+ kesilen derinlik | etkisiz |
 //! | `0xFE10` | `DISK_SEKTOR` | hedef sektör (LBA) | hedef sektörü seçer |
@@ -102,6 +103,13 @@ pub const MMIO_BAGLAM_YUKLE: u32 = 0x0000_FE08;
 // olmadan da çalışır; kesilen görevin nerede olduğunu TCB'yi okumadan
 // öğrenmek (izleme, çekirdek-içi kesildi mi denetimi) için vardır.
 
+/// Son arızanın (vektör 1..4) kaynağı olan komutun adresi.
+///
+/// `KESME_SK` ile karıştırılmamalı: orası `KDON`'un **döneceği** adrestir ve
+/// arıza yordamı için bir komut ileridedir. Teşhis mesajının göstermesi
+/// gereken adres burasıdır. Değer bir sonraki arızaya kadar durur; hiç arıza
+/// olmadıysa 0'dır.
+pub const MMIO_TUZAK_SK: u32 = 0x0000_FE0D;
 /// Kesilen görevin `SK`'si; kesme çerçevesi yoksa 0.
 pub const MMIO_KESME_SK: u32 = 0x0000_FE0E;
 /// Kesme çerçevesinin bayrakları.

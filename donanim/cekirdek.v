@@ -76,6 +76,7 @@ module cekirdek #(
     output reg  [30:0] kesme_sayaci,        // gonderilen IRQ sayisi
     output wire [30:0] kesme_sk_disari,     // 0xFE0E
     output wire [30:0] kesme_bayrak_disari, // 0xFE0F
+    output reg  [30:0] tuzak_sk,            // 0xFE0D: son arizanin komut adresi
 
     // --- Durum -------------------------------------------------------------
     output reg         calisiyor,
@@ -111,6 +112,11 @@ module cekirdek #(
     localparam [30:0] DOKULME_TABANI = 31'h0000_F000;
 
     // Vektor numaralari (veri belleginin ilk 256 sozcugu).
+    // Ariza vektorleri: numaralar oykunucudeki `VEKTOR_*` sabitleriyle ayni.
+    localparam [7:0] VEK_GECERSIZ_KOMUT = 8'd1;
+    localparam [7:0] VEK_BELLEK_IHLAL   = 8'd2;
+    localparam [7:0] VEK_SIFIR_BOLME    = 8'd3;
+    localparam [7:0] VEK_YIGIN_TASMA    = 8'd4;
     localparam [7:0] VEK_DONUS_BOSALMA = 8'd5;
     localparam [7:0] VEK_IRQ0          = 8'd16;
     localparam [7:0] VEK_SISTEM        = 8'd32;
@@ -245,8 +251,13 @@ module cekirdek #(
     reg [7:0]  vek_no;
     reg        vek_irq;         // 1 = IRQ (kurulu degilse dusurulur)
     reg [3:0]  vek_tuzak;       // vektor kurulu degilse uretilecek tuzak
+    reg        vek_ariza;       // 1 = donanimsal ariza (vektor 1..4)
 
-    wire tahliye_yapilacak = vek_irq && tam_tahliye_izni;
+    // Ariza da tahliye ister: IRQ0 komut sinirinda gelir ve derinligi
+    // ongorulebilir, ariza ise **herhangi** bir derinlikte patlayabilir.
+    // Sekiz yuvasi da dolu bir gorev sifira bolerse, tahliye olmadan yordam
+    // daha ilk yerel degiskeninde dokulmeye baslardi.
+    wire tahliye_yapilacak = (vek_irq || vek_ariza) && tam_tahliye_izni;
 
     // TCB basligindaki i. sozcugun degeri (BAGLAM_KAYDET).
     reg [30:0] ser_baslik;
@@ -285,6 +296,22 @@ module cekirdek #(
     reg        deg_ikinci;
 
     integer i;
+
+    // Arizayi vektore gonderir. Vektor kurulu degilse `S_KESME_VEK_BEK`
+    // `vek_tuzak` ile eski davranisi surdurur: makine durur. Boylece tuzak
+    // yordami olmayan programlar icin hicbir sey degismez.
+    task ariza_gonder(input [7:0] no, input [3:0] kod, input [30:0] adres);
+        begin
+            vek_no    <= no;
+            vek_irq   <= 1'b0;
+            vek_ariza <= 1'b1;
+            vek_tuzak <= kod;
+            tuzak_sk  <= adres;
+            durum     <= S_KESME_VEK;
+            b_istek   <= 1'b0;
+            p_istek   <= 1'b0;
+        end
+    endtask
 
     task tuzak_kur(input [3:0] kod);
         begin
@@ -379,6 +406,8 @@ module cekirdek #(
             vek_no       <= 8'd0;
             vek_irq      <= 1'b0;
             vek_tuzak    <= TUZAK_YOK;
+            vek_ariza    <= 1'b0;
+            tuzak_sk     <= 31'd0;
             irq0_onay    <= 1'b0;
             komut_bitti  <= 1'b0;
             kesme_sayaci <= 31'd0;
@@ -412,10 +441,11 @@ module cekirdek #(
                     irq0_onay <= 1'b1;
                     vek_no    <= VEK_IRQ0;
                     vek_irq   <= 1'b1;
+                    vek_ariza <= 1'b0;
                     vek_tuzak <= TUZAK_YOK;
                     durum     <= S_KESME_VEK;
                 end else if (sk[30] == 1'b0) begin
-                    tuzak_kur(TUZAK_SK_VERIDE);
+                    ariza_gonder(VEK_BELLEK_IHLAL, TUZAK_SK_VERIDE, sk);
                 end else begin
                     cek_istek <= 1'b1;
                     cek_yaz   <= 1'b0;
@@ -429,7 +459,7 @@ module cekirdek #(
                 cek_istek <= 1'b0;
                 cek_getir <= 1'b0;
                 if (b_hata != 3'd0) begin
-                    tuzak_kur(TUZAK_BELLEK);
+                    ariza_gonder(VEK_BELLEK_IHLAL, TUZAK_BELLEK, sk);
                 end else begin
                     komut       <= b_oku_veri;
                     komut_sk    <= sk;
@@ -458,7 +488,7 @@ module cekirdek #(
                 OP_SISKON: begin
                     if (alan_a == 3'd1)      begin ie <= 1'b1; durum <= S_GETIR; end
                     else if (alan_a == 3'd2) begin ie <= 1'b0; durum <= S_GETIR; end
-                    else                     tuzak_kur(TUZAK_OPKOD);
+                    else                     ariza_gonder(VEK_GECERSIZ_KOMUT, TUZAK_OPKOD, komut_sk);
                 end
 
                 OP_AT: begin
@@ -542,7 +572,8 @@ module cekirdek #(
                 end
 
                 OP_CAGIR: begin
-                    if (donus_tepe == 9'd256) tuzak_kur(TUZAK_DONUS_TASMA);
+                    if (donus_tepe == 9'd256)
+                        ariza_gonder(VEK_YIGIN_TASMA, TUZAK_DONUS_TASMA, komut_sk);
                     else begin
                         donus[donus_tepe[7:0]] <= sk;
                         donus_sp <= donus_sp + 9'd1;
@@ -558,6 +589,7 @@ module cekirdek #(
                     if (donus_sp == 9'd0) begin
                         vek_no    <= VEK_DONUS_BOSALMA;
                         vek_irq   <= 1'b0;
+                        vek_ariza <= 1'b0;
                         vek_tuzak <= TUZAK_DONUS_BOSALMA;
                         durum     <= S_KESME_VEK;
                     end else begin
@@ -578,6 +610,7 @@ module cekirdek #(
                 OP_SISTEM: begin
                     vek_no    <= VEK_SISTEM;
                     vek_irq   <= 1'b0;
+                    vek_ariza <= 1'b0;
                     vek_tuzak <= TUZAK_VEKTOR_YOK;
                     durum     <= S_KESME_VEK;
                 end
@@ -612,7 +645,7 @@ module cekirdek #(
                             durum        <= S_YAZGERI;
                         end
                     end else begin
-                        tuzak_kur(TUZAK_OPKOD);
+                        ariza_gonder(VEK_GECERSIZ_KOMUT, TUZAK_OPKOD, komut_sk);
                     end
                 end
                 endcase
@@ -620,7 +653,7 @@ module cekirdek #(
 
             // ================= BEKLEMELER ==========================
             S_BOL_BEK: if (bol_bitti) begin
-                if (bol_tuzak) tuzak_kur(TUZAK_SIFIR_BOLME);
+                if (bol_tuzak) ariza_gonder(VEK_SIFIR_BOLME, TUZAK_SIFIR_BOLME, komut_sk);
                 else begin
                     yazgeri_veri <= bol_sonuc;
                     yazgeri_push <= p_biti;
@@ -633,7 +666,7 @@ module cekirdek #(
                 cek_istek <= 1'b0;
                 cek_yaz   <= 1'b0;
                 if (b_hata != 3'd0) begin
-                    tuzak_kur(TUZAK_BELLEK);
+                    ariza_gonder(VEK_BELLEK_IHLAL, TUZAK_BELLEK, komut_sk);
                 end else if (baglam_kaydet_istek) begin
                     // 0xFE07: kesme cercevesini TCB'ye dok.
                     if (!cerceve_var)                    tuzak_kur(TUZAK_KESME_BOSALMA);
@@ -683,7 +716,8 @@ module cekirdek #(
 
             S_PEN_BEK: if (p_bitti) begin
                 if (p_tuzak_bosalma)   tuzak_kur(TUZAK_YIGIN_BOSALMA);
-                else if (p_tuzak_tasma) tuzak_kur(TUZAK_YIGIN_TASMA);
+                else if (p_tuzak_tasma)
+                    ariza_gonder(VEK_YIGIN_TASMA, TUZAK_YIGIN_TASMA, komut_sk);
                 else if (deg_ikinci) begin
                     deg_ikinci   <= 1'b0;
                     p_istek      <= 1'b1;
@@ -698,7 +732,8 @@ module cekirdek #(
 
             S_PEN_BEK2: if (p_bitti) begin
                 if (p_tuzak_bosalma)    tuzak_kur(TUZAK_YIGIN_BOSALMA);
-                else if (p_tuzak_tasma) tuzak_kur(TUZAK_YIGIN_TASMA);
+                else if (p_tuzak_tasma)
+                    ariza_gonder(VEK_YIGIN_TASMA, TUZAK_YIGIN_TASMA, komut_sk);
                 else                    durum <= S_GETIR;
             end
 

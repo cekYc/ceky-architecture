@@ -340,6 +340,16 @@ disk sürücüsüne yoklama döngüleri eklemek gerekecek — ve `yield ()`'in
 `.flow`'da **döndüğü**, beklemediği unutulmamalı (karar 127); döngü gövdesi
 boş bir ifade olmalı.
 
+**Disk için bu gerçekleşti.** SD kart denetleyicisi taşınırken iki yer bu
+tahmini doğruladı: maske ROM (`onyukleyici.rs`) ve `fs_sektor_oku`
+(`kutuphane/cekyfs.flow`). İkisi de `DISK_DURUM`'un meşgul bitini yokluyor
+artık; öykünücüde döngü ilk turda çıktığı için davranış değişmedi. Bir tahmin
+daha tuttu ve bir tanesi tutmadı: sürücüde yeni bir hücre gerekmedi (yoklama
+sayacı ölü bir parametrenin üstüne yazılıyor), ama **açılışta kartın hazır
+olmaması** planda hiç anılmıyordu — ilklendirme ~44 000 çevrim sürüyor ve o
+pencerede `DISK_KAPASITE` 0 okunuyor. Çözüm aynı yoklama kalıbının kartı da
+beklemesi oldu (bkz. karar 229).
+
 ---
 
 ## 7. Doğrulama planı
@@ -374,7 +384,8 @@ Sözleşme uygulandı; modüller ve doğrulama sonuçları
 | `uart_tx.v`, `ceky31.v` | ✅ pinden çıkan bayt dizisi doğrulandı |
 | Kesme birimi | ✅ IRQ0/`KDON`/`SISTEM`, bağlam serileştirme, tam tahliye |
 | Boru hattı | ⛔ çok çevrimli FSM ile bring-up yapıldı |
-| Disk / VPU / ağ | ⛔ RTL'e taşınmadı |
+| Disk okuma (SD + DMA) | ✅ maske ROM makineyi karttan açıyor |
+| Disk yazma / VPU / ağ | ⛔ RTL'e taşınmadı |
 
 ### Kesme birimi (sonradan eklendi)
 

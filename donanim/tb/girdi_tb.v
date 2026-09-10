@@ -57,9 +57,17 @@ module girdi_tb;
         .irq0_istek(irq0_istek), .tam_tahliye_izni(tam_tahliye_izni),
         .baglam_kaydet(baglam_kaydet), .baglam_yukle(baglam_yukle),
         .baglam_tcb(baglam_tcb),
-        .kesme_sk(31'd0), .kesme_bayrak(31'd0),
+        .kesme_sk(31'd0), .kesme_bayrak(31'd0), .tuzak_sk(31'd0),
         .klavye_bas(klavye_bas), .klavye_glif(klavye_glif),
-        .fare_x_i(fare_x_i), .fare_y_i(fare_y_i), .fare_dugme_i(fare_dugme_i)
+        .fare_x_i(fare_x_i), .fare_y_i(fare_y_i), .fare_dugme_i(fare_dugme_i),
+        // Disk denetleyicisi bu testte yok: yazmaclar 0 okunur, DMA hic istek
+        // vermez. Oykunucuda disk takili degilken gorulen durum budur.
+        .disk_yaz(), .disk_adres(), .disk_veri(),
+        .disk_sektor(31'd0), .disk_hedef(31'd0),
+        .disk_durum(31'd0), .disk_kapasite(31'd0),
+        .dma_istek(1'b0), .dma_yaz_mi(1'b0),
+        .dma_adres(31'd0), .dma_veri(31'd0),
+        .dma_hazir(), .dma_hata()
     );
 
     always #5 clk = ~clk;

@@ -1,0 +1,173 @@
+-- tuzak.flow -- cekirdek hata yaliticisi: arizali gorevi budar, sistem yasar.
+--
+-- Bu dosya dahil edilmezse hicbir sey degismez: vektor 1..4 kurulmaz, donanim
+-- eski davranisi surdurur ve ariza makineyi durdurur. Tek basina kosan bir
+-- program icin dogru olan da budur -- olen tek sey zaten kendisidir.
+--
+-- ARIZA VEKTORLERI
+--
+--   vektor 1  gecersiz komut     kod 0x104
+--   vektor 2  bellek ihlali      kod 0x103   (kod alanina yazma, SK veride,
+--                                             aralik disi, MMIO penceresi)
+--   vektor 3  sifira bolme       kod 0x101   (ve -2^30 / -1 tasmasi)
+--   vektor 4  yigin tasmasi      kod 0x102   (dokulme alani ya da donus yigini)
+--
+-- SARTNAMEDEN SAPMA -- vektor numaralari. Sartname 1'i bolmeye, 3'u bellege
+-- veriyordu; oykunucudeki `VEKTOR_*` sabitleri ve RTL bunlari baska turlu
+-- numaraliyor (`src/cpu.rs`). Ayni dort ariza sinifi, farkli permutasyon.
+-- Numaralari degistirmek gozlenebilir hicbir sey kazandirmadan calisan iki
+-- gerceklemi birden kirardi; var olan atama korundu.
+--
+-- PATLAMA ADRESI 0xFE0E'DE DEGIL, 0xFE0D'DE
+--
+-- Sartname adresi `KESME_SK`'ye (0xFE0E) yazdiriyordu. Orasi `KDON`'un
+-- **donecegi** adrestir: patlama adresini oraya yazmak, yordam hatayi
+-- duzeltemiyorsa arizali komutu sonsuza kadar tekrar ettirir. Donanim bu
+-- yuzden ayri bir yazmac yayimliyor: `TUZAK_SK` (0xFE0D) son arizayi ureten
+-- komutun adresidir ve bir sonraki arizaya kadar durur.
+--
+-- OLUM BILDIRIMI YAPILANDIRILMIS, METIN DEGIL
+--
+-- Sartname PID 0'a "PID 2: SIFIRA BOLME @ 0x40001234" gibi bir IPC_METIN
+-- zarfi istiyordu. Zarfin yuku dort sozcuk = 16 gliftir; o metin 32 karakter.
+-- Zarf bu yuzden IPC_VERI (tip 3) olarak gider ve metni PID 0 uretir:
+--
+--   +0 KAYNAK_PID  olen gorev      +3 YUK_BOYU  2
+--   +1 HEDEF_PID   0               +4 hata kodu (0x101..0x104)
+--   +2 MESAJ_TIPI  3               +5 patlama adresi
+--
+-- PENCERE BUTCESI -- NEDEN `ipc_gonder` CAGRILMIYOR
+--
+-- Tuzak yordami dokulmemeli: ariza herhangi bir derinlikte patlar ve yordamin
+-- kendi dokulmesi sistemi daha da bozar. Ilk kurgu ic ice sarilmisti ve tek
+-- bir tuzakta 214 sozcuk dokuluyordu; olcum sucluyu parca parca gosterdi:
+-- `ipc_gonder` zinciri 92, `ipc_gondericiyi_uyandir` 36,
+-- `gorev_sayacini_isle` 27, sarmalamanin kendisi 59 sozcuk. Bu dosya bu
+-- yuzden duz: her `kesme` govdesi derinlik 0'da dort ayri akisi sirayla
+-- cagirir ve zarf `ipc_gonder` yerine posta kutusuna dogrudan yazilir. Hedef
+-- daima PID 0 oldugu icin kuyruk adresi carpma bile istemiyor.
+--
+-- CERCEVE ISARETCISI
+--
+-- Sartname olen gorevin `CERCEVE_PTR`'ini tabana cekmeyi istiyor. TCB'nin 128
+-- sozcugunun tamami dolu -- cerceve tabani hicbir yerde saklanmiyor, yalnizca
+-- anlik deger (+113) var. Gerek de yok: blok yeniden dogurulunca `gorev_kur`
+-- +113'u `arena_konuk_cerceve(pid)` ile yeniden kuruyor. Sartnamenin kendi
+-- gerekcesi de bunu soyluyor ("bir sonraki `gorev_dogur` cagrisinda temiz bir
+-- sekilde uzerine yazilmak uzere terk edilir"); test bunu dogruluyor.
+
+include "kutuphane/stdlib.flow"
+include "kutuphane/ipc.flow"
+
+-- Arizali gorevi zombi isaretler ve kaynaklarini birakir.
+--
+-- PID 0 cekirdegin kendisidir; onun arizasi kurtarilabilir degil. Cizelgeleyici
+-- hic kurulmamissa da aktif PID 0 okunur ve ayni dala girilir -- vektor
+-- kurulmadan onceki davranis neyse o: makine durur.
+flow tuzak_isaretle(cell kod) =>
+    0x200 ~> cell cek
+    guard cek[2] != 0 else =>
+        print_pack("PNC:" as pack)
+        print_int(kod)
+        print_nl()
+        @io[0xFE04] <~ kod
+    [: end :]
+    (cek[0] + (cek[2] << 7)) ~> cell b
+    6 ~> b[112]
+    kod ~> b[119]
+    gorev_sayacini_isle(b)
+    -- Arena tabana cekilir: bump-pointer modelinde temizlik O(1).
+    guard b[126] == 0 else =>
+        b[126] ~> b[114]
+    [: end :]
+    -- Gelen kutusu bosaltilir: okuyacak kimse kalmadi.
+    0 ~> b[123]
+    0 ~> b[124]
+    0 ~> b[125]
+[: end :]
+
+-- Olum ilmuhaberini PID 0'in posta kutusuna birakir.
+--
+-- `ipc_gonder` cagrilmaz (bkz. baslik): kuyruk defteri burada elle tutulur.
+-- PID 0'in blogu tablonun basidir ve hedef PID 0 oldugu icin zarf adresi
+-- `taban + (indeks << 3)`.
+--
+-- Posta kutusu hic kurulmadiysa ya da doluysa bildirim sessizce dusurulur:
+-- olum haberi ugruna ikinci bir ariza uretmenin anlami yok.
+flow tuzak_bildir(cell kod) =>
+    0x200 ~> cell cek
+    guard cek[15] != 0 else =>
+        yield ()
+    [: end :]
+    cek[0] ~> cell b
+    guard b[125] < 8 else =>
+        yield ()
+    [: end :]
+    (cek[15] + (b[124] << 3)) ~> cell z
+    cek[2] ~> z[0]
+    0 ~> z[1]
+    3 ~> z[2]
+    2 ~> z[3]
+    kod ~> z[4]
+    @io[0xFE0D] ~> z[5]
+    0 ~> z[6]
+    0 ~> z[7]
+    ((b[124] + 1) & 7) ~> b[124]
+    (b[125] + 1) ~> b[125]
+    -- PID 0 mesaj bekliyorsa cizelgeleyiciyi beklemeden uyandir.
+    guard b[112] != 8 else =>
+        gorev_uyandir(b)
+    [: end :]
+[: end :]
+
+-- Olen gorevin kutusuna yazmak icin askida kalanlari (durum 9) kurtarir.
+--
+-- Bir sonraki denemede kuyrugu bos bulacaklar; onemli olan bloktan cikmalari.
+flow tuzak_kurtar() =>
+    0x200 ~> cell cek
+    ipc_gondericiyi_uyandir(cek[2])
+[: end :]
+
+-- Olen gorevin kalan zaman dilimini iptal eder ve sirada bekleyene gecer.
+--
+-- `kesme 16` ile ayni kuyruk: uyandirma taramasi, secim, baglam yukleme.
+-- Baglam **kaydedilmez** -- geri donulecek bir gorev kalmadi.
+flow tuzak_devret() =>
+    0x200 ~> cell cek
+    guard cek[12] == 0 else =>
+        cizelge_uyandir()
+    [: end :]
+    cizelge_sec()
+    (cek[0] + (cek[2] << 7)) ~> cell b
+    b[113] ~> cek[4]
+    b[114] ~> cek[256]
+    @io[0xFE08] <~ b
+[: end :]
+
+kesme 1 =>
+    tuzak_isaretle(0x104)
+    tuzak_bildir(0x104)
+    tuzak_kurtar()
+    tuzak_devret()
+[: end :]
+
+kesme 2 =>
+    tuzak_isaretle(0x103)
+    tuzak_bildir(0x103)
+    tuzak_kurtar()
+    tuzak_devret()
+[: end :]
+
+kesme 3 =>
+    tuzak_isaretle(0x101)
+    tuzak_bildir(0x101)
+    tuzak_kurtar()
+    tuzak_devret()
+[: end :]
+
+kesme 4 =>
+    tuzak_isaretle(0x102)
+    tuzak_bildir(0x102)
+    tuzak_kurtar()
+    tuzak_devret()
+[: end :]

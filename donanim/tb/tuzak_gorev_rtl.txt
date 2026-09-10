@@ -1,0 +1,13 @@
+durum   : Durdu(119814)
+komut   : 119806
+dokulme : 31386
+dolma   : 31386
+uart    : 47 bayt
+---
+dur:6
+kod:257
+zrf:1
+kyn:1
+hta:257
+bit:1
+son:50

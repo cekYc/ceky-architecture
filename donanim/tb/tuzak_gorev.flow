@@ -1,0 +1,86 @@
+-- tuzak_gorev.flow -- arizali konuk budanir, cekirdek kosmaya devam eder.
+--
+-- RTL'in tuzak vektorlerini oykunucuyle ayni komut sinirinda gonderdigini
+-- sinar. Uc olay ust uste gelir ve hepsi ciktiya yansir:
+--
+--   1. Konuk sifira boler  -> vektor 3 -> kod 0x101, gorev ZOMBI
+--   2. Olum ilmuhaberi PID 0'in posta kutusuna duser
+--   3. PID 0 hicbir sey kaybetmeden dongusune devam eder
+--
+-- Cikti tek bir sayi degil: durum, hata kodu, zarf sayisi ve PID 0'in
+-- olumden **sonra** attigi tur sayisi birlikte basiliyor. Bunlardan biri bile
+-- kaysa RTL ile altin model ayrisir.
+--
+-- Konuk kasitli olarak dort yuva doluyken patlar: donanimin arizada pencereyi
+-- tahliye etmesi boylece gercekten sinaniyor. Tahliye olmasaydi tuzak yordami
+-- dolu bir pencerede uyanir ve dokulurdu.
+
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+include "kutuphane/tuzak.flow"
+
+flow derin(cell a, cell b, cell c) -> (cell n) =>
+    0 ~> cell s
+    -- Dort yuva dolu: a, b, c, s. Ariza tam burada patlar.
+    (a / s) ~> s
+    yield (a + b + c + s)
+[: end :]
+
+flow konuk() =>
+    derin(7, 8, 9) ~> (cell r)
+    -- Buraya varilirsa ariza olmamis demektir; altin model bunu gormemeli.
+    print_pack("HYR:" as pack)
+    print_int(r)
+    print_nl()
+[: end :]
+
+entry main =>
+    alloc t[256] in @data
+    alloc kutu[128] in @data
+    alloc zarf[8] in @data
+    gorev_baslat(t, 2)
+    ipc_kur(kutu)
+    gorev_dogur(1, 0x40000000 | akis_adresi(konuk))
+    gorev_on_alim_ac(2000)
+
+    0 ~> cell tur
+    loop gorev_durumu(1) != 6 =>
+        tur + 1 ~> tur
+        guard tur < 20000 else =>
+            6 ~> tur
+        [: end :]
+    [: end :]
+    gorev_on_alim_kapat()
+
+    print_pack("dur:" as pack)
+    print_int(gorev_durumu(1))
+    print_nl()
+    print_pack("kod:" as pack)
+    print_int(gorev_bekleme_kodu(1))
+    print_nl()
+
+    ipc_al(zarf) ~> (cell v)
+    print_pack("zrf:" as pack)
+    print_int(v)
+    print_nl()
+    print_pack("kyn:" as pack)
+    print_int(zarf[0])
+    print_nl()
+    print_pack("hta:" as pack)
+    print_int(zarf[4])
+    print_nl()
+    -- Patlama adresinin kod bolgesinde oldugunu gosterir (bit 30).
+    print_pack("bit:" as pack)
+    print_int((zarf[5] >> 30) & 1)
+    print_nl()
+
+    -- Cekirdek yasiyor: olumden sonra da sayabiliyoruz.
+    0 ~> cell son
+    loop son < 50 =>
+        son + 1 ~> son
+    [: end :]
+    print_pack("son:" as pack)
+    print_int(son)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]

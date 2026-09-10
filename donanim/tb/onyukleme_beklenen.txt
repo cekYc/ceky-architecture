@@ -1,0 +1,8 @@
+durum   : Durdu(2912)
+komut   : 2912
+imaj    : 16384 bayt (64 sektor)
+kod     : 458 sozcuk
+veri    : 253 sozcuk
+---
+SD:4950
+x:42

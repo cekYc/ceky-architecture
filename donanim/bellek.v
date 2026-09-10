@@ -46,6 +46,25 @@
 // Ayni cevrimde hem okuma temizligi hem yeni bir fare olayi olursa olay
 // kazanir: kenar algilama temizligin ardina yazildi. Bir olayi iki kez
 // bildirmek, hic bildirmemekten iyidir.
+//
+// DISK VE DMA (0xFE10..0xFE14)
+//
+// Disk yazmaclari burada tutulmaz; `disk_denetleyici.v`'ye yonlendirilir.
+// Yazma bir cevrimlik `disk_yaz` darbesi olur, okuma dogrudan denetleyicinin
+// yazmaclarindan gelir.
+//
+// DMA cekirdekle **ayni** bellek portunu kullanir ve onceliklidir: `dma_istek`
+// yuksekken cekirdegin istegi o cevrim islenmez ve `hazir` verilmez. Cekirdek
+// bunu bir bekleme cevrimi gibi gorur -- `BEKLEME` parametresinin sinadigi
+// duraklatma agi zaten bu durumu tasiyor. Sektor basina 64 yazma dustugu ve
+// SPI'da iki yazma arasinda ~64 cevrim gectigi icin cekirdegin kaybi kucuktur.
+//
+// DMA yazmasi cekirdekle ayni korumalara tabidir; farki, ihlalin tuzak degil
+// `dma_hata` olmasidir. Maske ROM'a, MMIO penceresine ve aralik disina yazma
+// reddedilir; kod bolgesine yazma `KOD_YAZMA_IZNI` ister -- IPL kapiyi zaten
+// aciyor. Oykunucu ayni ihlalde CPU'yu tuzaga dusurur, cunku orada aktarim
+// komutun icinde biter ve suclu komut bellidir; DMA motorunun cekirdege hata
+// hatti yoktur, bu yuzden ihlal `DISK_HATA` olarak bildirilir.
 
 `default_nettype none
 
@@ -86,13 +105,31 @@ module bellek #(
     output reg  [30:0] baglam_tcb,
     input  wire [30:0] kesme_sk,           // cekirdegin cerceve penceresi
     input  wire [30:0] kesme_bayrak,
+    input  wire [30:0] tuzak_sk,           // son arizanin komut adresi (0xFE0D)
 
     // --- Girdi aygitlari -----------------------------------------------------
     input  wire        klavye_bas,         // bir cevrim: glifi kuyruga it
     input  wire [6:0]  klavye_glif,
     input  wire [15:0] fare_x_i,
     input  wire [15:0] fare_y_i,
-    input  wire [1:0]  fare_dugme_i
+    input  wire [1:0]  fare_dugme_i,
+
+    // --- Disk denetleyicisi --------------------------------------------------
+    output reg         disk_yaz,           // 0xFE10..0xFE12 yazildi (bir cevrim)
+    output reg  [30:0] disk_adres,
+    output reg  [30:0] disk_veri,
+    input  wire [30:0] disk_sektor,
+    input  wire [30:0] disk_hedef,
+    input  wire [30:0] disk_durum,
+    input  wire [30:0] disk_kapasite,
+
+    // --- DMA (disk -> RAM) ---------------------------------------------------
+    input  wire        dma_istek,
+    input  wire        dma_yaz_mi,
+    input  wire [30:0] dma_adres,
+    input  wire [30:0] dma_veri,
+    output reg         dma_hazir,          // bir cevrim: yazma yapildi
+    output reg         dma_hata
 );
 
     localparam MMIO_TABAN = 31'h0000_FE00;
@@ -146,6 +183,19 @@ module bellek #(
     wire        veri_sinir_disi = !kod_mu && (ofset >= (1<<VERI_BITI));
     wire        kod_sinir_disi  = kod_mu  && (ofset >= (1<<KOD_BITI_SAY));
 
+    // DMA adresi cekirdeginkiyle ayni kod cozucuden gecer.
+    wire        dma_kod   = dma_adres[30];
+    wire [30:0] dma_ofset = {1'b0, dma_adres[29:0]};
+    wire        dma_mmio  = !dma_kod && (dma_adres >= MMIO_TABAN) &&
+                            (dma_adres <= MMIO_TAVAN);
+    wire        dma_rom   = dma_kod && (dma_adres >= ROM_TABAN) &&
+                            (dma_adres < ROM_TABAN + ROM_BOYU);
+    wire        dma_disi  = (!dma_kod && (dma_ofset >= (1<<VERI_BITI))) ||
+                            ( dma_kod && (dma_ofset >= (1<<KOD_BITI_SAY)));
+    // Bir istek tam olarak bir kez islenir: `dma_hazir` yuksekken tekrar
+    // bakilmaz, cunku denetleyici istegi ancak darbeyi gordukten sonra indirir.
+    wire        dma_al    = dma_istek && dma_yaz_mi && !dma_hazir;
+
     integer bekle;
     integer i;
 
@@ -168,6 +218,8 @@ module bellek #(
             klavye_bas_i <= 4'd0; klavye_son_i <= 4'd0; klavye_adet <= 5'd0;
             fare_x <= 16'd0; fare_y <= 16'd0; fare_dugme <= 2'd0;
             fare_mandal <= 1'b0;
+            disk_yaz <= 1'b0; disk_adres <= 31'd0; disk_veri <= 31'd0;
+            dma_hazir <= 1'b0; dma_hata <= 1'b0;
         end else begin
             hazir               <= 1'b0;
             uart_yaz            <= 1'b0;
@@ -175,6 +227,9 @@ module bellek #(
             hata                <= 3'd0;
             baglam_kaydet       <= 1'b0;
             baglam_yukle        <= 1'b0;
+            disk_yaz            <= 1'b0;
+            dma_hazir           <= 1'b0;
+            dma_hata            <= 1'b0;
 
             // --- Zamanlayici: komut darbesiyle ilerler -----------------------
             if (zam_tik) begin
@@ -206,7 +261,18 @@ module bellek #(
             end
             // cikis_istek darbe degil, mandal: bir kez kuruldu mu yuksek kalir.
 
-            if (istek && !hazir) begin
+            // DMA once: cekirdek o cevrim bekler.
+            if (dma_al) begin
+                dma_hazir <= 1'b1;
+                if (dma_rom || dma_mmio || dma_disi ||
+                    (dma_kod && !kod_yazma_izni)) begin
+                    dma_hata <= 1'b1;
+                end else if (dma_kod) begin
+                    kod_ram[dma_ofset[KOD_BITI_SAY-1:0]] <= dma_veri;
+                end else begin
+                    veri_ram[dma_ofset[VERI_BITI-1:0]] <= dma_veri;
+                end
+            end else if (istek && !hazir) begin
                 if (bekle < BEKLEME) begin
                     bekle <= bekle + 1;
                 end else begin
@@ -222,6 +288,13 @@ module bellek #(
                                 31'h0000_FE04: begin cikis_istek <= 1'b1; cikis_kodu <= yaz_veri; end
                                 31'h0000_FE09: sayac_komut_sifirla <= 1'b1;
                                 31'h0000_FE15: kod_yazma_izni <= (yaz_veri != 31'd0);
+                                31'h0000_FE10,
+                                31'h0000_FE11,
+                                31'h0000_FE12: begin
+                                    disk_yaz   <= 1'b1;
+                                    disk_adres <= adres;
+                                    disk_veri  <= yaz_veri;
+                                end
                                 31'h0000_FE07: begin baglam_kaydet <= 1'b1; baglam_tcb <= yaz_veri; end
                                 31'h0000_FE08: begin baglam_yukle  <= 1'b1; baglam_tcb <= yaz_veri; end
                                 // Eski tek yazmacli arayuz: periyodu kurar ve
@@ -258,6 +331,14 @@ module bellek #(
                                 31'h0000_FE52: oku_veri <= zam_sayac;
                                 31'h0000_FE50: oku_veri <= zam_kontrol;
                                 31'h0000_FE51: oku_veri <= zam_periyot;
+                                31'h0000_FE10: oku_veri <= disk_sektor;
+                                31'h0000_FE11: oku_veri <= disk_hedef;
+                                31'h0000_FE13: oku_veri <= disk_durum;
+                                31'h0000_FE14: oku_veri <= disk_kapasite;
+                                // Ariza yordami patlama adresini buradan
+                                // okur. 0xFE0E ile karistirilmamali: orasi
+                                // KDON'un donecegi adres ve bir komut ileride.
+                                31'h0000_FE0D: oku_veri <= tuzak_sk;
                                 31'h0000_FE0E: oku_veri <= kesme_sk;
                                 31'h0000_FE0F: oku_veri <= kesme_bayrak;
                                 31'h0000_FE40: oku_veri <= {15'd0, fare_x};

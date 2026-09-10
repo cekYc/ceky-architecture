@@ -6,6 +6,7 @@ use crate::cevre::{
     mmio_mu, BosIo, DiskAygiti, IoArayuzu, DISK_BOSTA, DISK_HATA, DISK_KOMUT_OKU, DISK_KOMUT_YAZ,
     DURUM_RX_HAZIR, DURUM_TX_HAZIR, IRQ_ZAMANLAYICI, MMIO_BAGLAM_KAYDET, MMIO_BAGLAM_YUKLE,
     MMIO_CIKIS, MMIO_DISK_KAPASITE, MMIO_DISK_KOMUT, MMIO_DISK_RAM_HEDEF, MMIO_DISK_SEKTOR,
+    MMIO_TUZAK_SK,
     MMIO_DISK_DURUM, MMIO_KESME_MASKESI, MMIO_KOD_YAZMA_IZNI, MMIO_KONSOL_DURUM, MMIO_KONSOL_OKU,
     MMIO_BLIT_HEDEF, MMIO_BLIT_RENK, MMIO_BLIT_UZUNLUK, MMIO_KONSOL_YAZ, MMIO_SAYAC_DOKULME,
     MMIO_SAYAC_DOLMA, MMIO_SAYAC_KOMUT, MMIO_TABANI, MMIO_TAVANI, MMIO_VPU_DURUM,
@@ -321,6 +322,8 @@ pub struct Cpu {
     donus_kapasitesi: usize,
     /// Yürütülmekte olan komutun adresi; tuzak raporlarında kullanılır.
     komut_sk: u32,
+    /// Son arızanın kaynağı olan komutun adresi (`TUZAK_SK`, 0xFE0D).
+    tuzak_sk: u32,
     /// Bağlı çevre birimi arayüzü.
     io: Box<dyn IoArayuzu>,
     /// Yürütülen toplam komut sayısı; `ZAMANLAYICI` yazmacını besler.
@@ -422,6 +425,7 @@ impl Cpu {
             dokulme_kapasitesi,
             donus_kapasitesi,
             komut_sk: KOD_BITI,
+            tuzak_sk: 0,
             io: Box::new(BosIo),
             dongu: 0,
             komut_sayac_tabani: 0,
@@ -641,9 +645,34 @@ impl Cpu {
 
     /// Tuzağı ilgili istisna vektörüne yönlendirir; vektör kurulu değilse tuzak
     /// çağırana yayılır ve yürütme durur.
+    ///
+    /// # Arıza vektörleri ile vektör 5 arasındaki fark
+    ///
+    /// Vektör 5 ([`VEKTOR_DONUS_BOSALMA`]) bir arıza değil, görevin normal
+    /// bitişidir. Diğer dördü (1..4) donanımsal arızadır ve iki bakımdan
+    /// ayrılır:
+    ///
+    /// 1. Hatayı üreten komutun adresi [`MMIO_TUZAK_SK`]'ye mandallanır.
+    ///    Çerçevenin `KESME_SK`'si dönüş adresi olarak kalır — oraya patlama
+    ///    adresini yazmak `KDON`'u arızalı komuta geri gönderir ve yordam
+    ///    hatayı düzeltemiyorsa makine sonsuz tuzak döngüsüne girer.
+    /// 2. `ZAMANLAYICI_TAHLIYE` kuruluysa pencere ve dönüş yığını boşaltılır.
+    ///    Arıza herhangi bir derinlikte olabilir — sekiz yuvası da dolu bir
+    ///    görev sıfıra bölerse, tahliye olmadan yordam ilk `cell`'inde
+    ///    dökülmeye başlardı. Ön alım yordamı bunu zaten böyle çözüyor.
     fn tuzagi_ele_al(&mut self, tuzak: CpuTrap) -> Result<(), CpuTrap> {
         if let Some(vektor) = istisna_vektoru(&tuzak) {
+            let ariza = vektor != VEKTOR_DONUS_BOSALMA;
+            if ariza {
+                self.tuzak_sk = self.komut_sk;
+            }
             if self.kesmeye_dal(vektor)? {
+                if ariza && self.zamanlayici_kontrol & ZAMANLAYICI_TAHLIYE != 0 {
+                    self.pencereyi_tahliye_et();
+                    if let Some(cerceve) = self.kesme_yigini.last_mut() {
+                        cerceve.tahliye = true;
+                    }
+                }
                 return Ok(());
             }
         }
@@ -972,6 +1001,7 @@ impl Cpu {
             }
             MMIO_ZAMANLAYICI_KONTROL => self.zamanlayici_kontrol & KELIME_MASKESI,
             MMIO_ZAMANLAYICI_PERIYOT => self.zamanlayici_periyot & KELIME_MASKESI,
+            MMIO_TUZAK_SK => self.tuzak_sk & KELIME_MASKESI,
             MMIO_KESME_SK => self.kesme_yigini.last().map_or(0, |c| c.donus_sk),
             MMIO_KESME_BAYRAK => match self.kesme_yigini.last() {
                 None => 0,
@@ -1501,6 +1531,10 @@ impl Cpu {
             return Ok(());
         }
         // Getir: SK kod alanı dışına çıkamaz.
+        //
+        // `komut_sk` denetimden **önce** kurulur: `TUZAK_SK` bunu yayımlıyor
+        // ve SK'nin veri alanına düştüğü durumda da doğru adresi göstermeli.
+        self.komut_sk = self.sk;
         if self.sk & KOD_BITI == 0 {
             let tuzak = CpuTrap::MemoryFault {
                 address: self.sk,
@@ -1508,7 +1542,6 @@ impl Cpu {
             };
             return self.tuzagi_ele_al(tuzak);
         }
-        self.komut_sk = self.sk;
         let ham = match self.bellek_oku(self.sk) {
             Ok(ham) => ham,
             Err(tuzak) => return self.tuzagi_ele_al(tuzak),
@@ -1804,7 +1837,7 @@ mod testler {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::cevre::{TamponIo, IRQ_UART_RX};
+    use crate::cevre::{TamponIo, IRQ_UART_RX, KESME_BAYRAK_TAHLIYE, ZAMANLAYICI_TAHLIYE};
     use crate::montaj;
     use crate::{EN_BUYUK, EN_KUCUK};
 
@@ -2562,6 +2595,82 @@ mod testler {
             c.calistir(1000),
             Err(CpuTrap::InterruptStackOverflow { .. })
         ));
+    }
+
+    /// Arıza vektörüne dallanırken pencere tahliye edilir ve patlama adresi
+    /// `TUZAK_SK`'ye mandallanır.
+    ///
+    /// Tahliye şart: arıza herhangi bir derinlikte patlayabilir. Burada görev
+    /// dört yuva doluyken sıfıra bölüyor; yordam yine de boş pencerede uyanır.
+    #[test]
+    fn ariza_pencereyi_tahliye_eder_ve_adresi_mandallar() {
+        let mut c = cpu_ile(&[
+            montaj::i(OP_YUKLE, 0, 1),         // 0
+            montaj::i(OP_YUKLE, 0, 2),         // 1
+            montaj::i(OP_YUKLE, 0, 3),         // 2
+            montaj::i(OP_YUKLE, 0, 0),         // 3
+            montaj::r(OP_BOL, 1, 0, false, 1), // 4: sifira bolme
+            DUR,                               // 5
+            KDON,                              // 6: yordam
+        ]);
+        vektor_kur(&mut c, VEKTOR_SIFIR_BOLME, 6);
+        c.bellek_yaz(MMIO_ZAMANLAYICI_KONTROL, ZAMANLAYICI_TAHLIYE)
+            .expect("tahliye izni");
+        // Dort YUKLE, sonra BOL: besinci adim tuzagi gonderir.
+        for _ in 0..5 {
+            c.adimi_calistir().expect("tuzak vektore gider");
+        }
+        assert_eq!(
+            c.bellek_oku(MMIO_TUZAK_SK).unwrap(),
+            KOD_BITI + 4,
+            "TUZAK_SK arizali komutu gostermeli"
+        );
+        assert_eq!(c.derinlik(), 0, "pencere tahliye edilmeli");
+        assert_ne!(
+            c.bellek_oku(MMIO_KESME_BAYRAK).unwrap() & KESME_BAYRAK_TAHLIYE,
+            0,
+            "cerceve tahliye edildigini bildirmeli"
+        );
+        // KDON kesilen baglami geri getirir.
+        c.adimi_calistir().expect("KDON");
+        assert_eq!(c.derinlik(), 4, "kesilen baglam geri yuklenir");
+    }
+
+    /// Tahliye izni yokken arıza yine vektöre gider ama pencere korunur.
+    #[test]
+    fn tahliye_izni_yokken_pencere_korunur() {
+        let mut c = cpu_ile(&[
+            montaj::i(OP_YUKLE, 0, 1),
+            montaj::i(OP_YUKLE, 0, 0),
+            montaj::r(OP_BOL, 1, 0, false, 1),
+            DUR,
+            KDON,
+        ]);
+        vektor_kur(&mut c, VEKTOR_SIFIR_BOLME, 4);
+        for _ in 0..3 {
+            c.adimi_calistir().expect("tuzak vektore gider");
+        }
+        assert_eq!(c.derinlik(), 2, "tahliye istenmedi, pencere yerinde");
+        assert_eq!(c.bellek_oku(MMIO_TUZAK_SK).unwrap(), KOD_BITI + 2);
+    }
+
+    /// Vektör 5 bir arıza değil: `TUZAK_SK` ona dokunmaz.
+    #[test]
+    fn vektor_bes_tuzak_adresini_degistirmez() {
+        let mut c = cpu_ile(&[
+            montaj::i(OP_YUKLE, 0, 0),
+            montaj::i(OP_DON, 0, 0),
+            DUR,
+            KDON,
+        ]);
+        vektor_kur(&mut c, VEKTOR_DONUS_BOSALMA, 3);
+        c.adimi_calistir().expect("YUKLE");
+        c.adimi_calistir().expect("DON bos yiginda vektor 5'e gider");
+        assert_eq!(
+            c.bellek_oku(MMIO_TUZAK_SK).unwrap(),
+            0,
+            "gorev bitisi ariza degildir"
+        );
     }
 
     #[test]

@@ -1,0 +1,27 @@
+-- bozuk_gorev.flow -- kasitli olarak sifira bolen konuk program.
+--
+-- Masaustunun altinda `kos BOZUK` ile calistirilir ve donanimsal bir arizayla
+-- olur. Amac hata ayiklamak degil, yaliticiyi gostermek: konuk oldukten sonra
+-- masaustu cizmeye devam etmeli ve ozet satirinda olum sebebini yazmalidir.
+--
+-- Once biraz is yapiliyor ve pencere dolduruluyor: ariza sig bir noktada degil,
+-- dort yuva doluyken patliyor. Tahliye olmasaydi tuzak yordami dolu pencerede
+-- uyanir ve dokulurdu.
+
+include "kutuphane/stdlib.flow"
+
+flow derin(cell a, cell b, cell c) -> (cell n) =>
+    0 ~> cell s
+    (a / s) ~> s
+    yield (a + b + c + s)
+[: end :]
+
+entry main =>
+    print_pack("ONCE" as pack)
+    print_nl()
+    derin(7, 8, 9) ~> (cell r)
+    -- Buraya varilirsa ariza olmamis demektir.
+    print_pack("SNRA" as pack)
+    print_int(r)
+    print_nl()
+[: end :]

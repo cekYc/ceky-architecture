@@ -27,10 +27,21 @@
 
 -- Sektoru DMA ile hedefe okur. Kod bolgesi hedefleri icin cagiran
 -- KOD_YAZMA_IZNI'ni acmis olmalidir.
+--
+-- Aktarim bitene kadar beklenir. Oykunucude aktarim komutun icinde bittigi
+-- icin dongu ilk turda cikar; RTL'de bir sektor ~8500 cevrim surer ve
+-- beklemeden donmek hem henuz yazilmamis bellegi okumaya hem de bir sonraki
+-- komutun MESGUL'e carpmasina yol acardi. `lba` yazildiktan sonra olu
+-- oldugu icin sayac olarak yeniden kullaniliyor: yeni bir hucre pencere
+-- butcesini buyuturdu.
 flow fs_sektor_oku(cell lba, cell hedef) =>
     @io[0xFE10] <~ lba
     @io[0xFE11] <~ hedef
     @io[0xFE12] <~ 1
+    1 ~> lba
+    loop lba != 0 =>
+        (@io[0xFE13] & 1) ~> lba
+    [: end :]
 [: end :]
 
 -- Girdi satirindaki paketli bir sozcugu dizin duzenine cevirir.

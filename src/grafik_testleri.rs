@@ -931,6 +931,17 @@ fn masa_diski() -> DiskAygiti {
     masa_diski_delikli(1)
 }
 
+/// Kasıtlı olarak sıfıra bölen bir konuk taşıyan disk.
+fn bozuk_disk() -> DiskAygiti {
+    use crate::cekyfs_imaji::{imaj_uret, Dugum};
+    let kok = Dugum::dizin().ekle(
+        "BOZUK",
+        Dugum::program(altprogram("ornekler/bozuk_gorev.flow", 0)),
+    );
+    let imaj = imaj_uret(&kok, 512, 1).expect("imaj uretilmeli");
+    DiskAygiti::imajdan(&imaj.bayta_cevir()).expect("imaj okunmali")
+}
+
 /// `masa_diski`'na ek olarak mesaj kuyruğunu kullanan konuğu da taşır.
 fn mesajli_disk() -> DiskAygiti {
     use crate::cekyfs_imaji::{imaj_uret, Dugum};
@@ -1089,6 +1100,46 @@ fn masa_kos_kodu_dma_ile_yukleyip_kilidi_kapatir() {
         ),
         "kilit kapaliyken kod bolgesine yazma tuzak vermeli"
     );
+}
+
+/// Konuk donanımsal bir arızayla ölür; masaüstü yaşamaya devam eder.
+///
+/// Bu testin ölçtüğü şey `kutuphane/tuzak.flow`'un varlık sebebidir: tuzak
+/// vektörleri kurulu olmasa aynı bölme tüm makineyi `DUR`'a kilitlerdi ve
+/// aşağıdaki hiçbir denetim koşamazdı.
+#[test]
+fn masa_arizali_konugu_budar_ve_cizmeye_devam_eder() {
+    let cpu = masa_kos_diskli(
+        &[
+            tus_adimi("kos BOZUK\n", KOS_BITIS_ADIMI),
+            adim(300, 200, 0, KARE),
+        ],
+        Some(bozuk_disk()),
+    );
+
+    // 1. Makine ayakta: masaüstü fare olayını işlemeye devam ediyor.
+    assert!(
+        cpu.cikis_kodu().is_none(),
+        "masaustu durmamali (cikis kodu {:?})",
+        cpu.cikis_kodu()
+    );
+
+    // 2. Özet satırı ölüm sebebini yazıyor: 0x101 = sıfıra bölme.
+    let satir = satir_metni(&cpu, 1, WS_SATIR3);
+    // Ikinci paket uc glif (" H:"); dorduncu yuva bos kalir, o yuzden
+    // karsilastirma parca parca.
+    assert!(
+        satir.starts_with("OLDU") && satir.contains("0257"),
+        "ozet satiri olum sebebini yazmali: {satir}"
+    );
+
+    // 3. Konuk arızadan sonra devam etmedi: "SNRA" hiç basılmadı.
+    let konsol = satir_metni(&cpu, 1, WS_SATIR3 - 27);
+    assert!(
+        !konsol.contains("SNRA"),
+        "konuk arizadan sonra kosmaya devam etmemeli: {konsol}"
+    );
+
 }
 
 #[test]

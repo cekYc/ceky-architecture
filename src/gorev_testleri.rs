@@ -359,6 +359,293 @@ entry main =>
     );
 }
 
+// --- Tuzak yalıtıcısı: arızalı görev budanır, sistem yaşar --------------------
+
+/// Arızalı bir konuk görev üretir ve masaüstü tarafını taklit eden bir PID 0
+/// koşturur. `hata` gövdesi konuğun içine olduğu gibi konur.
+fn tuzak_kaynagi(hata: &str) -> String {
+    format!(
+        r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+include "kutuphane/tuzak.flow"
+
+flow konuk() =>
+    0 ~> cell s
+    0 ~> cell i
+    loop i < 3 =>
+        i + 1 ~> i
+    [: end :]
+    {hata}
+    -- Buraya varilirsa ariza olmamis demektir.
+    @io[0xFE00] <~ 'Y'
+[: end :]
+
+entry main =>
+    alloc t[256] in @data
+    alloc kutu[128] in @data
+    gorev_baslat(t, 2)
+    ipc_kur(kutu)
+    gorev_dogur(1, 0x40000000 | akis_adresi(konuk))
+    gorev_on_alim_ac(2000)
+    @io[0xFE0A] <~ 0
+    0 ~> cell n
+    loop gorev_durumu(1) != 6 =>
+        n + 1 ~> n
+        guard n < 50000 else =>
+            6 ~> n
+        [: end :]
+    [: end :]
+    @io[0xFE0A] ~> cell d
+    gorev_on_alim_kapat()
+    print_pack("dur:" as pack)
+    print_int(gorev_durumu(1))
+    print_nl()
+    print_pack("kod:" as pack)
+    print_int(gorev_bekleme_kodu(1))
+    print_nl()
+    print_pack("zrf:" as pack)
+    print_int(ipc_sayisi(0))
+    print_nl()
+    print_pack("dok:" as pack)
+    print_int(d)
+    print_nl()
+    print_pack("tur:" as pack)
+    print_int(n)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#
+    )
+}
+
+/// Konuğun sıfıra bölmesi tüm makineyi değil yalnızca kendisini öldürür.
+#[test]
+fn sifira_bolen_konuk_budanir_sistem_yasar() {
+    let kaynak = tuzak_kaynagi("(7 / s) ~> s\n    print_int(s)");
+    let (metin, _) = kos(&gecici_derle("tuzak_bolme", &kaynak), 3_000_000);
+    assert!(
+        !metin.contains('Y'),
+        "konuk arizadan sonra devam etmemeli:\n{metin}"
+    );
+    assert_eq!(alan(&metin, "dur:"), G_ZOMBI as i64, "konuk zombi:\n{metin}");
+    assert_eq!(alan(&metin, "kod:"), 0x101, "sifira bolme kodu:\n{metin}");
+    assert_eq!(alan(&metin, "zrf:"), 1, "olum ilmuhaberi gelmeli:\n{metin}");
+    assert!(
+        alan(&metin, "tur:") > 0,
+        "PID 0 konugun olumunden sonra kosmaya devam etmeli:\n{metin}"
+    );
+}
+
+/// Kod bölgesine izinsiz yazma bellek ihlali kodunu üretir.
+#[test]
+fn bellek_ihlali_konugu_budar() {
+    // Kod bolgesine veri yazmasi: bit 30 kurulu bir isaretciye yazmak
+    // KOD_YAZMA_IZNI kapaliyken donanimsal koruma ihlalidir.
+    let kaynak = tuzak_kaynagi("0x40000000 ~> cell p
+    1 ~> p[0]");
+    let (metin, _) = kos(&gecici_derle("tuzak_bellek", &kaynak), 3_000_000);
+    assert_eq!(alan(&metin, "dur:"), G_ZOMBI as i64, "konuk zombi:\n{metin}");
+    assert_eq!(alan(&metin, "kod:"), 0x103, "bellek ihlali kodu:\n{metin}");
+}
+
+/// Tuzak yordamı dökülmez: arıza herhangi bir derinlikte patlayabildiği için
+/// donanım pencereyi tahliye eder ve yordam boş pencerede uyanır.
+///
+/// Ölçüm PID 0'ın kendi bekleme döngüsünü de sayar; karşılaştırma bu yüzden
+/// mutlak sıfıra değil, aynı programın arızasız sürümüne karşı yapılır.
+#[test]
+fn tuzak_yordami_dokulmez() {
+    let arizali = tuzak_kaynagi("(7 / s) ~> s\n    print_int(s)");
+    let saglikli = tuzak_kaynagi("(7 + s) ~> s\n    print_int(s)");
+    let (m1, _) = kos(&gecici_derle("tuzak_dok_ariza", &arizali), 3_000_000);
+    let (m2, _) = kos(&gecici_derle("tuzak_dok_saglik", &saglikli), 3_000_000);
+    assert_eq!(
+        alan(&m1, "tur:"),
+        alan(&m2, "tur:"),
+        "iki kosu ayni sayida tur atmali, yoksa dokulme karsilastirilamaz"
+    );
+    let fark = alan(&m1, "dok:") - alan(&m2, "dok:");
+    assert!(
+        fark <= 2,
+        "tuzak yolu arizasiz yola gore {fark} sozcuk fazla dokuldu\n{m1}\n---\n{m2}"
+    );
+}
+
+/// Ölüm ilmuhaberi hata kodunu ve patlama adresini taşır.
+#[test]
+fn olum_ilmuhaberi_kod_ve_adres_tasir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+include "kutuphane/tuzak.flow"
+
+flow konuk() =>
+    0 ~> cell s
+    (7 / s) ~> s
+    print_int(s)
+[: end :]
+
+entry main =>
+    alloc t[256] in @data
+    alloc kutu[128] in @data
+    alloc zarf[8] in @data
+    gorev_baslat(t, 2)
+    ipc_kur(kutu)
+    gorev_dogur(1, 0x40000000 | akis_adresi(konuk))
+    gorev_on_alim_ac(2000)
+    0 ~> cell n
+    loop gorev_durumu(1) != 6 =>
+        n + 1 ~> n
+        guard n < 50000 else =>
+            6 ~> n
+        [: end :]
+    [: end :]
+    gorev_on_alim_kapat()
+    ipc_al(zarf) ~> (cell v)
+    print_pack("var:" as pack)
+    print_int(v)
+    print_nl()
+    print_pack("kyn:" as pack)
+    print_int(zarf[0])
+    print_nl()
+    print_pack("tip:" as pack)
+    print_int(zarf[2])
+    print_nl()
+    print_pack("boy:" as pack)
+    print_int(zarf[3])
+    print_nl()
+    print_pack("hta:" as pack)
+    print_int(zarf[4])
+    print_nl()
+    -- Patlama adresi kod bolgesinde olmali: bit 30 kurulu.
+    print_pack("kod:" as pack)
+    print_int((zarf[5] >> 30) & 1)
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (metin, _) = kos(&gecici_derle("tuzak_zarf", kaynak), 3_000_000);
+    assert_eq!(alan(&metin, "var:"), 1, "zarf alinmali:\n{metin}");
+    assert_eq!(alan(&metin, "kyn:"), 1, "kaynak olen gorev:\n{metin}");
+    assert_eq!(alan(&metin, "tip:"), 3, "IPC_VERI:\n{metin}");
+    assert_eq!(alan(&metin, "boy:"), 2, "iki sozcukluk yuk:\n{metin}");
+    assert_eq!(alan(&metin, "hta:"), 0x101, "hata kodu:\n{metin}");
+    assert_eq!(
+        alan(&metin, "kod:"),
+        1,
+        "patlama adresi kod bolgesinde olmali:\n{metin}"
+    );
+}
+
+/// Ölen görev arenasını, posta kutusunu ve -- yeniden doğduğunda -- çerçeve
+/// göstericisini temiz devreder.
+#[test]
+fn olen_gorev_kaynaklarini_birakir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+include "kutuphane/tuzak.flow"
+
+flow konuk() =>
+    arena_ayir(64) ~> (cell a)
+    0 ~> cell s
+    (7 / s) ~> s
+    print_int(a + s)
+[: end :]
+
+entry main =>
+    alloc t[256] in @data
+    alloc kutu[128] in @data
+    alloc zarf[8] in @data
+    gorev_baslat(t, 2)
+    ipc_kur(kutu)
+    gorev_dogur(1, 0x40000000 | akis_adresi(konuk))
+    -- Konuga birkac zarf birakalim: olunce kuyrugu bosalmali.
+    1 ~> zarf[2]
+    1 ~> zarf[3]
+    65 ~> zarf[4]
+    ipc_gonder(1, zarf) ~> (cell g1)
+    ipc_gonder(1, zarf) ~> (cell g2)
+    gorev_on_alim_ac(2000)
+    0 ~> cell n
+    loop gorev_durumu(1) != 6 =>
+        n + 1 ~> n
+        guard n < 50000 else =>
+            6 ~> n
+        [: end :]
+    [: end :]
+    gorev_on_alim_kapat()
+    gorev_blogu(1) ~> (cell b)
+    print_pack("are:" as pack)
+    print_int(b[114] - b[126])
+    print_nl()
+    print_pack("pst:" as pack)
+    print_int(b[125])
+    print_nl()
+    -- Yeniden dogurma cerceve gostericisini tabana geri kurar.
+    gorev_dogur(1, 0x40000000 | akis_adresi(konuk))
+    gorev_blogu(1) ~> b
+    print_pack("crc:" as pack)
+    print_int(b[113] - arena_konuk_cerceve(1))
+    print_nl()
+    @io[0xFE04] <~ 0
+[: end :]
+"#;
+    let (metin, _) = kos(&gecici_derle("tuzak_kaynak", kaynak), 3_000_000);
+    assert_eq!(
+        alan(&metin, "are:"),
+        0,
+        "arena tabana cekilmeli:\n{metin}"
+    );
+    assert_eq!(alan(&metin, "pst:"), 0, "posta kutusu bosalmali:\n{metin}");
+    assert_eq!(
+        alan(&metin, "crc:"),
+        0,
+        "yeniden dogan gorev cerceveyi tabandan alir:\n{metin}"
+    );
+}
+
+/// PID 0'ın arızası kurtarılamaz: makine bilinçli olarak durur.
+#[test]
+fn pid_sifir_arizasi_cekirdek_panigidir() {
+    let kaynak = r#"
+include "kutuphane/stdlib.flow"
+include "kutuphane/bellek.flow"
+include "kutuphane/tuzak.flow"
+
+entry main =>
+    alloc t[256] in @data
+    gorev_baslat(t, 1)
+    0 ~> cell s
+    (7 / s) ~> s
+    print_int(s)
+[: end :]
+"#;
+    let ikili = gecici_derle("tuzak_panik", kaynak);
+    let mut cpu = Cpu::yeni();
+    let io = TamponIo::yeni();
+    let cikti = io.cikti_tutamaci();
+    cpu.io_ayarla(Box::new(io));
+    cpu.ikiliyi_yukle(&ikili).expect("ikili yuklenmeli");
+    let durum = cpu.calistir(1_000_000).expect("panik tuzak yaymamali");
+    let metin = String::from_utf8_lossy(&cikti.lock().unwrap()).to_string();
+    assert!(
+        matches!(durum, CalismaDurumu::Durdu(_)),
+        "makine durmali: {durum:?}"
+    );
+    assert_eq!(
+        cpu.cikis_kodu(),
+        Some(0x101),
+        "cikis kodu hata kodu olmali:
+{metin}"
+    );
+    assert!(
+        metin.contains("PNC:257"),
+        "panik hata kodunu basmali:\n{metin}"
+    );
+}
+
 // --- Arena dilimleri ve sınır nöbetçileri --------------------------------------
 
 /// Standart harita: her görev kendi diliminde, dilimler örtüşmüyor.

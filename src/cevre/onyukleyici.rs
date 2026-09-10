@@ -46,25 +46,44 @@ pub const DIZIN_TAMPONU: u32 = 0x0000_1000;
 /// Yorumlardaki `; dN` o noktadaki pencere derinliğidir. ROM hiçbir çalışma
 /// alanı kullanmaz ve devretmeden önce pencereyi **tamamen boşaltır**:
 /// bırakılan her yuva işletim sisteminin yuvasından çalınırdı.
+///
+/// # Neden `DISK_DURUM` yoklanıyor?
+///
+/// Öykünülen denetleyicide aktarım `DISK_KOMUT` yazmasının içinde biter;
+/// silikonda bitmez. `donanim/disk_denetleyici.v` bir sektörü yaklaşık 8500
+/// çevrimde getirir ve o süre boyunca `MESGUL` biti yukarıda kalır. Yoklama
+/// olmasaydı ROM henüz yazılmamış belleği okurdu. Öykünücüde bedeli üç
+/// komuttur: durum zaten `BOSTA` olduğu için döngü ilk turda çıkar. `HATA`
+/// (2) de döngüyü kırar — ROM hatada asılmaz, önceki davranışını sürdürür.
 pub const ROM_KAYNAGI: &str = r#"
 .kod
     .adres 0xFF80
 
 IPL:
     ; --- 1. Disk denetimi ---------------------------------------------------
-    YUKLE 0xFE14                    ; d1: Y0 = DISK_KAPASITE adresi
-    AL [Y0 +0] -> Y0                ; d1: Y0 = sektor sayisi
+    ; Kart ilklendirmesi surerken denetleyici MESGUL der; once o biter.
+    ; Kart yoksa SPI zaman asimina girer, MESGUL duser ve kapasite 0 okunur.
+    YUKLE 0xFE10                    ; d1: Y0 = disk yazmac tabani (kalici)
+    YUKLE 0                         ; d2: yoklama icin gecici yuva
+ILK_BEKLE:
+    AL [Y1 +3] -> Y0                ; Y0 = DISK_DURUM
+    TOPLA_S Y0, -1                  ; MESGUL(1) -> 0
+    SIFSA Y0, ILK_BEKLE
+    AL [Y1 +4] -> Y0                ; Y0 = DISK_KAPASITE
     SIFSA Y0, DISK_YOK
-    AT                              ; d0
+    AT                              ; d1: Y0 = 0xFE10
 
     ; --- 2. Kok dizini oku: sektor 0 -> @data[0x1000] -----------------------
-    YUKLE 0xFE10                    ; d1: Y0 = disk yazmac tabani (kalici)
     YUKLE 0                         ; d2
     YAZ Y0 -> [Y1 +0]               ; DISK_SEKTOR = 0
     YUKLE 0x1000                    ; d3
     YAZ Y0 -> [Y2 +1]               ; DISK_RAM_HEDEF = 0x1000
     YUKLE 1                         ; d4
-    YAZ Y0 -> [Y3 +2]               ; DISK_KOMUT = OKU (aktarim atomiktir)
+    YAZ Y0 -> [Y3 +2]               ; DISK_KOMUT = OKU
+KOK_BEKLE:
+    AL [Y3 +3] -> Y0                ; Y0 = DISK_DURUM (sabit 1 artik gereksiz)
+    TOPLA_S Y0, -1                  ; MESGUL(1) -> 0; BOSTA ve HATA dongudan cikar
+    SIFSA Y0, KOK_BEKLE
     AT
     AT
     AT                              ; d1: Y0 = 0xFE10
@@ -97,6 +116,10 @@ KOD_DONGUSU:
     YAZ Y0 -> [Y3 +1]               ; DISK_RAM_HEDEF = hedef
     YUKLE 1                         ; d5
     YAZ Y0 -> [Y4 +2]               ; DISK_KOMUT = OKU
+KOD_BEKLE:
+    AL [Y4 +3] -> Y0
+    TOPLA_S Y0, -1
+    SIFSA Y0, KOD_BEKLE
     AT                              ; d4
     TOPLA_S Y0, 64
     TOPLA_S Y1, 1
@@ -124,6 +147,10 @@ VERI_DONGUSU:
     YAZ Y0 -> [Y3 +1]               ; DISK_RAM_HEDEF = hedef
     YUKLE 1                         ; d5
     YAZ Y0 -> [Y4 +2]               ; DISK_KOMUT = OKU
+VERI_BEKLE:
+    AL [Y4 +3] -> Y0
+    TOPLA_S Y0, -1
+    SIFSA Y0, VERI_BEKLE
     AT                              ; d4
     TOPLA_S Y0, 64
     TOPLA_S Y1, 1
@@ -201,21 +228,28 @@ mod testler {
         let ikili = derle(ROM_KAYNAGI).expect("derlenmeli");
         // Sartnamenin "en fazla 24 sozcuk" hedefi bu komut kumesinde tutmuyor:
         // yigin makinesinde her MMIO yazmasi YUKLE + YAZ + AT ister ve IPL iki
-        // DMA dongusu isletir. Olculen deger 76'dir; sinir bekciligi burada.
-        assert_eq!(ikili.kod.len(), 76, "IPL boyu beklenmedik sekilde degisti");
+        // DMA dongusu isletir. 76 sozcuktu; uc DISK_DURUM yoklamasi (her biri
+        // uc komut) 85'e, kart ilklendirmesini bekleyen acilis yoklamasi da
+        // 88'e cikardi. Sinir bekciligi burada.
+        assert_eq!(ikili.kod.len(), 88, "IPL boyu beklenmedik sekilde degisti");
         assert!(ikili.kod.len() <= ROM_BOYU);
         assert_eq!(rom().len(), ROM_BOYU, "ROM tam boyuna dolgulanir");
     }
 
     #[test]
     fn rom_beklenen_komutlarla_baslar() {
-        // Kaynak ile sozcukler arasindaki bagi sinar: ilk dort komut disk
-        // kapasitesini okuyup sifirsa dallanir.
+        // Kaynak ile sozcukler arasindaki bagi sinar: ROM once disk yazmac
+        // tabanini kurar, denetleyici MESGUL demeyi birakana kadar bekler,
+        // sonra kapasiteye bakip sifirsa dallanir.
         let opkodlar: Vec<u32> = rom().iter().map(|&k| Komut::coz(k).opkod).collect();
-        assert_eq!(opkodlar[0], OP_YUKLE, "YUKLE 0xFE14");
-        assert_eq!(opkodlar[1], OP_AL, "AL [Y0 +0]");
-        assert_eq!(opkodlar[2], OP_SIFSA, "disk yoksa dallan");
-        assert_eq!(opkodlar[3], OP_AT);
+        assert_eq!(opkodlar[0], OP_YUKLE, "YUKLE 0xFE10");
+        assert_eq!(opkodlar[1], OP_YUKLE, "yoklama icin gecici yuva");
+        assert_eq!(opkodlar[2], OP_AL, "AL [Y1 +3] -> Y0 (DISK_DURUM)");
+        assert_eq!(opkodlar[3], OP_TOPLA_S, "MESGUL(1) -> 0");
+        assert_eq!(opkodlar[4], OP_SIFSA, "mesgulse bekle");
+        assert_eq!(opkodlar[5], OP_AL, "AL [Y1 +4] -> Y0 (DISK_KAPASITE)");
+        assert_eq!(opkodlar[6], OP_SIFSA, "disk yoksa dallan");
+        assert_eq!(opkodlar[7], OP_AT);
         // Dongu ve devretme komutlari da uretilmis olmali.
         assert!(opkodlar.contains(&OP_DEGSA), "DMA dongusu");
         assert!(opkodlar.contains(&OP_SOL), "kod bolgesi tabani");

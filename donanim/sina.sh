@@ -8,6 +8,11 @@
 #
 # Iki testbench bu kalibin disindadir ve altin model karsilastirmasi yapmaz:
 #   girdi_tb      -- 0xFE40..0xFE44 semantigi (cekirdeksiz, bellek.v surulur)
+#   tuzak_tb      -- ariza vektorleri: konuk budandi mi ve dogru yoldan mi
+#   sd_spi_tb     -- SPI ilklendirme ve blok okuma (davranissal kart modeli)
+#   disk_tb       -- sektor esleme, sozcuk cozme, DMA yolu ve MESGUL sozlesmesi
+#   onyukleme_tb  -- makine SD karttan aciliyor; metin karsilastirilir, sayaclar
+#                    degil (ROM'un yoklama donguleri RTL'de gercekten donuyor)
 #   girdi_uyku_tb -- olay uykusunun pinden gelen girdiyle uyanmasi. Oykunucude
 #                    girdi surulmedigi icin ayni ikili orada tavan sureyle
 #                    (8 706 346 komut) uyanir; RTL'de 18 343 komutta biter.
@@ -34,7 +39,7 @@ iverilog -g2012 -o /tmp/ceky_alu.out alu.v bolucu.v tb/alu_tb.v
 vvp /tmp/ceky_alu.out | grep -v '\$finish' || true
 
 # --- Program kosulari -------------------------------------------------------
-for AD in tam_akis divmod dokulme demo coklu_gorev kesme uyuyan_gorev; do
+for AD in tam_akis divmod dokulme demo coklu_gorev kesme uyuyan_gorev tuzak_gorev; do
     iverilog -g2012 -o /tmp/ceky_$AD.out \
         -DKOD_DOSYA=\"tb/${AD}_kod.hex\" \
         -DVERI_DOSYA=\"tb/${AD}_veri.hex\" \
@@ -81,8 +86,37 @@ printf '%-10s ' "on alim"
 vvp /tmp/ceky_coklu.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
 vvp /tmp/ceky_coklu.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
 
+# --- Ariza vektorleri: konuk budandi mi, dogru yoldan mi -------------------
+iverilog -g2012 -o /tmp/ceky_tuzak.out $KAYNAK tb/tuzak_tb.v
+printf '%-10s ' "tuzak"
+vvp /tmp/ceky_tuzak.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_tuzak.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
+
+# --- SPI efendisi: ilklendirme, blok okuma, geri baski ----------------------
+# Desen imaji (bayt i = i+1) testbench icinde hesaplanabildigi icin altin
+# dosya gerekmez.
+iverilog -g2012 -o /tmp/ceky_sdspi.out sd_spi.v tb/sd_kart_modeli.v tb/sd_spi_tb.v
+printf '%-10s ' "spi"
+vvp /tmp/ceky_sdspi.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_sdspi.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
+
+# --- Disk denetleyicisi: sektor esleme, sozcuk cozme, DMA, MESGUL -----------
+iverilog -g2012 -DBEKLEME=$BEK -o /tmp/ceky_disk.out     bellek.v disk_denetleyici.v sd_spi.v tb/sd_kart_modeli.v tb/disk_tb.v
+printf '%-10s ' "disk"
+vvp /tmp/ceky_disk.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_disk.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
+
+# --- Onyukleme: makine SD karttan aciliyor ----------------------------------
+# Altin model karsilastirmasi metin uzerindendir, sayaclar uzerinden degil:
+# ROM'un yoklama donguleri RTL'de gercekten donuyor, oykunucude ilk turda
+# cikiyor. Ayni ikili, ayni cikti; komut sayisi kacinilmaz olarak farkli.
+iverilog -g2012 -DBEKLEME=$BEK -o /tmp/ceky_onyukleme.out     pencere.v alu.v bolucu.v cekirdek.v bellek.v uart_tx.v     disk_denetleyici.v sd_spi.v ceky31.v tb/sd_kart_modeli.v tb/onyukleme_tb.v
+printf '%-10s ' "onyukleme"
+vvp /tmp/ceky_onyukleme.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
+vvp /tmp/ceky_onyukleme.out 2>/dev/null | grep -q 'TAMAM' || HATA=1
+
 # --- Ust modul: gercek UART pininden cikan bayt dizisi ----------------------
-iverilog -g2012 -o /tmp/ceky_top.out     -DKOD_DOSYA=\"tb/demo_kod.hex\"     -DVERI_DOSYA=\"tb/demo_veri.hex\"     pencere.v alu.v bolucu.v cekirdek.v bellek.v uart_tx.v ceky31.v tb/ceky31_tb.v
+iverilog -g2012 -o /tmp/ceky_top.out     -DKOD_DOSYA=\"tb/demo_kod.hex\"     -DVERI_DOSYA=\"tb/demo_veri.hex\"     pencere.v alu.v bolucu.v cekirdek.v bellek.v uart_tx.v disk_denetleyici.v sd_spi.v ceky31.v tb/ceky31_tb.v
 printf '%-10s ' "ceky31"
 vvp /tmp/ceky_top.out 2>/dev/null | grep -E 'TAMAM|HATA' || HATA=1
 

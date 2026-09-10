@@ -15,15 +15,15 @@ olarak duruyor.
 
 | Ölçüt | Değer |
 | --- | ---: |
-| Karar kaydı (ADR) | 226 |
+| Karar kaydı (ADR) | 236 |
 | Rust kaynağı | 22 064 satır (39 dosya) |
 | `.flow` kaynağı | 4 541 satır |
 | `.ceky` montaj örnekleri | 508 satır |
-| Verilog (RTL + testbench) | 2 878 satır |
-| Test | 507 birim/entegrasyon + 1 doküman testi |
+| Verilog (RTL + testbench) | 4 813 satır |
+| Test | 517 birim/entegrasyon + 1 doküman testi |
 | Bağımlılıksız çekirdek | `--no-default-features`: 487 test, sıfır bağımlılık |
 | Komut kümesi | 32 opcode |
-| MMIO yazmacı | 47 |
+| MMIO yazmacı | 48 |
 | Masaüstü çekirdeği | 14 344 sözcük |
 | Maske ROM (IPL) | 76 sözcük |
 | Bağlam geçişi | 463 komut (bekleyen görev yokken) |
@@ -423,6 +423,14 @@ testleri pencere açmaz.
 - **Bloklama öykünücüde gecikme kazandırmıyor.** Disk ve WNIC aktarımları
   atomiktir; bekleyen görev bir sonraki taramada zaten hazır bulunur. Ölçülebilir
   kazanç `UYKU` durumundadır.
+- **Tuzak yordamı iç içe arıza kaldırmaz.** Çerçeve tek derinliktir: arıza
+  yordamının kendisi arıza üretirse (örneğin bozuk bir görev tablosu okursa)
+  makine `KESME_TASMA` ile durur. Çekirdek panik yolu da bilinçli olarak
+  budur — PID 0'ın arızası kurtarılabilir değildir.
+- **Yığın boşalması (`StackUnderflow`) vektörsüzdür.** Beş tuzak sınıfının
+  dördü vektöre gider; pencere boşalması ve kesme yığını hataları hâlâ
+  doğrudan `DUR` üretir. Bunlar bir görevin değil, üreten kodun hatasıdır ve
+  görevi öldürmek onları gizlerdi.
 - **`IRQ4` yordamı bağlam değiştirmiyor.** Görevi `HAZIR` yapar; seçim bir
   sonraki `IRQ0`'a kalır. Doğrudan sıçrama, hat başına bir tahliye maskesi
   ister.
@@ -430,10 +438,17 @@ testleri pencere açmaz.
   yordamı içinden `SISTEM` çağırmak tuzak üretir. Öykünücü 32 çerçeve yığar.
 - **RTL'de `BAGLAM_YUKLE`'den sonra `BAGLAM_KAYDET` tanımsız.** Yükleme
   yığınları `KDON`'a kadar taşımıyor; çizelgeleyici zaten önce kaydediyor.
-- **RTL'de disk, VPU ve ağ yok.** Kesme birimi ve girdi bloğu
-  (`0xFE40..0xFE44`) taşındı; disk, VPU ve WNIC hâlâ yalnızca
-  öykünücüde ve RTL'de 0 dönüyor — öykünücünün boş aygıt davranışıyla
-  aynı olduğu için bekleyen görevler iki gerçeklemde de aynı anda uyanıyor.
+- **RTL'de VPU ve ağ yok.** Kesme birimi, girdi bloğu (`0xFE40..0xFE44`) ve
+  disk okuması (SD kart + DMA) taşındı; VPU ile WNIC hâlâ yalnızca öykünücüde
+  ve RTL'de 0 dönüyor — öykünücünün boş aygıt davranışıyla aynı olduğu için
+  bekleyen görevler iki gerçeklemde de aynı anda uyanıyor.
+- **RTL'de disk yazma yok.** `sd_spi.v` yalnızca CMD17 (blok okuma) uygular;
+  `DISK_KOMUT = 2` `DISK_HATA` döner. `DISK_KAPASITE` de karttan (CMD9/CSD)
+  okunmaz, sentez parametresidir.
+- **DMA ihlali RTL'de tuzak üretmez.** Öykünücü korumalı bir hedefe aktarımda
+  CPU'yu tuzağa düşürür ve kısmi aktarım yapmaz; DMA motorunun çekirdeğe hata
+  hattı olmadığı için RTL yalnızca `DISK_HATA` bildirir ve ihlale kadar
+  yazdıklarını yazmış olur.
 - **Mikro-Flow bir alt kümedir:** `cell`/`yield`, dört işlem, tek harfli
   değişkenler, parantez yok. İlk `yield` programı bitirir.
 - **Özyineleme `--taban-pencere` altında reddedilir:** sıfır dökülme sözü

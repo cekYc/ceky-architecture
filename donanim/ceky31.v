@@ -1,9 +1,12 @@
 // ceky31.v -- Tang Nano ust modulu: cekirdek + bellek + UART.
 //
 // Program goruntusu sentez aninda bellege gomulur (`$readmemh`); Gowin EDA
-// bunu BRAM ilk degeri olarak isler. Diskten onyukleme (maske ROM + DMA)
-// bu surumde yoktur -- disk denetleyicisi henuz RTL'e tasinmadi, bu yuzden
-// SIFIRLAMA_SK dogrudan programin girisini gosterir.
+// bunu BRAM ilk degeri olarak isler.
+//
+// Diskten onyukleme de mumkundur: `GIRIS` parametresi maske ROM'un tabanina
+// (0x4000_FF80) kurulursa makine SD karttan acilir ve gomulu goruntuye hic
+// bakmaz. Bu durumda `bellek.v` icindeki `rom` dizisinin dolu olmasi gerekir
+// -- sentezde gomulur, simulasyonda testbench yukler.
 //
 // UART geri baski: konsol yazmasi seri verici mesgulken cekirdek duraklatilir.
 // Oykunucuda KONSOL_YAZ her zaman aninda biter; RTL'de bitmez, bu yuzden
@@ -18,7 +21,8 @@ module ceky31 #(
     parameter [30:0] GIRIS     = 31'h4000_0000,
     parameter        VERI_BITI = 17,
     parameter        KOD_BITI_SAY = 14,
-    parameter        BEKLEME   = 0
+    parameter        BEKLEME   = 0,
+    parameter        DISK_SEKTOR_SAYISI = 512
 ) (
     input  wire clk,
     input  wire rst_n,
@@ -32,7 +36,13 @@ module ceky31 #(
     input  wire [6:0]  klavye_glif,
     input  wire [15:0] fare_x_i,
     input  wire [15:0] fare_y_i,
-    input  wire [1:0]  fare_dugme_i
+    input  wire [1:0]  fare_dugme_i,
+
+    // --- SD kart (SPI kipi) --------------------------------------------------
+    output wire        sd_cs_n,
+    output wire        sd_sck,
+    output wire        sd_mosi,
+    input  wire        sd_miso
 );
 
     wire rst = ~rst_n;
@@ -57,6 +67,7 @@ module ceky31 #(
     wire        irq0_istek, irq0_onay, tam_tahliye_izni;
     wire        baglam_kaydet, baglam_yukle, komut_bitti;
     wire [30:0] baglam_tcb, kesme_sk_disari, kesme_bayrak_disari;
+    wire [30:0] tuzak_sk_disari;
 
     // SAYAC_KOMUT bir kronometredir: yazmak tabani simdiki komut sayisina kurar.
     reg [30:0] sayac_tabani;
@@ -65,6 +76,17 @@ module ceky31 #(
         else if (sayac_komut_sifirla) sayac_tabani <= dongu;
     end
     wire [30:0] sayac_komut = dongu - sayac_tabani;
+
+    // --- Disk -----------------------------------------------------------------
+    wire        disk_yaz;
+    wire [30:0] disk_adres, disk_veri;
+    wire [30:0] reg_sektor, reg_hedef, reg_durum, reg_kapasite;
+    wire        dma_istek, dma_yaz_mi, dma_hazir, dma_hata;
+    wire [30:0] dma_adres, dma_veri;
+    wire        sd_oku_istek, sd_duraklat;
+    wire [31:0] sd_blok;
+    wire        sd_mesgul, sd_kart_hazir, sd_hata, sd_bayt_gecerli;
+    wire [7:0]  sd_bayt;
 
     // UART mesgulken bellek "hazir" demez: cekirdek duraklar.
     wire uart_bekletiyor = uart_yaz && !uart_hazir;
@@ -82,6 +104,7 @@ module ceky31 #(
         .komut_bitti(komut_bitti), .kesme_sayaci(),
         .kesme_sk_disari(kesme_sk_disari),
         .kesme_bayrak_disari(kesme_bayrak_disari),
+        .tuzak_sk(tuzak_sk_disari),
         .calisiyor(calisiyor), .sk(sk), .dongu(dongu),
         .sayac_dokulme(sayac_dokulme), .sayac_dolma(sayac_dolma),
         .derinlik(derinlik), .tuzak_kod(tuzak_kod), .tuzak(tuzak)
@@ -104,8 +127,43 @@ module ceky31 #(
         .baglam_kaydet(baglam_kaydet), .baglam_yukle(baglam_yukle),
         .baglam_tcb(baglam_tcb),
         .kesme_sk(kesme_sk_disari), .kesme_bayrak(kesme_bayrak_disari),
+        .tuzak_sk(tuzak_sk_disari),
         .klavye_bas(klavye_bas), .klavye_glif(klavye_glif),
-        .fare_x_i(fare_x_i), .fare_y_i(fare_y_i), .fare_dugme_i(fare_dugme_i)
+        .fare_x_i(fare_x_i), .fare_y_i(fare_y_i), .fare_dugme_i(fare_dugme_i),
+        .disk_yaz(disk_yaz), .disk_adres(disk_adres), .disk_veri(disk_veri),
+        .disk_sektor(reg_sektor), .disk_hedef(reg_hedef),
+        .disk_durum(reg_durum), .disk_kapasite(reg_kapasite),
+        .dma_istek(dma_istek), .dma_yaz_mi(dma_yaz_mi),
+        .dma_adres(dma_adres), .dma_veri(dma_veri),
+        .dma_hazir(dma_hazir), .dma_hata(dma_hata)
+    );
+
+    disk_denetleyici #(.KAPASITE(DISK_SEKTOR_SAYISI)) u_disk (
+        .clk(clk), .rst(rst),
+        .mmio_yaz(disk_yaz), .mmio_adres(disk_adres), .mmio_veri(disk_veri),
+        .reg_sektor(reg_sektor), .reg_hedef(reg_hedef),
+        .reg_durum(reg_durum), .reg_kapasite(reg_kapasite),
+        .dma_istek(dma_istek), .dma_yaz_mi(dma_yaz_mi),
+        .dma_adres(dma_adres), .dma_veri(dma_veri),
+        .dma_hazir(dma_hazir), .dma_hata(dma_hata),
+        .sd_oku_istek(sd_oku_istek), .sd_blok(sd_blok),
+        .sd_duraklat(sd_duraklat),
+        .sd_mesgul(sd_mesgul), .sd_kart_hazir(sd_kart_hazir), .sd_hata(sd_hata),
+        .sd_bayt_gecerli(sd_bayt_gecerli), .sd_bayt(sd_bayt)
+    );
+
+    // Bolenler SAAT_HZ'den turetilir: ilklendirme 400 kHz'in altinda kalmali,
+    // sonrasinda saat serbest. `+ 1` yukari yuvarlar -- asagi yuvarlamak
+    // sinirin ustune cikardi.
+    sd_spi #(
+        .BOLEN_YAVAS(SAAT_HZ / 800_000 + 1),
+        .BOLEN_HIZLI(SAAT_HZ / 27_000_000 + 1)
+    ) u_spi (
+        .clk(clk), .rst(rst),
+        .oku_istek(sd_oku_istek), .blok_adresi(sd_blok), .duraklat(sd_duraklat),
+        .mesgul(sd_mesgul), .kart_hazir(sd_kart_hazir), .hata(sd_hata),
+        .bayt_gecerli(sd_bayt_gecerli), .bayt(sd_bayt),
+        .sd_cs_n(sd_cs_n), .sd_sck(sd_sck), .sd_mosi(sd_mosi), .sd_miso(sd_miso)
     );
 
     uart_tx #(.BOLEN(SAAT_HZ / BAUD)) u_uart (

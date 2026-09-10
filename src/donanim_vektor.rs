@@ -155,6 +155,68 @@ fn altin_kosu(ad: &str, yollar: &[&str], azami: u64) {
     print!("{ozet}");
 }
 
+/// Onyukleme testinin SD kart goruntusunu ve beklenen ciktisini uretir.
+///
+/// `program_uret`ten farki, cikan seyin bir program goruntusu degil bir
+/// **disk imaji** olmasi: maske ROM'u kod ve veri bolgelerini oradan
+/// dolduracak. Dosya bayt basina bir satirdir cunku `sd_kart_modeli.v`
+/// SPI hattina bayt suruyor; RTL'de sozcuk cozme isi `disk_denetleyici.v`'ye
+/// ait ve tam olarak sinanmak istenen sey o.
+fn onyukleme_goruntusu_uret() {
+    use crate::cekyfs_imaji::{imaj_uret, Dugum};
+    use crate::cevre::onyukleyici::rom;
+
+    let yollar = [std::path::PathBuf::from("donanim/tb/onyukleme.flow")];
+    let (montaj, _) =
+        crate::dil::derle_dosyalari_ayarli(&yollar, crate::dil::UretimAyarlari::default())
+            .unwrap_or_else(|h| panic!("onyukleme.flow derlenmeli: {h}"));
+    let ikili = crate::derleyici::derle(&montaj).expect("montaj derlenmeli");
+
+    // Kok dizinde tek kayit: acilis programi. `Dugum::onyukleme` kaydi
+    // ROM'un aradigi otomatik acilis bayragiyla isaretler; bayraksiz bir
+    // kayitta ROM ONYUKLENEMEZ dalina gider.
+    let kok = Dugum::dizin().ekle("SINAMA", Dugum::onyukleme(ikili.clone()));
+    let sektor_sayisi = 64;
+    let imaj = imaj_uret(&kok, sektor_sayisi, 0).expect("imaj uretilmeli");
+    let baytlar = imaj.bayta_cevir();
+
+    let mut hex = String::new();
+    for b in &baytlar {
+        writeln!(hex, "{b:02x}").unwrap();
+    }
+    fs::write("donanim/tb/onyukleme_img.hex", &hex).expect("imaj hex");
+
+    // Maske ROM'u da RTL'e verilmeli: `bellek.v` icindeki `rom` dizisi
+    // sentezde gomulur, simulasyonda testbench yukler.
+    let mut rom_hex = String::new();
+    for k in rom() {
+        writeln!(rom_hex, "{:08x}", k & KELIME_MASKESI).unwrap();
+    }
+    fs::write("donanim/tb/rom.hex", &rom_hex).expect("rom hex");
+
+    // Beklenen cikti: ayni imaji oykunucude ROM'dan acarak alinir.
+    let disk = crate::DiskAygiti::imajdan(&baytlar).expect("imaj okunmali");
+    let mut cpu = Cpu::yeni();
+    let io = crate::cevre::TamponIo::yeni();
+    let tutamac = io.cikti_tutamaci();
+    cpu.io_ayarla(Box::new(io));
+    cpu.disk_tak(Some(disk));
+    cpu.onyukle();
+    let durum = cpu.calistir(5_000_000).expect("tuzaksiz");
+    let metin = String::from_utf8_lossy(&tutamac.lock().unwrap().clone()).into_owned();
+
+    let mut ozet = String::new();
+    writeln!(ozet, "durum   : {durum:?}").unwrap();
+    writeln!(ozet, "komut   : {}", cpu.bellek_oku(0xFE03).unwrap()).unwrap();
+    writeln!(ozet, "imaj    : {} bayt ({sektor_sayisi} sektor)", baytlar.len()).unwrap();
+    writeln!(ozet, "kod     : {} sozcuk", ikili.kod.len()).unwrap();
+    writeln!(ozet, "veri    : {} sozcuk", ikili.veri.len()).unwrap();
+    writeln!(ozet, "---").unwrap();
+    ozet.push_str(&metin);
+    fs::write("donanim/tb/onyukleme_beklenen.txt", &ozet).expect("beklenen");
+    print!("{ozet}");
+}
+
 #[test]
 #[ignore = "RTL program goruntuleri uretir"]
 fn program_goruntulerini_uret() {
@@ -180,10 +242,16 @@ fn program_goruntulerini_uret() {
         // tavan suresini bekler ve `beklenen.txt` karsilastirmasi yapilmaz --
         // dogrulama `tb/girdi_uyku_tb.v` icindedir.
         ("girdi_uyku", &["donanim/tb/girdi_uyku.flow"]),
+        // Ariza vektorleri: konuk dort yuva doluyken sifira boluyor. RTL'in
+        // tuzagi ayni komut sinirinda gonderdigini, pencereyi tahliye ettigini
+        // ve cekirdegin olumden sonra kosmaya devam ettigini sinar.
+        ("tuzak_gorev", &["donanim/tb/tuzak_gorev.flow"]),
     ];
     for (ad, yollar) in programlar {
         program_uret(ad, yollar);
         altin_kosu(ad, yollar, 50_000_000);
         println!("===");
     }
+    onyukleme_goruntusu_uret();
+    println!("===");
 }
