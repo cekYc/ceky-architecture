@@ -11,7 +11,7 @@ kuruldu ve **RTL yazılıp doğrulandı**. Kod ve sonuçlar:
 [`donanim/`](donanim/OKUBENI.md).
 
 - **Doğrulanan:** Döner pencere (dökülme/dolma dâhil), ALU + bölücü (3 757
-  altın model vektörü), çekirdek (dört gerçek `.flow` programı bit-tam),
+  altın model vektörü), çekirdek (sekiz gerçek `.flow` programı bit-tam),
   bellek/MMIO, UART ve uçtan uca üst modül. Duraklatma ağı 3 çevrimlik bellek
   gecikmesiyle sınandı.
 - **Hâlâ doğrulanamayan:** Sentez, yerleşim, zamanlama kapanışı, LUT/DSP
@@ -25,7 +25,7 @@ yazılmıştır; §2'deki yedi çelişkinin hepsi kapatıldı.
 
 ## 1. Referans model: RTL neyi geçmek zorunda?
 
-Öykünücü bir taslak değil, **altın model**. 453 test bu davranışı kilitliyor;
+Öykünücü bir taslak değil, **altın model**. 517 test bu davranışı kilitliyor;
 RTL'in doğruluk ölçütü "makul bir CPU olmak" değil, **`masa.flow`'u aynı
 çerçeve tamponuyla koşturmak**.
 

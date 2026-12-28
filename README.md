@@ -9,7 +9,7 @@ yalnızca `ceky izle` hata ayıklayıcısı içindir ve varsayılan `tui` özell
 bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 çekirdeği derler.
 
-> **[TEKNIK_RAPOR.md](TEKNIK_RAPOR.md)** — v2.0 teknik raporu: 157 karar
+> **[TEKNIK_RAPOR.md](TEKNIK_RAPOR.md)** — v2.1 teknik raporu: 238 karar
 > kaydının yedi katmana gruplandığı özet, ölçüm tabloları ve şartnamelerle
 > çatışan yerlerin dizini. Bu dosya kararların tam gerekçe metinlerini tutar;
 > rapor onları gruplandırıp aralarındaki bağı kurar.
@@ -22,12 +22,12 @@ bağlıdır. `cargo build --no-default-features --lib` saf, bağımlılıksız
 > **[donanim/](donanim/OKUBENI.md)** — Verilog uygulaması: döner pencere, ALU,
 > bölücü, çekirdek, kesme birimi, bellek/MMIO, UART ve üst modül. Testbench'ler
 > beklenen değerleri kendi hesaplamaz; öykünücüden üretilen altın model
-> vektörlerini kullanır ve yedi gerçek `.flow` programını bit-tam koşturur —
+> vektörlerini kullanır ve sekiz gerçek `.flow` programını bit-tam koşturur —
 > ön alımlı çizelgeleyici ve gönüllü askıya alma dâhil.
 
 ```bash
 cargo run                             # emülatörün iki doğrulama gösterimi
-cargo test                            # 507 birim testi + 1 doküman testi
+cargo test                            # 517 birim testi + 1 doküman testi
 cargo run --bin ceky -- derle ornekler/merhaba.ceky
 cargo run --bin ceky -- kos ornekler/merhaba.bin      # CEKY 31-BIT CALISIYOR!
 cargo run --bin ceky -- kos ornekler/kesme_yanki.ceky # klavye kesmesiyle yanki
@@ -1984,7 +1984,7 @@ doğrular.
 `minifb` yalnızca `grafik` özelliğinin arkasındadır ve **`src/grafik.rs`**
 içinde kalır; `src/cevre/vpu.rs` hiçbir pencereleme bağımlılığı taşımaz.
 `cargo build --no-default-features --lib` VPU'nun tamamını derler ve
-`cargo test --no-default-features` 328 testi geçirir — grafik boru hattının
+`cargo test --no-default-features` 497 birim testini geçirir — grafik boru hattının
 piksel doğruluğu pencere olmadan sınanır.
 
 ## CekyFS — zincirli tahsisli dosya sistemi

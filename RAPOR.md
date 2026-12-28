@@ -11,7 +11,6 @@ kıyaslama bulgularını özetler.
 | Tarih | 6 Eylül 2026 |
 | Depo | `yigin31` / `ceky` |
 | Dil | Rust 2021 |
-| Web sürümü | [claude.ai/code/artifact/fe42d0d4](https://claude.ai/code/artifact/fe42d0d4-e533-46d1-b70b-2a046bb58099) |
 
 ---
 

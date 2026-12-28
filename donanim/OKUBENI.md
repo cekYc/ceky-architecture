@@ -12,7 +12,7 @@ Tasarım sözleşmesi ve plandaki çelişkilerin çözümü:
 | --- | --- | --- |
 | `pencere.v` | ✅ | Dökülme/dolma dahil birim testi |
 | `alu.v` + `bolucu.v` | ✅ | **3 757 altın model vektörü**, 0 hata |
-| `cekirdek.v` | ✅ | Yedi gerçek `.flow` programı, bit-tam |
+| `cekirdek.v` | ✅ | Sekiz gerçek `.flow` programı, bit-tam |
 | `bellek.v` | ✅ | Adres kod çözücü, W^X, MMIO, zamanlayıcı, girdi |
 | `uart_tx.v` | ✅ | 8N1, seri hat testbench'te çözülüyor |
 | `ceky31.v` | ✅ | Uçtan uca: pinden çıkan bayt dizisi |
@@ -106,11 +106,13 @@ kesme      RTL: komut 16084, dokulme 293, dolma 293, uart 72, cevrim 96747, tuza
            -> altin modelle BIREBIR ayni
 uyuyan_gorev RTL: komut 353655, dokulme 520, dolma 520, uart 29, cevrim 2164856, tuzak 0
            -> altin modelle BIREBIR ayni
+tuzak_gorev RTL: komut 119806, dokulme 31386, dolma 31386, uart 47, cevrim 860777, tuzak 0
+           -> altin modelle BIREBIR ayni
 kod alani  kod_alani_tb: TAMAM -- kod siniri parametreye bagli (bekleme 0)
-tuzak      tuzak_tb: TAMAM -- ariza vektoru pin seviyesinde dogrulandi
 girdi      girdi_tb: TAMAM -- girdi yazmaclari (bekleme 0)
 olay uykusu girdi_uyku_tb: TAMAM -- olay uykusu girdiyle uyaniyor (bekleme 0)
 on alim    coklu_gorev_tb: TAMAM -- on alim pin seviyesinde dogrulandi
+tuzak      tuzak_tb: TAMAM -- ariza vektoru pin seviyesinde dogrulandi
 spi        sd_spi_tb: TAMAM -- SPI ilklendirme ve blok okuma
 disk       disk_tb: TAMAM -- disk denetleyicisi ve DMA (bekleme 0)
 onyukleme  onyukleme_tb: TAMAM -- SD karttan onyukleme (bekleme 0)
@@ -120,7 +122,7 @@ ceky31     ceky31_tb: TAMAM -- pinden cikan metin dogru
 
 ## Doğrulama neye dayanıyor?
 
-Testbench'ler "makul bir CPU" sınamıyor; **öykünücünün 453 testle kilitli
+Testbench'ler "makul bir CPU" sınamıyor; **öykünücünün 517 testle kilitli
 davranışını** sınıyor:
 
 - `alu_vektor.txt`: 13 işleç × 17 işlenen² = 3 757 satır, hepsi öykünücü

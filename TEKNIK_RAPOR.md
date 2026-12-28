@@ -4,7 +4,7 @@
 ön alımlı çok görevli bir işletim sistemine.**
 
 Bu belge projenin bugünkü hâlini ve oraya nasıl gelindiğini özetler. Ayrıntılı
-gerekçeler — 221 karar kaydının tam metni — [README.md](README.md) içindedir;
+gerekçeler — 238 karar kaydının tam metni — [README.md](README.md) içindedir;
 bu rapor onları gruplayıp aralarındaki bağı kurar. v1.0 raporu
 ([RAPOR.md](RAPOR.md)) ilk 90 kararın anlık görüntüsüdür ve tarihsel kayıt
 olarak duruyor.
@@ -16,12 +16,12 @@ olarak duruyor.
 | Ölçüt | Değer |
 | --- | ---: |
 | Karar kaydı (ADR) | 238 |
-| Rust kaynağı | 22 064 satır (39 dosya) |
-| `.flow` kaynağı | 4 541 satır |
+| Rust kaynağı | 23 737 satır (39 dosya) |
+| `.flow` kaynağı | 5 064 satır |
 | `.ceky` montaj örnekleri | 508 satır |
 | Verilog (RTL + testbench) | 5 005 satır |
 | Test | 517 birim/entegrasyon + 1 doküman testi |
-| Bağımlılıksız çekirdek | `--no-default-features`: 487 test, sıfır bağımlılık |
+| Bağımlılıksız çekirdek | `--no-default-features`: 497 test, sıfır bağımlılık |
 | Komut kümesi | 32 opcode |
 | MMIO yazmacı | 48 |
 | Masaüstü çekirdeği | 14 344 sözcük |
@@ -365,8 +365,9 @@ bir şey gösteriyor. Bunların hepsi uygulandı ve gerekçesiyle belgelendi.
 
 ## 5. Doğrulama stratejisi
 
-**453 test**, üç yapılandırmada da yeşil (`default`, `--release`,
-`--no-default-features`), clippy sıfır uyarı.
+**517 birim testi** (`--no-default-features` ile 497), üç yapılandırmada da yeşil
+(`default`, `--release`, `--no-default-features`); clippy hatasız, yeni araç
+zincirlerinde birkaç üslup uyarısı verir.
 
 Üç şey öğrenildi:
 
@@ -465,7 +466,7 @@ testleri pencere açmaz.
 ## 7. Kapanış
 
 Projenin karakteri tek bir cümlede toplanabilir: **donanımın söylediği,
-şartnamenin söylediğinden önce gelir.** 221 kararın en az yirmisi, bir
+şartnamenin söylediğinden önce gelir.** 238 kararın en az yirmisi, bir
 belgenin iddia ettiği şeyin ölçüldüğünde tutmadığını gösterip yerine ölçülebilir
 bir alternatif koyuyor. Sıfır dökülme sözü de, W^X garantisi de, özerk açılışın
 "ana bilgisayar hiç dokunmadı" iddiası da bu yüzden test edilebilir birer olgu
